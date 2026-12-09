@@ -38,6 +38,7 @@ fn seed(dir: &Path) {
                 ..Default::default()
             },
         ],
+        ..Default::default()
     };
     stores.work.save(&sessions).unwrap();
 }
@@ -191,7 +192,7 @@ fn the_sessions_panel_lists_every_session() {
     let summary = |id, name: &str, active, tabs: Vec<TabSummary>| SessionSummary {
         id,
         name: name.into(),
-        color: 0,
+        color: gogosql_ui::theme::SessionColor::Palette(0),
         active,
         last: active,
         tabs,
@@ -199,6 +200,7 @@ fn the_sessions_panel_lists_every_session() {
         connections_line: "Shop".into(),
         counts: String::new(),
         last_used: String::new(),
+        saved_connections: 1,
     };
     let view = SessionsView {
         sessions: vec![
@@ -211,6 +213,7 @@ fn the_sessions_panel_lists_every_session() {
             summary(BETA, "Beta", false, Vec::new()),
         ],
         window_title: String::new(),
+        parked: Vec::new(),
     };
     struct Screen {
         state: Option<gogosql_ui::state::AppState>,
@@ -264,7 +267,8 @@ fn escape_cancels_a_pending_deletion_before_leaving_the_page() {
         .test_state()
         .send(wb(W::ConfirmDeleteWorkSession(BETA)));
     steps(&mut h, 4);
-    let confirm = gogosql_ui::i18n::t("WorkSession_DeleteConfirm");
+    let confirm = gogosql_ui::i18n::tf("WorkSession_DeleteConfirm", &[&0, &0]);
+    let confirm = confirm.as_str();
     assert!(page_shown(&h));
     assert!(
         h.query_by_label(confirm).is_some(),
@@ -282,4 +286,54 @@ fn escape_cancels_a_pending_deletion_before_leaving_the_page() {
     h.key_press(egui::Key::Escape);
     steps(&mut h, 4);
     assert!(!page_shown(&h), "the second Escape leaves the page");
+}
+
+#[test]
+fn a_new_session_gets_a_custom_colour_from_the_picker() {
+    let dir = tempfile::tempdir().unwrap();
+    seed(dir.path());
+    let mut h = app(dir.path());
+    steps(&mut h, 8);
+    h.get_by_role_and_label(Role::Button, "Switch work session")
+        .click_accesskit();
+    steps(&mut h, 3);
+    h.get_by_label_contains("New session…").click_accesskit();
+    steps(&mut h, 4);
+    h.get_by_role_and_label(Role::TextInput, "Name of the new work session")
+        .focus();
+    steps(&mut h, 2);
+    h.event(egui::Event::Text("Delta".into()));
+    steps(&mut h, 2);
+    h.get_by_label("Custom colour…").click_accesskit();
+    steps(&mut h, 4);
+    h.get_by_label("Coral (#FF7F66)").click_accesskit();
+    steps(&mut h, 2);
+    h.get_by_role_and_label(Role::Button, "OK")
+        .click_accesskit();
+    steps(&mut h, 4);
+    // Used once, the colour is offered again among the recent ones.
+    h.get_by_label("Custom colour…").click_accesskit();
+    steps(&mut h, 4);
+    assert!(
+        h.query_by_label("#FF7F66 (#FF7F66)").is_some(),
+        "recent colour"
+    );
+    // Escape closes the picker only, not the card.
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 4);
+    assert!(
+        h.query_by_label("#FF7F66 (#FF7F66)").is_none(),
+        "picker closed"
+    );
+    h.get_by_role_and_label(Role::Button, "Create")
+        .click_accesskit();
+    steps(&mut h, 8);
+    let paths = gogosql_core::AppPaths::with_user_data_dir(dir.path());
+    let saved = gogosql_persistence::WorkSessionStore::new(&paths).load();
+    let delta = saved
+        .sessions
+        .iter()
+        .find(|s| s.name == "Delta")
+        .expect("saved");
+    assert_eq!(delta.custom_color, Some([0xFF, 0x7F, 0x66]));
 }

@@ -1048,3 +1048,16 @@ fn transfer_zoned_parameter_uses_the_session_zone() {
     assert_eq!(read(&s).as_deref(), Some("2024-06-01 11:00:00"));
     exec_raw(&s, "SET time_zone = SYSTEM");
 }
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn table_designer_column_collation() {
+    let s = session();
+    table(&s, "collated");
+    designer_column_collation(
+        &s,
+        &node(&s, "collated"),
+        "utf8mb4_bin",
+        "utf8mb4_unicode_ci",
+    );
+}

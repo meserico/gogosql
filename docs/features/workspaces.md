@@ -22,11 +22,20 @@ The start screen and the place where sessions are managed.
     last used ("Used today", "Used yesterday", "Used 3 days ago", or the date).
   - A click on a card, or Enter on it with the keyboard, opens the session.
   - The card's menu (the **Session actions** button or a right click): **Open**, **Rename**,
-    **Duplicate**, **Change colour**, **Delete**. Delete asks first ("Delete this work session and
-    its tabs?") and is not offered for the session in front; Escape cancels that question first,
-    and only a second Escape leaves the page.
+    **Duplicate**, **Change colour**, **Delete**. Delete asks first, stating what goes with the
+    session ("Delete this work session, its 2 tabs and its 3 saved connections (and their
+    passwords)?"), and is not offered for the session in front; Escape cancels that question
+    first, and only a second Escape leaves the page. Deleting closes the connections the session
+    kept open and forgets its saved connections with their stored passwords.
+  - **Duplicate** copies the session's tabs and its saved connections and folders: the copies
+    get new ids (their passwords copied through the system secret store), and the copied tabs
+    use the copies.
   - The **New session** card asks for a name and a colour (the first colour no session uses is
-    preselected); **Create** opens the new, empty session.
+    preselected), with a **Custom colour…** swatch after the eight that opens the colour
+    picker, and **Copy connections from** (a combo box: **None (start empty)** or one of the
+    sessions); **Create** opens the new session: empty, or with a copy of that session's saved
+    connections and folders (new ids, passwords copied through the system secret store, never
+    into a file).
 - **Notes:** every card and button can be reached with Tab and has an accessible name. The page
   reads the sessions from memory: nothing is read from disk while it is shown. Opening a
   document while the page is shown (for example from a menu) opens the last session first.
@@ -62,9 +71,43 @@ The start screen and the place where sessions are managed.
   and marks the session's card and tree entry.
 - The window title (taskbar) reads "GoGoSql — <session name>".
 - Change it from a card's or the panel's **Change colour**.
+- A custom colour (any RGB, kept as the user picked it in both themes) comes from the colour
+  picker: a dialog titled "Choose a colour" with **Presets** (28 named swatches, in rows of
+  seven), **Session colours** (the eight above), **Recent** (the last ten colours chosen with
+  OK, kept in the settings), a saturation and brightness square and a **Hue** bar (both moved
+  with the arrow keys once focused), **Hex** and red, green and blue fields, and the **Current**
+  colour beside the **New** one (clicking Current puts it back). **OK** keeps the colour,
+  **Cancel** or Escape closes it. Every swatch is named by its colour and hex value
+  ("Coral (#FF7F66)").
 
 ## What a session keeps
 
+- **Each session has its own connections.** Its saved connections (and their stored passwords,
+  kept by connection), its connection folders (nested, empty and closed ones included), its
+  open connections, its explorer layout and its tabs belong to it alone: the Object Explorer,
+  the Connections panel, Open anything, the connection pickers (schema and data compare,
+  multi-server query, dashboards, reports, the transfer wizards), Export and Import connections
+  and the MCP server all see the session in front only. A connection saved, imported or put in
+  a folder lands in the session in front.
+- **Switching** swaps the saved connections, folders and explorer layout. The connections the
+  session you leave has open stay open (parked) but are not shown in the new one; they are
+  there again when you switch back.
+- **Parked connections in the status bar:** while other sessions keep connections open, the
+  status bar shows an icon and their count ("2 connections open in other sessions", its
+  accessible name); the tooltip lists them as "session → connection names", and a click opens
+  the work sessions page, where you switch.
+- **Files:** each session's saved connections are in `sessions/<session id>/connections.json`
+  in the user data folder (written atomically, passwords in the system secret store). The
+  connections saved before sessions had their own stay in the top-level `connections.json` and
+  belong to the first session ("Default"), which the sessions file names as their owner; the
+  folders the explorer kept in `explorer.json` go to that session too. A session's folders are
+  kept in `work-sessions.json`, with its record.
+- **Scheduled tasks** run whichever session is in front: each task records the session that
+  owns its connection (the one in front when it was saved), and a due task reads its connection
+  from that session's file in the background, then applies that connection's safety rules
+  before it runs. Tasks saved before sessions had their own connections are given their
+  session once, by looking their connection up across every session's file. The Task Center
+  names a task's connection even when another session owns it.
 - **How:**
   - Switching keeps the session you leave as it is; the tabs of the new one come back.
   - A session keeps the open documents with their state (SQL text and caret, unsaved text
@@ -80,7 +123,7 @@ The start screen and the place where sessions are managed.
   written. A damaged file is set aside the same way. Bookmarks, the query history, the export
   and import histories, the saved connections, the window placement, scheduled tasks, saved
   exports, the preferences, the kept deployment cart (`deployment-cart.json`), the explorer's
-  favourites, hidden patterns and folders (`explorer.json`) and `workbench.json` (templates,
+  favourites and hidden patterns (`explorer.json`) and `workbench.json` (templates,
   reports, saved filters, virtual keys, run and formatter options) follow the same rule: each file has one store for the whole
   process, so a failed read is remembered by every later save of that file. The MCP server reads
   the work sessions, bookmarks and query history through the window's own stores, so it always
@@ -92,6 +135,26 @@ The start screen and the place where sessions are managed.
   kill never leaves half a file) included. A kept cart or explorer file that cannot be read is
   reported ("The kept deployment cart could not be read…", "The explorer preferences could not
   be read…").
+
+## Minimized tool panels
+- **Where:** the tabs of the tool panels (Object Explorer, Connections, Sessions, Properties,
+  Messages, Query History, Notifications and the others). Document tabs keep their close button.
+- **How:**
+  - A tool panel's tab shows **Minimize** in place of the close button. Its right-click menu
+    offers **Minimize**, **Move** and **Close**.
+  - **Move** picks the panel up as press-and-hold dragging does: it follows the pointer until a
+    click drops it on a dock target; Escape cancels. Press-and-hold dragging works as before.
+  - A minimized panel leaves the dock and becomes an icon on a thin strip along the edge it sat
+    against (left, right or bottom). The icon is named after the panel (tooltip and screen
+    readers) and can be reached with Tab.
+  - Clicking the icon, or Enter on it, slides the panel over the workspace from that edge, as wide
+    (or tall) as it was docked, without moving any other panel. Clicking the icon again, clicking
+    the workspace outside it, or Escape hides it. Showing the panel from the View menu slides it
+    out too.
+  - **Dock** in the panel's header puts it back in its group (or in a new group along its edge
+    when the group is gone). The icon's right-click menu offers **Restore** and **Close**.
+- **Notes:** minimized panels and where they came from are saved with the panel layout (and with
+  each work session's layout). **Reset Layout** docks every panel again.
 
 ## Reconnecting a session's connections
 
@@ -140,6 +203,23 @@ Unsaved scripts are never lost, and modified tabs are marked.
     UTF-16 byte-order mark; any other encoding is refused with "The script is not UTF-8 or
     UTF-16 text (invalid byte at offset …)" (`GGS-SCR-0001`). Run SQL file, restores and
     scheduled scripts read files by the same rule.
-  - Closing a single modified tab asks first ("Unsaved changes").
+  - Closing a tab with unsaved work asks first, however it is closed: its close button, a
+    middle-click, or **Close**, **Close others** and **Close all** in the tab's right-click menu.
+    For one tab the question is "Save changes to "…"?" with **Save**, **Don't save** and
+    **Cancel**; for several it is "Save changes to N documents?", listing them, with **Save all**,
+    **Discard all** and **Cancel**. Quitting asks the same way about the documents whose work
+    would not come back (designers, builders, editors of views, routines and triggers,
+    dashboards, reports, ER diagrams); deleting a work session lists its unsaved documents and
+    asks before discarding them (**Discard all**).
+  - What Save does depends on the document: a SQL editor writes its file (asking where when it
+    has none); the Query builder opens its query in a new SQL editor; the table designer and the
+    ER diagram's pending changes open the Apply dialog; view, routine and trigger editors save to
+    the database; a dashboard writes its file; a report being edited is saved; an ER diagram's
+    notes and colours ask where to save the layout. A data editor offers **Apply** instead of
+    Save, writing its pending row edits. Saving runs in the background and the tab closes only
+    once it succeeded: a failed or cancelled save (its own confirmation or Apply dialog closed
+    without running included) leaves the tab open, showing the error. While it waits, the tab
+    reads "… (saving…)" and its right-click menu offers **Cancel close**, which keeps the tab
+    open (the save itself goes on).
 - **Notes:** a data editor's restored pending edits are dropped, with a message, when their row
   or column no longer exists.

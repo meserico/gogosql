@@ -236,15 +236,9 @@ impl Tab {
 }
 
 /// Draws one tab's options (the General tab is the editor's own); `provider` is the engine id,
-/// for URL copy and the SQL Server certificate fields. Returns a URL that was applied.
-pub fn tab(
-    ui: &mut Ui,
-    tab: Tab,
-    v: &mut Values,
-    provider: Option<&str>,
-    url_paste: &mut String,
-) -> Option<super::url::ParsedUrl> {
-    let mut parsed = None;
+/// for URL copy and the SQL Server certificate fields. A URL is read into the form by the
+/// editor's "Import connection string…", with every other connection string.
+pub fn tab(ui: &mut Ui, tab: Tab, v: &mut Values, provider: Option<&str>) {
     match tab {
         Tab::General => {}
         Tab::Appearance => card(ui, None, |ui| {
@@ -279,29 +273,12 @@ pub fn tab(
                 false,
                 "Team/Prod",
             );
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [LABEL_WIDTH, 20.0],
-                    egui::Label::new(t("ConnectionForm_Url")),
-                );
-                crate::widgets::name_field(
-                    ui.add(
-                        egui::TextEdit::singleline(url_paste)
-                            .hint_text("postgres://user@host:5432/db")
-                            .desired_width(260.0),
-                    ),
-                    t("ConnectionForm_Url"),
-                );
-                if ui.button(t("ConnectionForm_UrlApply")).clicked() {
-                    parsed = super::url::parse(url_paste);
-                }
-                if let Some(p) = provider
-                    && ui.button(t("ConnectionForm_UrlCopy")).clicked()
-                    && let Some(url) = super::url::format(p, v, false)
-                {
-                    ui.ctx().copy_text(url);
-                }
-            });
+            if let Some(p) = provider
+                && ui.button(t("ConnectionForm_UrlCopy")).clicked()
+                && let Some(url) = super::url::format(p, v, false)
+            {
+                ui.ctx().copy_text(url);
+            }
         }),
         Tab::Ssh => card(ui, None, |ui| {
             if flag(ui, v, o::SSH_ENABLED, t("ConnectionForm_SshEnabled")) {
@@ -627,8 +604,7 @@ pub fn tab(
                 t("Settings_DetectConcurrent"),
             );
         }),
-    }
-    parsed
+    };
 }
 
 #[cfg(test)]

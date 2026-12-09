@@ -53,6 +53,39 @@ pub trait DdlGenerator: Send + Sync {
         None
     }
 
+    /// Whether a numbered column takes its first value and step (`START WITH` / `INCREMENT
+    /// BY`, `IDENTITY(seed, step)`); the designer offers them only where it does.
+    fn supports_identity_options(&self) -> bool {
+        true
+    }
+
+    /// Whether a computed column is either stored or computed on reading, at the user's
+    /// choice; the designer offers the choice only where it is one.
+    fn supports_computed_storage_choice(&self) -> bool {
+        true
+    }
+
+    /// Whether a column can carry a collation of its own that the catalogue reads back; the
+    /// designer offers the Collation field only where it does.
+    fn supports_column_collation(&self) -> bool {
+        true
+    }
+
+    /// Why this server refuses a column collation the engine otherwise takes, as a localization
+    /// key (Oracle without `MAX_STRING_SIZE = EXTENDED`); `None` where it takes one. The
+    /// designer shows the Collation field disabled with it, and the script reports it as a
+    /// limitation instead of writing `COLLATE`.
+    fn column_collation_unavailable(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// The `COLLATE` clause of a column (starts with a space). The name is written as read from
+    /// the catalogue; an engine whose collation names are identifiers quotes it.
+    fn collate_clause(&self, dialect: &dyn Dialect, collation: &str) -> String {
+        let _ = dialect;
+        format!(" COLLATE {collation}")
+    }
+
     fn suggest_type_name(&self, dialect: &dyn Dialect, kind: InferredColumnType) -> String {
         dialect.column_type_name(kind)
     }
@@ -758,6 +791,24 @@ pub fn columns_match(left: &ColumnDefinition, right: &ColumnDefinition) -> bool 
         && left.default_expression == right.default_expression
         && left.computed_expression == right.computed_expression
         && left.is_computed_stored == right.is_computed_stored
+        && !collations_differ(left, right)
+}
+
+/// The column's own collation, `None` when blank.
+pub fn column_collation(column: &ColumnDefinition) -> Option<&str> {
+    column
+        .collation
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+}
+
+/// Whether two columns name different collations (case ignored: engines fold collation names).
+pub fn collations_differ(left: &ColumnDefinition, right: &ColumnDefinition) -> bool {
+    match (column_collation(left), column_collation(right)) {
+        (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+        (a, b) => a.is_some() != b.is_some(),
+    }
 }
 
 /// Whether a column gained, lost or changed its identity (auto-increment). Changing one in place
@@ -1000,6 +1051,7 @@ pub mod ansi {
             if options.is_empty() { "" } else { " " }
         ));
         g.append_auto_increment_limitations(dialect, &mut limitations, table);
+        append_collation_limitations(g, &mut limitations, None, table);
         g.append_comments(dialect, &mut statements, &mut limitations, table);
 
         for index in &table.indexes {
@@ -1028,6 +1080,7 @@ pub mod ansi {
         }
         let mut statements = Vec::new();
         let mut limitations = Vec::new();
+        append_collation_limitations(g, &mut limitations, Some(original), modified);
 
         if original.name != modified.name {
             statements.push(g.rename_table_statement(dialect, original, modified));
@@ -1274,6 +1327,52 @@ pub mod ansi {
         dialect.qualified_name(table.schema_name.as_deref(), &table.name)
     }
 
+    /// The column's `COLLATE` clause, or empty where it has none or the engine takes none.
+    pub fn collate_of<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        column: &ColumnDefinition,
+    ) -> String {
+        match column_collation(column) {
+            Some(c)
+                if g.supports_column_collation() && g.column_collation_unavailable().is_none() =>
+            {
+                g.collate_clause(dialect, c)
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Reports, once, that a column of `modified` is given a collation (new, or changed from `original`)
+    /// that this server refuses ([`DdlGenerator::column_collation_unavailable`]).
+    pub fn append_collation_limitations<G: DdlGenerator + ?Sized>(
+        g: &G,
+        limitations: &mut Vec<DdlLimitation>,
+        original: Option<&TableDefinition>,
+        modified: &TableDefinition,
+    ) {
+        let Some(reason) = g.column_collation_unavailable() else {
+            return;
+        };
+        if !g.supports_column_collation() {
+            return;
+        }
+        for column in &modified.columns {
+            let before = original.and_then(|o| {
+                let name = column.original_name.as_deref().unwrap_or(&column.name);
+                o.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+            });
+            let asked = match before {
+                Some(before) => collations_differ(before, column),
+                None => column_collation(column).is_some(),
+            };
+            if asked {
+                limitations.push(DdlLimitation::new(reason, &[]));
+                return;
+            }
+        }
+    }
+
     pub fn column_clause<G: DdlGenerator + ?Sized>(
         g: &G,
         dialect: &dyn Dialect,
@@ -1303,6 +1402,7 @@ pub mod ansi {
             dialect.quote_identifier(&column.name),
             column.type_name
         );
+        clause.push_str(&collate_of(g, dialect, column));
         if let Some(identity) = &column.identity {
             clause.push_str(&g.identity_clause(dialect, identity));
         } else if !is_blank(column.default_expression.as_deref()) {
@@ -2158,9 +2258,19 @@ pub mod ansi {
         let table_name = g.qualified_name(dialect, table);
         let name = dialect.quote_identifier(&after.name);
 
-        if !before.type_name.eq_ignore_ascii_case(&after.type_name) {
+        let collation_changed = g.supports_column_collation()
+            && g.column_collation_unavailable().is_none()
+            && collations_differ(before, after);
+        if !before.type_name.eq_ignore_ascii_case(&after.type_name) || collation_changed {
+            // The standard restates the type to change the collation; a collation dropped goes
+            // back to the type's own ("default").
+            let collate = match column_collation(after) {
+                Some(c) => g.collate_clause(dialect, c),
+                None if collation_changed => g.collate_clause(dialect, "default"),
+                None => String::new(),
+            };
             statements.push(format!(
-                "ALTER TABLE {table_name} ALTER COLUMN {name} TYPE {};",
+                "ALTER TABLE {table_name} ALTER COLUMN {name} TYPE {}{collate};",
                 after.type_name
             ));
         }

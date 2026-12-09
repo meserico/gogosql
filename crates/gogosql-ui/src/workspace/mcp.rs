@@ -86,7 +86,7 @@ struct Running {
     /// When a failed bind is tried again.
     retry_at: Option<std::time::Instant>,
     /// What the server was last handed: the settings, and the session list's revision.
-    pushed: Option<(McpSettings, u64, u64)>,
+    pushed: Option<(McpSettings, crate::state::SessionsKey)>,
 }
 
 impl Running {
@@ -263,11 +263,11 @@ pub fn frame(state: &mut AppState, ctx: &egui::Context) {
     let changed = running
         .pushed
         .as_ref()
-        .is_none_or(|(s, rev, closing)| s != settings || (*rev, *closing) != fingerprint);
+        .is_none_or(|(s, key)| s != settings || *key != fingerprint);
     if changed {
         *running.shared.settings.lock() = settings.clone();
         *running.shared.sessions.lock() = state.sessions().to_vec();
-        running.pushed = Some((settings.clone(), fingerprint.0, fingerprint.1));
+        running.pushed = Some((settings.clone(), fingerprint));
     }
     running
         .shared

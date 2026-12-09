@@ -9,7 +9,9 @@ use gogosql_abstractions::{
     TableStorage,
 };
 use gogosql_sql::Dialect;
-use gogosql_ui::documents::table_designer::{TableDesign, TableDesignerDocument};
+use gogosql_ui::documents::table_designer::{
+    DesignerContext, DesignerTab, DesignerView, TableDesign,
+};
 use std::sync::Arc;
 
 mod common;
@@ -47,28 +49,45 @@ fn table() -> TableDefinition {
     }
 }
 
-fn harness(design: TableDesign, key: &'static str) -> Harness<'static, TableDesign> {
-    Harness::builder().with_size([900.0, 600.0]).build_ui_state(
-        move |ui, design: &mut TableDesign| {
-            if common::ready(ui) {
-                let d = dialect(key);
-                TableDesignerDocument::options_ui(design, ui, &[], d.ddl());
-                TableDesignerDocument::foreign_keys_ui(design, ui, d.ddl());
-            }
-        },
+type Screen = (TableDesign, DesignerView, DesignerContext);
+
+fn harness(design: TableDesign, key: &'static str, tab: DesignerTab) -> Harness<'static, Screen> {
+    let screen = (
         design,
-    )
+        DesignerView::new(1, tab),
+        DesignerContext::new(dialect(key), Vec::new()),
+    );
+    Harness::builder()
+        .with_size([1100.0, 700.0])
+        .build_ui_state(
+            |ui, (design, view, context): &mut Screen| {
+                if common::ready(ui) {
+                    view.show(design, context, ui, false, None);
+                }
+            },
+            screen,
+        )
+}
+
+fn combo<'a>(h: &'a Harness<'static, Screen>, name: &'a str) -> Option<egui_kittest::Node<'a>> {
+    h.query_all_by_label(name)
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::ComboBox)
 }
 
 #[test]
 fn sqlite_shows_and_keeps_storage_and_deferral() {
-    let mut h = harness(TableDesign::new(Some(table()), None), "sqlite");
+    let mut h = harness(
+        TableDesign::new(Some(table()), None),
+        "sqlite",
+        DesignerTab::Options,
+    );
     h.run_steps(3);
-    assert!(h.query_by_label_contains("WITHOUT ROWID").is_some());
-    assert!(h.query_all_by_label_contains("Match").next().is_some());
-    assert!(h.query_by_label_contains("unsupported").is_none());
-    assert!(h.query_by_label_contains("no WITHOUT ROWID").is_none());
-    let definition = h.state().to_definition();
+    assert!(common::shows(&h, "WITHOUT ROWID"));
+    h.state_mut().1.select(DesignerTab::ForeignKeys, 0);
+    h.run_steps(3);
+    assert!(combo(&h, "Match").is_some());
+    assert!(combo(&h, "Check").is_some(), "SQLite defers foreign keys");
+    let definition = h.state().0.to_definition();
     assert!(definition.storage.without_rowid && definition.storage.strict);
     assert_eq!(
         definition.foreign_keys[0].deferral,
@@ -78,34 +97,42 @@ fn sqlite_shows_and_keeps_storage_and_deferral() {
     h.check_accessibility();
 }
 
+/// Storage options are not offered where the engine has none.
 #[test]
-fn an_engine_without_storage_options_says_why() {
-    let mut h = harness(TableDesign::new(None, None), "mysql");
+fn an_engine_without_storage_options_does_not_offer_them() {
+    let mut h = harness(TableDesign::new(None, None), "mysql", DesignerTab::Options);
     h.run_steps(3);
-    assert!(
-        h.query_by_label_contains("no WITHOUT ROWID or STRICT tables")
-            .is_some()
+    assert!(!common::shows(&h, "WITHOUT ROWID"));
+    assert!(common::shows(&h, "Table comment"));
+}
+
+/// SQL Server has neither deferrable foreign keys nor MATCH: both are hidden.
+#[test]
+fn deferrable_and_match_are_hidden_on_sql_server() {
+    let mut h = harness(
+        TableDesign::new(Some(table()), None),
+        "sqlserver",
+        DesignerTab::ForeignKeys,
     );
+    h.run_steps(3);
+    assert!(combo(&h, "On delete").is_some());
+    assert!(combo(&h, "Check").is_none());
+    assert!(combo(&h, "Match").is_none());
 }
 
 /// PostgreSQL refuses MATCH PARTIAL, so its Match combo offers only Simple and Full.
 #[test]
 fn postgresql_match_offers_no_partial() {
-    let mut h = harness(TableDesign::new(Some(table()), None), "postgresql");
-    h.run_steps(3);
-    h.get_all_by_label("Match")
-        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::ComboBox)
-        .expect("the Match combo")
-        .click();
-    h.run_steps(3);
-    assert!(h.query_by_label("Simple").is_some());
-    assert!(h.query_by_label("Partial").is_none());
-    let mut h = harness(TableDesign::new(Some(table()), None), "sqlite");
-    h.run_steps(3);
-    h.get_all_by_label("Match")
-        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::ComboBox)
-        .expect("the Match combo")
-        .click();
-    h.run_steps(3);
-    assert!(h.query_by_label("Partial").is_some());
+    for (key, partial) in [("postgresql", false), ("sqlite", true)] {
+        let mut h = harness(
+            TableDesign::new(Some(table()), None),
+            key,
+            DesignerTab::ForeignKeys,
+        );
+        h.run_steps(3);
+        combo(&h, "Match").expect("the Match combo").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Simple").is_some());
+        assert_eq!(h.query_by_label("Partial").is_some(), partial, "{key}");
+    }
 }

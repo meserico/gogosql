@@ -13,3 +13,6 @@ gogosql-provider-mysql.workspace = true
 gogosql-provider-oracle.workspace = true
 gogosql-provider-duckdb.workspace = true
 gogosql-provider-odbc.workspace = true
+
+[dev-dependencies]
+gogosql-abstractions.workspace = true

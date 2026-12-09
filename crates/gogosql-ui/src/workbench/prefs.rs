@@ -656,6 +656,18 @@ impl Overlay for FormatterOverlay {
     }
 }
 
+/// The plan options of Explain analyze: the statement is run, with the user's explain flags.
+pub fn analyze_options() -> gogosql_abstractions::PlanOptions {
+    read(|s| gogosql_abstractions::PlanOptions {
+        analyze: true,
+        buffers: s.explain_buffers,
+        verbose: s.explain_verbose,
+        settings: s.explain_settings,
+        wal: s.explain_wal,
+        timing: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

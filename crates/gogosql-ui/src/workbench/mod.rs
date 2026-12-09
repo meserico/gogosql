@@ -74,7 +74,7 @@ pub enum StudioCommand {
     /// Reports: per-engine health reports, SQL Server's Query Store, the user's own.
     OpenReports,
     /// SQL Server's Query Store: regressed queries, top consumers, forced plans.
-    OpenQueryStore,
+    OpenQueryStore(uuid::Uuid),
     /// The routine debugger on a function or procedure (PostgreSQL through pldebugger).
     DebugRoutine {
         session: uuid::Uuid,
@@ -98,7 +98,7 @@ impl StudioCommand {
             Self::OpenDashboard(_) => "Studio.OpenDashboard",
             Self::DashboardLoaded { .. } => "Studio.DashboardLoaded",
             Self::OpenReports => "Studio.OpenReports",
-            Self::OpenQueryStore => "Studio.OpenQueryStore",
+            Self::OpenQueryStore(_) => "Studio.OpenQueryStore",
             Self::DebugRoutine { .. } => "Studio.DebugRoutine",
         }
     }
@@ -242,8 +242,8 @@ pub fn dispatch(
                 id, session,
             )))
         }
-        StudioCommand::OpenQueryStore => {
-            let session = active_session(state);
+        StudioCommand::OpenQueryStore(session) => {
+            let session = state.find_session(session);
             Phase2Outcome::Document(Box::new(
                 crate::documents::query_store::QueryStoreDocument::new(id, session),
             ))

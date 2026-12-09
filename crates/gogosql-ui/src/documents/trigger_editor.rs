@@ -143,12 +143,27 @@ impl TriggerEditorDocument {
             }
     }
 
-    fn can_save(&self) -> bool {
-        self.has_changes() && self.saving.is_none() && self.with_derived(|d| d.replace.is_some())
+    /// Why Save cannot run now, as a localization key: the one owner of the rule, read by the
+    /// button (its disabled reason) and by Ctrl+S.
+    fn save_blocked(&self) -> Option<&'static str> {
+        let engine = self.session.provider().admin().engine();
+        if matches!(engine, Engine::DuckDb | Engine::Generic) {
+            Some("Trigger_NotSupported")
+        } else if self.saving.is_some() {
+            Some("Save_Running")
+        } else if !self.loaded {
+            Some("Metadata_Loading")
+        } else if !self.has_changes() {
+            Some("Save_NoChanges")
+        } else if !self.with_derived(|d| d.replace.is_some()) {
+            Some("Trigger_CannotWrite")
+        } else {
+            None
+        }
     }
 
     fn request_save(&mut self, state: &mut AppState) {
-        if !self.can_save() {
+        if self.save_blocked().is_some() {
             return;
         }
         let Some(replace) = self.with_derived(|d| d.replace.clone()) else {
@@ -256,6 +271,19 @@ impl Document for TriggerEditorDocument {
         self.has_changes()
     }
 
+    fn save_work(&mut self, state: &mut AppState) -> bool {
+        self.request_save(state);
+        self.is_saving()
+    }
+
+    fn is_saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
+    fn poll_save(&mut self, state: &mut AppState) {
+        self.poll_saved(state);
+    }
+
     fn session(&self) -> Option<Arc<Session>> {
         Some(self.session.clone())
     }
@@ -317,9 +345,7 @@ impl Document for TriggerEditorDocument {
         let mut format = false;
         widgets::toolbar(ui, |ui| {
             ui.label(RichText::new(icons::TRIGGER).color(p.muted));
-            if let Some(schema) = &self.node.schema_name {
-                ui.label(RichText::new(format!("{schema}.")).color(p.muted));
-            }
+            super::object_editor::schema_prefix(ui, self.node.schema_name.as_deref(), p.muted);
             ui.label(RichText::new(&self.node.name).strong());
             if self.has_changes() {
                 widgets::soft_badge(ui, t("Trigger_Modified"), p.warning);
@@ -336,17 +362,20 @@ impl Document for TriggerEditorDocument {
                 format = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let button = ui.add(
-                    AccentButton::new(t("Trigger_Save"))
-                        .icon(icons::SAVE)
-                        .enabled(self.can_save()),
-                );
-                let button = if supported {
+                let blocked = self.save_blocked();
+                let button = ui
+                    .add(
+                        AccentButton::new(t("Trigger_Save"))
+                            .icon(icons::SAVE)
+                            .enabled(blocked.is_none()),
+                    )
+                    .on_disabled_hover_text(blocked.map(t).unwrap_or_default());
+                let button = if blocked.is_none() {
                     button.on_hover_text(crate::gestures::text(&crate::gestures::effective(
                         &crate::gestures::SAVE_FILE,
                     )))
                 } else {
-                    button.on_disabled_hover_text(t("Trigger_NotSupported"))
+                    button
                 };
                 if button.clicked() {
                     save = true;
@@ -408,5 +437,44 @@ mod tests {
             strategy_key(Engine::MySql, false),
             "Trigger_StrategyNotAtomic"
         );
+    }
+
+    fn editor(provider: &str) -> TriggerEditorDocument {
+        let id = gogosql_abstractions::ProviderId::new(provider);
+        let descriptor = gogosql_abstractions::ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "t".into(),
+            provider_id: id.clone(),
+            parameters: Default::default(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        let session = Arc::new(Session::new(
+            gogosql_providers::registry()
+                .get_required(&id)
+                .expect("provider"),
+            descriptor,
+        ));
+        let node = MetadataNode::new("tr", "tr", gogosql_abstractions::MetadataNodeKind::Trigger);
+        TriggerEditorDocument::new(1, session, node)
+    }
+
+    /// A disabled Save always says why, in the order the user meets the reasons.
+    #[test]
+    fn a_disabled_save_says_why() {
+        assert_eq!(
+            editor("duckdb").save_blocked(),
+            Some("Trigger_NotSupported")
+        );
+        let mut doc = editor("postgresql");
+        assert_eq!(doc.save_blocked(), Some("Metadata_Loading"));
+        doc.loaded = true;
+        assert_eq!(doc.save_blocked(), Some("Save_NoChanges"));
+        doc.set_text("CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();");
+        // DROP and CREATE: without the trigger's DROP read, nothing can be written.
+        assert_eq!(doc.save_blocked(), Some("Trigger_CannotWrite"));
+        doc.drop = Some("DROP TRIGGER tr ON t;".into());
+        doc.derived = None;
+        assert_eq!(doc.save_blocked(), None);
     }
 }

@@ -2083,10 +2083,8 @@ fn a_rebuild_keeps_generated_columns_collations_options_and_deferral() {
     assert_eq!(g.computed_expression.as_deref(), Some("b * 2"));
     assert!(g.is_computed_stored);
     assert!(!original.columns[4].is_computed_stored);
-    assert_eq!(
-        original.columns[1].engine_attributes.as_deref(),
-        Some("COLLATE NOCASE")
-    );
+    assert_eq!(original.columns[1].collation.as_deref(), Some("NOCASE"));
+    assert_eq!(original.columns[2].collation, None);
     // Read back unchanged, nothing is generated.
     let same = dialect
         .ddl()
@@ -2298,4 +2296,36 @@ fn kept_cursor_is_refused_for_a_statement_with_parameters() {
     assert!(opened.is_none());
     // The ordinary run reports the missing parameter rather than reading it as NULL.
     assert!(conn.query("SELECT a FROM p WHERE a = :x", &[]).is_err());
+}
+
+#[test]
+fn a_collation_is_written_and_a_change_rebuilds_the_table() {
+    use gogosql_abstractions::{ColumnDefinition, TableDefinition};
+    let d = SqliteDialect::instance();
+    let mut name = ColumnDefinition::new("name", "TEXT");
+    name.original_name = Some("name".into());
+    name.collation = Some("NOCASE".into());
+    let original = TableDefinition {
+        name: "t".into(),
+        columns: vec![name],
+        ..Default::default()
+    };
+    let create = d.ddl().generate_create(d.as_ref(), &original);
+    assert!(
+        create.statements[0].contains("\"name\" TEXT COLLATE NOCASE"),
+        "{:?}",
+        create.statements
+    );
+    let mut modified = original.clone();
+    modified.columns[0].collation = Some("RTRIM".into());
+    let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+    assert!(script.atomic, "{:?}", script.statements);
+    assert!(
+        script
+            .statements
+            .iter()
+            .any(|s| s.contains("TEXT COLLATE RTRIM")),
+        "{:?}",
+        script.statements
+    );
 }

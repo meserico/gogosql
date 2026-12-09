@@ -18,6 +18,7 @@ pub mod export_wizard;
 pub mod import_wizard;
 pub mod local_history;
 pub mod lock;
+pub mod name_prompt;
 pub mod palette;
 pub mod panes;
 pub mod password_prompt;
@@ -183,10 +184,16 @@ impl OverlayStack {
             Order::Middle,
             Id::unique(("overlay", *top_id)).with("dialog"),
         );
+        // A modal the top dialog opens over itself (an `egui::Modal`, drawn above the dialogs)
+        // keeps the focus it holds, so its fields can be typed in.
+        let own_modal = ctx
+            .memory(|m| m.top_modal_layer())
+            .filter(|layer| layer.order > Order::Middle);
         ctx.memory_mut(|m| m.set_modal_layer(top_layer));
         if let Some(focused) = ctx.memory(|m| m.focused())
             && let Some(response) = ctx.read_response(focused)
             && response.layer_id != top_layer
+            && Some(response.layer_id) != own_modal
         {
             ctx.memory_mut(|m| m.surrender_focus(focused));
         }

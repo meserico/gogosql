@@ -426,9 +426,8 @@ pub fn drain(
 
 /// A result written in the format a `/*hint*/` asked for.
 /// Writes `rows` as `hint` asks. The internal columns (a hidden ROWID) are left out by the rule
-/// every result view shares (`shown_ordinals`): an INSERT naming them could not run. Only the
-/// transfer writers, which take owned rows, get a projected copy, and only when there is
-/// something to drop.
+/// every result view shares (`shown_ordinals`): an INSERT naming them could not run. Every
+/// writer reads the shown cells borrowed.
 fn by_hint(
     hint: FormatHint,
     columns: &[ResultColumn],
@@ -448,12 +447,15 @@ fn by_hint(
             source_name: (!table.is_empty()).then(|| table.to_string()),
             ..Default::default()
         };
-        if shown.len() == columns.len() {
-            gogosql_transfer::copy_rows_as(id, columns, rows, &context)
-        } else {
-            let (columns, rows) = gogosql_abstractions::project_shown(columns, rows);
-            gogosql_transfer::copy_rows_as(id, &columns, &rows, &context)
-        }
+        // The shown cells go borrowed: hidden columns are skipped, never copied out.
+        let shown_columns: Vec<ResultColumn> = cols.iter().map(|c| (*c).clone()).collect();
+        gogosql_transfer::copy_rows_as(
+            id,
+            &shown_columns,
+            refs.iter().map(|r| r.iter().copied()),
+            &context,
+            None,
+        )
     };
     match hint {
         FormatHint::Csv => via_transfer("csv").unwrap_or_else(|_| {

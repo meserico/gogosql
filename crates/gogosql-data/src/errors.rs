@@ -223,6 +223,38 @@ pub fn no_server_info() -> GgsError {
     raise(error("DataError_NoServerInfo", "GGS-CONN-0008"))
 }
 
+// ---- importing a connection string ---------------------------------------------------------
+
+/// The engine has no reader of connection strings.
+pub fn import_not_supported() -> GgsError {
+    raise(error("DataError_ImportNotSupported", "GGS-CONN-0009"))
+}
+
+/// The text breaks the `keyword=value;` form at byte `offset`.
+pub fn import_malformed(offset: usize) -> GgsError {
+    raise(
+        error("DataError_ImportMalformed", "GGS-CONN-0010")
+            .arg(offset)
+            .technical(format!(
+                "The connection string is malformed at position {offset}: expected keyword=value."
+            )),
+    )
+}
+
+/// Nothing in the text fills a field.
+pub fn import_nothing_recognised() -> GgsError {
+    raise(error("DataError_ImportNothingRecognised", "GGS-CONN-0011"))
+}
+
+/// Several engines read the text and none of them is the one chosen; `engines` names them.
+pub fn import_ambiguous(engines: &str) -> GgsError {
+    raise(
+        error("DataError_ImportAmbiguous", "GGS-CONN-0012")
+            .arg(engines)
+            .technical(format!("The connection string could belong to {engines}.")),
+    )
+}
+
 pub fn command_timed_out(seconds: u32) -> GgsError {
     let mut detail = error("DataError_CommandTimedOut", "GGS-SES-0007")
         .severity(ErrorSeverity::Warning)

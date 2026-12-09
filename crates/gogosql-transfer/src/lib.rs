@@ -21,7 +21,7 @@ pub mod text;
 
 pub use catalogue::export_catalogue;
 pub use colors::ExportColors;
-pub use copy::{COPY_FORMATS, copy_rows_as};
+pub use copy::{COPY_FORMATS, COPY_TOO_LARGE_CODE, copy_rows_as, is_copy_too_large};
 pub use endpoint::{CatalogueSource, TransferEndpoint};
 pub use errors::TransferError;
 pub use format::{

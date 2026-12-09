@@ -211,7 +211,7 @@ impl Demo {
             "designer" => node("orders").map(|node| AppCommand::OpenTableDesigner {
                 session: session.clone(),
                 node,
-                tab: crate::documents::table_designer::DesignerTab::Structure,
+                tab: crate::documents::table_designer::DesignerTab::Columns,
             }),
             "view" => node("v_customer_totals").map(|node| AppCommand::OpenViewEditor {
                 session: session.clone(),

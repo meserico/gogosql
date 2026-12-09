@@ -838,9 +838,18 @@ pub struct QueryBuilderDocument {
     /// The box being moved.
     moving: Option<String>,
     sql: String,
+    /// The SQL last kept (opened in an editor, or read back from SQL): the design holds
+    /// unsaved work while `sql` differs from it.
+    kept_sql: String,
+    /// The table the builder was opened on is still being read: it is where the design starts,
+    /// not an edit.
+    opening: bool,
     warnings: Vec<String>,
     /// The name being typed for "Save as view", while its dialog is up.
     view_name: Option<String>,
+    /// Set when the view-name dialog opens: its field takes the focus once, so Tab can still
+    /// reach the buttons.
+    view_name_focus: bool,
     /// The SQL being typed in the "Load SQL" dialog, while it is up.
     load_sql: Option<String>,
     /// A statement read back from SQL, waiting for its tables' definitions.
@@ -880,8 +889,11 @@ impl QueryBuilderDocument {
             dragging: None,
             moving: None,
             sql: String::new(),
+            kept_sql: String::new(),
+            opening: node.is_some(),
             warnings: Vec::new(),
             view_name: None,
+            view_name_focus: false,
             load_sql: None,
             loading: None,
             load_notes: Vec::new(),
@@ -912,7 +924,8 @@ impl QueryBuilderDocument {
             .category(BackgroundTaskCategory::Metadata)
             .owner(session.id().to_string());
         // A box with no column list is still usable, and the warnings say so.
-        self.adding.push(state.spawn(descriptor, move |_, _| {
+        self.adding.push(state.spawn(descriptor, move |_, cancel| {
+            cancel.check()?;
             let definition = session.table_definition(&node).ok().flatten();
             Ok((node, definition))
         }));
@@ -942,14 +955,14 @@ impl QueryBuilderDocument {
         let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
             .category(BackgroundTaskCategory::Metadata)
             .owner(session.id().to_string());
-        let pending = state.spawn(descriptor, move |_, _| {
-            Ok(found
-                .into_iter()
-                .map(|(alias, node)| {
-                    let definition = session.table_definition(&node).ok().flatten();
-                    (alias, node, definition)
-                })
-                .collect())
+        let pending = state.spawn(descriptor, move |_, cancel| {
+            let mut out = Vec::with_capacity(found.len());
+            for (alias, node) in found {
+                cancel.check()?;
+                let definition = session.table_definition(&node).ok().flatten();
+                out.push((alias, node, definition));
+            }
+            Ok(out)
         });
         // A statement loaded again replaces the one still waiting for its tables; dropping
         // that one's `Pending` cancels it.
@@ -1208,6 +1221,13 @@ impl QueryBuilderDocument {
         }
     }
 
+    /// Opens the generated SQL in a new SQL editor, which then holds it: the design counts as
+    /// saved.
+    fn keep_in_editor(&mut self, state: &mut AppState) {
+        self.send_sql(state, self.sql.clone(), false);
+        self.kept_sql = self.sql.clone();
+    }
+
     fn send_sql(&self, state: &mut AppState, sql: String, run: bool) {
         state.send(
             EditorRequest {
@@ -1235,7 +1255,9 @@ impl QueryBuilderDocument {
             let r = ui
                 .add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY))
                 .labelled_by(label.id);
-            r.request_focus();
+            if std::mem::take(&mut self.view_name_focus) {
+                r.request_focus();
+            }
             let valid = !name.trim().is_empty();
             if !valid {
                 ui.label(
@@ -1885,6 +1907,16 @@ impl Document for QueryBuilderDocument {
         Some(self.session.clone())
     }
 
+    fn has_unsaved_work(&self) -> bool {
+        self.sql != self.kept_sql
+    }
+
+    /// The builder has no file of its own: its query is kept in a new SQL editor tab.
+    fn save_work(&mut self, state: &mut AppState) -> bool {
+        self.keep_in_editor(state);
+        true
+    }
+
     fn relocalize(&mut self) {
         // The warnings are sentences in the user's language, written when the query changes.
         self.refresh();
@@ -1931,6 +1963,11 @@ impl Document for QueryBuilderDocument {
                 index += 1;
             }
         }
+        if self.opening && self.adding.is_empty() {
+            self.opening = false;
+            self.refresh();
+            self.kept_sql = self.sql.clone();
+        }
         if let Some((_, pending)) = &mut self.loading
             && let Some(result) = pending.poll()
         {
@@ -1941,7 +1978,9 @@ impl Document for QueryBuilderDocument {
                     self.design
                         .load_query(&read.query, tables, dialect.as_ref());
                     self.load_notes = read.unsupported;
-                    changed = true;
+                    // What was read back is not new work.
+                    self.refresh();
+                    self.kept_sql = self.sql.clone();
                 }
                 Err(error) if !error.is_cancelled() => {
                     state.report(&error, "Query_CatalogueFailed");
@@ -2108,8 +2147,11 @@ impl Document for QueryBuilderDocument {
         }
         match action {
             Some(0) => self.send_sql(state, self.sql.clone(), true),
-            Some(1) => self.send_sql(state, self.sql.clone(), false),
-            Some(2) => self.view_name = Some(String::new()),
+            Some(1) => self.keep_in_editor(state),
+            Some(2) => {
+                self.view_name = Some(String::new());
+                self.view_name_focus = true;
+            }
             _ => {}
         }
         self.view_name_dialog(ui, state);

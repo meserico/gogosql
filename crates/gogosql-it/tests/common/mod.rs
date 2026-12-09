@@ -1335,6 +1335,76 @@ pub fn designer_column_comment(session: &Session, node: &MetadataNode) {
     );
 }
 
+/// The `name` column's own collation is listed, set, read back, changed and dropped through
+/// the designer's DDL; read back unchanged the table needs no statement.
+#[allow(dead_code)]
+pub fn designer_column_collation(
+    session: &Session,
+    node: &MetadataNode,
+    first: &str,
+    second: &str,
+) {
+    let read = || {
+        session.invalidate(None);
+        let d = session
+            .table_definition(node)
+            .expect("table definition")
+            .expect("a definition");
+        let i = d
+            .columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case("name"))
+            .expect("a name column");
+        (d, i)
+    };
+    let dialect = session.dialect();
+    assert!(dialect.ddl().supports_column_collation());
+    let listed = session
+        .collations(&gogosql_abstractions::CancellationToken::none())
+        .expect("collations");
+    for wanted in [first, second] {
+        assert!(
+            listed.iter().any(|c| c.eq_ignore_ascii_case(wanted)),
+            "{wanted} not listed among {} collations",
+            listed.len()
+        );
+    }
+    let save = |before: &gogosql_abstractions::TableDefinition,
+                after: &gogosql_abstractions::TableDefinition| {
+        let script = dialect
+            .ddl()
+            .generate_alter(dialect.as_ref(), before, after);
+        assert!(script.limitations.is_empty(), "{:?}", script.limitations);
+        assert!(script.has_statements(), "no statements for the collation");
+        for statement in &script.statements {
+            exec_raw(session, statement);
+        }
+        script.statements
+    };
+    let (original, i) = read();
+    assert_eq!(
+        original.columns[i].collation, None,
+        "the default is no collation of its own"
+    );
+    let mut current = original;
+    for wanted in [Some(first), Some(second), None] {
+        let mut changed = current.clone();
+        changed.columns[i].collation = wanted.map(str::to_string);
+        let script = save(&current, &changed);
+        let (after, i) = read();
+        assert_eq!(
+            after.columns[i].collation.as_deref().map(str::to_lowercase),
+            wanted.map(str::to_lowercase),
+            "collation not read back; script: {script:#?}"
+        );
+        let again = dialect
+            .ddl()
+            .generate_alter(dialect.as_ref(), &after, &after);
+        assert!(!again.has_statements(), "{:?}", again.statements);
+        current = after;
+    }
+}
+
 /// A grid write with the default options, without Stop or timeout.
 #[allow(dead_code)]
 pub fn apply_grid(

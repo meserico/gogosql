@@ -15,6 +15,8 @@ One fuzzy search over everything you can open.
   path in it plus their `-- keyword:` when they have one) join as soon as they are read from
   disk in the background; the objects of every open connection are searched on the servers in
   the background ("Searching the servers…"), and those searches stop when the palette closes.
+  Commands of one engine only (LISTEN / NOTIFY, Query Store, SQLCMD mode, Explain analyze) are
+  listed only when the active connection's engine supports them.
   Enter opens the selected entry; a saved query opens in a new editor on the active
   connection, or brings the editor that already holds it to the front. With privacy mode on,
   a bookmark's label and connection name show masked, as in the Bookmarks panel; the

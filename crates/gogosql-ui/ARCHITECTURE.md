@@ -7,15 +7,17 @@ The user interface is an eframe/egui application. `gogosql-app` only calls `gogo
 | Module | What it holds |
 | --- | --- |
 | `app.rs` | `GoGoSqlApp`: window layout (title bar, dock, status bar, overlays, toasts), global shortcuts, background polling, and **the** `AppCommand` dispatcher. |
+| `app/work.rs`, `app/work/scope.rs` | Work sessions (tabs, layout, switching, autosave); `scope` keeps each session's own saved connections (one file per session), folders and open connections apart: `AppState::sessions` lists the session in front only, `all_sessions` every one. |
 | `commands.rs` | `AppCommand` (**Command** pattern): every user action as a value, including the phase-2 variants. |
 | `state.rs` | `AppState` (**Facade**): services (sessions, tasks, notifications, error reporter, stores, settings) and the command queue. Every view receives `&mut AppState` and nothing else. |
 | `docking.rs` | egui_dock integration: `Tab` (tool or document), default layout (left 24 %, bottom 26 %), `ShellTabViewer`. |
 | `documents/` | `Document` trait (**State** pattern) and its implementations: `welcome`, `sql_editor`, `data_editor`. |
 | `editor/` | The SQL text editor widget: `code_editor` (TextEdit + gutter + find/replace + go to line + async completion), `highlight` (colouring from `gogosql_sql::tokenizer`), `text_ops` (pure, tested), `snippets`. |
 | `results/` | Results area: `ResultsPane` (tabs, pinning), `grid` (virtualised editable grid), `cards` (affected rows / schema change / messages / error), `plan`, `value_viewer`, `copy` (TSV/CSV/JSON/Markdown/INSERT). |
-| `tools/` | Dock tools: explorer, connections, properties, task center / notifications / messages (`activity`), query history. |
+| `tools/` | Dock tools: explorer, connections (with `folders`: the nested connection folders, their tree, menus and drops), properties, task center / notifications / messages (`activity`), query history. |
 | `overlays/` | In-window dialogs: `OverlayStack` + `Overlay` trait (a barrier dialog, the lock screen, stays on top of any pushed after it); confirmation, connection editor, preferences, about, SQL preview. |
-| `shell/` | Window chrome: title bar + menus, status bar, toasts, resize handles. |
+| `shell/` | Window chrome: title bar + menus, status bar, toasts, resize handles, the strips and sliding overlay of minimized tool panels. |
+| `updates.rs` | The application update as the interface shows it: the check (start and Help), the card (available, downloading, ready, updated, failed), "Restart now"; the work is `gogosql_update`'s. |
 | `phase2.rs` | Entry points of every phase-2 feature (currently an information toast). |
 | `stores.rs` | **Adapter** over `gogosql_persistence`, with one background writer thread for the query history, local history, work sessions and the interface's small files (deployment cart, explorer preferences, bookmarks, window placement). |
 | `script_files.rs` | Reading scripts within the editor's size limit and writing them atomically (both called from background tasks). |
@@ -33,8 +35,10 @@ The user interface is an eframe/egui application. `gogosql-app` only calls `gogo
   the end of the frame. Confirmations carry the commands to run on "yes".
 * **Every visible string goes through `gogosql_localization`** (`i18n::t`, `tf`; counts use plural placeholders in the strings, see the architecture document). New keys are added
   to all five resource files.
-* **Closing a document always goes through `AppCommand::CloseDocument`**, so the unsaved-work
-  question is asked in one place; Quit counts every document with unsaved work.
+* **Closing a document always goes through `AppCommand::CloseDocuments`** and `app/closing.rs`,
+  so the unsaved-work question is asked in one place (tab X, middle-click, Close / Close others
+  / Close all, Quit). A document reports `has_unsaved_work`, starts its own save with
+  `save_work`, and reports `is_saving` / `poll_save`; the tab closes once the save landed.
 
 ## Adding a phase-2 feature
 

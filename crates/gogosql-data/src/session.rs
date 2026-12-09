@@ -298,6 +298,8 @@ pub struct Session {
     running_cancel: Mutex<Option<SharedCancel>>,
     /// Children per node id (`ROOT_KEY` for roots).
     metadata_cache: Mutex<HashMap<String, Vec<MetadataNode>>>,
+    /// The engine's collation names, read once per connection ([`Session::collations`]).
+    collations: Mutex<Option<Arc<Vec<String>>>>,
     transaction: Mutex<TransactionState>,
     translators: TranslatorChain,
     listeners: RwLock<Vec<SharedStateListener>>,
@@ -409,6 +411,7 @@ impl Session {
             close_requested: AtomicBool::new(false),
             running_cancel: Mutex::new(None),
             metadata_cache: Mutex::new(HashMap::new()),
+            collations: Mutex::new(None),
             transaction: Mutex::new(TransactionState::default()),
             translators,
             listeners: RwLock::new(Vec::new()),
@@ -2523,6 +2526,23 @@ impl Session {
         self.with_reader_cancellable(cancel, |conn| {
             catalog.table_definition(conn, dialect.as_ref(), node)
         })
+    }
+
+    /// The collations a column can be given, read from the catalogue once and kept for the
+    /// session's life (a server's collations do not change under a connection); empty where
+    /// the engine lists none. Blocking: call it from a background task.
+    pub fn collations(&self, cancel: &CancellationToken) -> GgsResult<Arc<Vec<String>>> {
+        if let Some(cached) = self.collations.lock().clone() {
+            return Ok(cached);
+        }
+        let catalog = self.provider.catalog();
+        let dialect = self.dialect();
+        let read =
+            Arc::new(self.with_reader_cancellable(cancel, |conn| {
+                catalog.collations(conn, dialect.as_ref())
+            })?);
+        *self.collations.lock() = Some(read.clone());
+        Ok(read)
     }
 
     /// Asks the server for objects whose name contains `text` and finds each again in the tree,

@@ -121,7 +121,7 @@ fn harness(start: Start) -> Harness<'static, Screen> {
                                 1,
                                 session.clone(),
                                 node,
-                                DesignerTab::Structure,
+                                DesignerTab::Columns,
                             )
                         }
                     });
@@ -165,8 +165,13 @@ fn wait(h: &mut Harness<'static, Screen>, mut done: impl FnMut(&Harness<'static,
     panic!("timed out");
 }
 
-/// Replaces the text of the field named `name` with `text`.
+/// Replaces the text of the field named `name` with `text`. The table's name is edited in
+/// place: its title is clicked first when it shows.
 fn set_text(h: &mut Harness<'static, Screen>, name: &str, text: &str) {
+    if name == "Table" && h.query_by_label("Rename t").is_some() {
+        h.get_by_label("Rename t").click();
+        h.run_steps(2);
+    }
     let field = h
         .get_all_by_label(name)
         .find(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput)
@@ -267,15 +272,19 @@ fn column_fields_are_named_after_their_header_and_column() {
     let mut h = harness(Start::NewTable);
     h.run_steps(3);
     for name in [
-        "Nullable, column id",
+        "Column, column id",
+        "Type, column id",
+        "Allow NULL, column id",
         "Primary key, column id",
         "Auto-increment, column id",
-        "Stored (persisted), column id",
         "Default, column id",
         "Computed, column id",
         "Comment, column id",
     ] {
-        assert!(h.query_by_label(name).is_some(), "{name} is named");
+        assert!(
+            h.query_all_by_label(name).next().is_some(),
+            "{name} is named"
+        );
     }
 }
 
@@ -315,4 +324,75 @@ fn a_partly_applied_script_is_not_run_again() {
     // Everything the design asks for is on the server now: nothing is left to run.
     let script = h.state().document.as_ref().unwrap().script().to_string();
     assert!(script.trim().is_empty(), "{script}");
+}
+
+/// Edits made while the Apply dialog is open are not lost when its script runs: the table is
+/// read back and the edits stay, diffed against it. Apply stays disabled meanwhile, so the same
+/// script is never queued twice.
+#[test]
+fn edits_made_during_an_apply_are_kept() {
+    let mut h = harness(Start::NewTable);
+    h.run_steps(3);
+    set_text(&mut h, "Table", "kept");
+    h.get_by_label_contains("Apply").click();
+    h.run_steps(2);
+    assert!(h.state().overlay.is_some(), "Apply opens the dialog");
+    h.get_by_label_contains("Add column").click();
+    h.run_steps(2);
+    assert!(
+        h.get_by_label_contains("Apply (")
+            .accesskit_node()
+            .is_disabled(),
+        "a second Apply waits for the dialog"
+    );
+    h.get_by_label("Run").click();
+    wait(&mut h, |h| {
+        h.query_by_label_contains("Close").is_some() && h.query_by_label("Run").is_none()
+    });
+    h.state_mut().overlay = None;
+    wait(&mut h, |h| {
+        h.query_by_label_contains("Loading").is_none()
+            && h.query_by_label_contains("Add column").is_some()
+    });
+    let s = session(&h);
+    assert_eq!(
+        columns(&s, "kept"),
+        1,
+        "the dialog ran the script it was given"
+    );
+    let document = h.state().document.as_ref().unwrap();
+    assert!(
+        document.has_unsaved_work(),
+        "the added column is still in the design"
+    );
+    let script = document.script().to_string();
+    assert!(
+        script.to_uppercase().contains("ADD COLUMN") && !script.contains("CREATE TABLE"),
+        "{script}"
+    );
+    apply(&mut h);
+    assert_eq!(columns(&s, "kept"), 2);
+}
+
+/// Each part of an index and each pair of a foreign key has its own accessible name.
+#[test]
+fn index_parts_and_key_pairs_are_named_apart() {
+    let mut h = harness(Start::NewTable);
+    h.run_steps(3);
+    h.get_by_label("Keys & indexes").click();
+    h.run_steps(2);
+    h.get_by_label_contains("Add index").click();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Column, part 1 of ix_").is_some());
+    assert!(h.query_by_label_contains("Order, part 1 of ix_").is_some());
+    h.get_by_label("Foreign keys").click();
+    h.run_steps(2);
+    h.get_by_label_contains("Add foreign key").click();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Column, part 1 of fk_").is_some());
+    assert!(
+        h.query_all_by_label_contains("referenced column, part 1 of fk_")
+            .next()
+            .is_some()
+    );
 }

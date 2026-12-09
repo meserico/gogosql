@@ -1,6 +1,7 @@
 //! The window chrome: title bar, status bar, toasts and the edge resize handles a frameless
 //! window needs.
 
+pub mod minimized;
 pub mod resize;
 pub mod sessions_page;
 pub mod statusbar;

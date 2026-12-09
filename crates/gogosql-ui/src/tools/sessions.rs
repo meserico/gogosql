@@ -54,7 +54,7 @@ fn session_node(ui: &mut Ui, state: &mut AppState, s: &SessionSummary, p: &Palet
         egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, s.active);
     let header = ui.horizontal(|ui| {
         collapsing.show_toggle_button(ui, egui::collapsing_header::paint_default_icon);
-        ui.label(RichText::new("●").color(p.session(s.color)));
+        ui.label(RichText::new("●").color(p.session_color(s.color)));
         let mut text = RichText::new(&s.name);
         if s.active {
             text = text.strong();
@@ -88,8 +88,11 @@ fn session_node(ui: &mut Ui, state: &mut AppState, s: &SessionSummary, p: &Palet
             ui.close();
         }
         ui.menu_button(t("Sessions_ChangeColor"), |ui| {
-            crate::shell::sessions_page::color_items(ui, p, Some(s.color), |c| {
-                state.send(wb(W::SetWorkSessionColor(s.id, c)));
+            crate::shell::sessions_page::color_items(ui, p, s.color.palette_index(), |c| {
+                state.send(wb(W::SetWorkSessionColor(
+                    s.id,
+                    crate::theme::SessionColor::Palette(c),
+                )));
             });
         });
         if !s.active {

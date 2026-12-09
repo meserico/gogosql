@@ -41,6 +41,9 @@ impl Change {
 
 /// What a run of changes produced: the failures, then the list read afterwards.
 struct Landed {
+    /// The connections file the batch ran on: a list read for a session no longer in front
+    /// is not shown.
+    file: std::path::PathBuf,
     failures: Vec<(GgsError, &'static str)>,
     saved: Result<Vec<ConnectionDescriptor>, GgsError>,
 }
@@ -74,6 +77,7 @@ impl SavedConnections {
                 .filter_map(|change| change.apply(&saver))
                 .collect();
             Ok(Landed {
+                file: saver.file().to_path_buf(),
                 failures,
                 saved: saver.load(),
             })
@@ -88,7 +92,10 @@ impl SavedConnections {
                 state.report(error, key);
             }
             match landed.saved {
-                Ok(saved) => state.set_saved_connections(saved),
+                Ok(saved) if landed.file == state.stores.connections_file() => {
+                    state.set_saved_connections(saved)
+                }
+                Ok(_) => {}
                 Err(error) => {
                     state.report(&error, "Connection_SavedLoadFailed");
                 }

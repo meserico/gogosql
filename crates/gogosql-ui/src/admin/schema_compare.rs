@@ -333,6 +333,9 @@ impl CompareOptions {
             if self.ignore_comments {
                 column.comment = there.comment.clone();
             }
+            if self.ignore_collation {
+                column.collation = there.collation.clone();
+            }
         }
     }
 
@@ -1664,6 +1667,17 @@ fn diff_with(
         };
         for c in &mut wanted.columns {
             c.type_name = gogosql_transfer::db_copy::map_type(&c.type_name, se, te);
+            // Collation names are the engine's own: across engines the target keeps its own
+            // (or its default), never a name it does not know.
+            if se != te {
+                c.collation = found
+                    .and_then(|t| {
+                        t.columns
+                            .iter()
+                            .find(|x| x.name.eq_ignore_ascii_case(&c.name))
+                    })
+                    .and_then(|x| x.collation.clone());
+            }
         }
         match found {
             None => {

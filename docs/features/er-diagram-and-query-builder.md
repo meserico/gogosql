@@ -12,8 +12,9 @@ from tables you drop on a canvas, and can read an existing SELECT back for visua
   menu on a table > ER Diagram; on a multi-selection of tables > ER Diagram.
 - **How:** each table is a box with its columns and keys; each foreign key is a line between two
   boxes. Boxes are laid out automatically and can be dragged; the canvas pans and zooms (Zoom in,
-  Zoom out, Fit). Read again reloads the tables.
-- **Notes:** tables and foreign-key references are matched by the engine's own name rule, so two tables differing only in case (PostgreSQL, Oracle, MySQL) stay two boxes; at most 150 tables are drawn; the diagram says how many were left out. A dark-theme
+  Zoom out, Fit). Read again reloads the tables: the boxes already drawn stay where they are,
+  tables new to the diagram are placed below them, and the selected table stays selected.
+- **Notes:** tables and foreign-key references are matched by the engine's own name rule, so two tables differing only in case (PostgreSQL, Oracle, MySQL) stay two boxes; columns are matched by the same rule, so `"Id"` and `id` are two rows where the engine tells them apart; at most 150 tables are drawn; the diagram says how many were left out (with Neighbours, also the tables of a schema past the first 300, which are not searched). A dark-theme
   view is in [22-er-diagram-dark](../screenshots/22-er-diagram-dark.png).
 
 ## Keyboard and screen readers
@@ -22,15 +23,18 @@ from tables you drop on a canvas, and can read an existing SELECT back for visua
   (wrapping around), and the table reached is selected and brought into view. Screen readers
   announce each table with its name, column count and columns (type, primary key, the table a
   column references, nullable), and each relationship as "Relationship name: table (columns)
-  references table (columns)".
+  references table (columns)". Notes are reached with Tab too, even out of view; Enter opens the
+  focused note for editing. Header colour in the toolbar sets the selected table's colour, and
+  in edit mode Link to adds a foreign key from the selected table without a drag. Escape closes
+  the note editor, the Add column form and the Print / Export PDF window.
 
 ## Neighbours
 
-- **Where:** View menu of the diagram > Neighbours (FK hops), when the diagram was opened from
-  selected tables.
+- **Where:** View menu of the diagram > Neighbours (FK hops): N…, when the diagram was opened
+  from selected tables; it asks the number.
 - **How:** adds the tables reachable through foreign keys, from 0 to 5 hops away. The diagram is
-  read again once the value settles (the drag released, a value typed or stepped), not at every
-  step of a drag, and the connection's cached catalogue is kept (only Refresh reads it anew). The
+  read again once the number is accepted, and the connection's cached catalogue is kept (only
+  Refresh reads it anew). The
   value is kept with the diagram in the work session.
 
 ## View options
@@ -44,7 +48,9 @@ from tables you drop on a canvas, and can read an existing SELECT back for visua
 - **Where:** Layout menu of the diagram; right-click on a table.
 - **How:** Save layout… and Open layout… store the box positions, notes and colours in a file.
   Add note places a free-text note on the canvas (Delete note removes it). Header colour gives a
-  table its own colour; Default colour resets it.
+  table its own colour; **Custom colour…** opens the colour picker (the one work sessions use:
+  presets, recent colours, spectrum, hex and RGB) on the table's colour, and OK applies it;
+  Default colour resets it.
 - **Notes:** notes and colours live only in a layout file: once they differ from the last layout
   saved or opened, closing the diagram asks first.
 
@@ -83,7 +89,12 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
 
 - **Where:** Export as menu of the diagram; Print….
 - **How:**
-  - Save as PNG…, Save as SVG…, Export PDF….
+  - Save as PNG…, Save as SVG…, Export PDF…. Every picture shows what the canvas shows: the
+    notation (Simple lines, Crow's foot, IDEF1X), the header colours and the notes. The PNG
+    fits the diagram into the view, takes it and puts the view back; when the diagram does not
+    fit even at the smallest zoom, it says the picture is cut ("Picture cut") and suggests SVG or
+    PDF. Save as PNG… is unavailable while the Print / Export PDF window is open, so the
+    window never ends up in the picture.
   - Text formats, saved to a file or copied (Copy as …): Mermaid, PlantUML, Graphviz DOT and
     draw.io (the draw.io file keeps the boxes where you placed them). Names holding quotes,
     braces or line breaks are escaped in every format, so the file always opens. Each table's
@@ -98,10 +109,13 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
     tiled over many pages does not grow the file page by page.
 - **Notes:** when no print spooler is found, or when the default printer is used and the
   spooler cannot print (no default destination), the diagram is opened as a PDF to print from
-  the viewer; a failure on a chosen printer is reported. When the dialog opens, the fonts for
+  the viewer; a failure on a chosen printer is reported. On Windows without SumatraPDF the PDF
+  goes to the PDF application's own print command, which prints one copy: when more were asked
+  for, the notice says so. The helper programs run without opening a console window. When the dialog opens, the fonts for
   text beyond Latin-1 are chosen in the background ("Checking the fonts for the diagram's
   text…"), each installed font read once, and the export or print button waits for them; the
-  job then reuses them. Every print writes its own temporary file. Building the PDF, writing the files and sending them to the printer run in the
+  job then reuses them; when the diagram's text changes while the window is open (a refresh,
+  a note), they are chosen again. Every print writes its own temporary file. Building the PDF, writing the files and sending them to the printer run in the
   background (they show in the Task Center), so the window stays responsive; a print failure
   carries the code `GGS-ER-0001`, a file that is not a layout `GGS-ER-0002`.
 
@@ -139,6 +153,9 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
   - The Generated SQL updates as you edit; Run, Open in editor or Save as view.
   - Save as view writes the CREATE VIEW without the Limit rows value (a preview setting) and
     without the sorts, since a view has no order.
+  - A query not yet kept (by Open in editor) is unsaved work: closing the builder asks
+    "Save changes to "Query builder"?", and **Save** opens the query in a new SQL editor before
+    the builder closes.
 - **Notes:** warnings point out cross joins, filters or sorts on ungrouped columns, and combined
   queries with a different number of columns. A dark-theme view is in
   [23-query-builder-dark](../screenshots/23-query-builder-dark.png).

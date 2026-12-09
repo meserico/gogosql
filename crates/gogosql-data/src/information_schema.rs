@@ -79,6 +79,12 @@ pub trait InformationSchemaHooks: Send + Sync {
         None
     }
 
+    /// The query listing the collations a column can take, one name per row in the first
+    /// column (see [`CatalogReader::collations`]); `None` where the engine lists none.
+    fn collations_query(&self) -> Option<&'static str> {
+        None
+    }
+
     /// The catalogue this session is attached to, when the engine reports more than one through
     /// its information schema. DuckDB always lists its own `system` and `temp` catalogues next to
     /// the user's database, so without this the tree shows several schemas with the same name.
@@ -303,6 +309,16 @@ impl<H: InformationSchemaHooks> CatalogReader for InformationSchemaCatalog<H> {
         node: &MetadataNode,
     ) -> GgsResult<Option<TableDefinition>> {
         table_definition(&self.0, conn, dialect, node)
+    }
+    fn collations(
+        &self,
+        conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+    ) -> GgsResult<Vec<String>> {
+        match self.0.collations_query() {
+            Some(sql) => conn.query_strings(sql, &[]),
+            None => Ok(Vec::new()),
+        }
     }
     fn find_objects(
         &self,

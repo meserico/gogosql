@@ -182,20 +182,33 @@ impl Document for WelcomeDocument {
                             ui.set_max_width(width);
                             for descriptor in state.saved_connections.iter().take(6) {
                                 let env = p.environment(descriptor.environment);
+                                // The environment ring is a glyph; the dot inside it is painted at
+                                // the glyph's measured centre, so it stays in the ring whatever the
+                                // padding or font.
+                                let ring = RichText::new(icons::ENVIRONMENT).color(env);
                                 let r = ui.add(
-                                    egui::Button::new(RichText::new(format!(
-                                        "{}  {}",
-                                        icons::ENVIRONMENT,
-                                        crate::workspace::connection_name(descriptor)
-                                    )))
+                                    egui::Button::new((
+                                        ring,
+                                        crate::workspace::connection_name(descriptor),
+                                    ))
                                     .min_size(Vec2::new(0.0, 28.0)),
                                 );
-                                // The environment dot carries the colour.
-                                ui.painter().circle_filled(
-                                    r.rect.left_center() + Vec2::new(16.0, 0.0),
-                                    4.0,
-                                    env,
+                                let glyph_width = ui.fonts_mut(|f| {
+                                    f.layout_no_wrap(
+                                        icons::ENVIRONMENT.to_owned(),
+                                        egui::TextStyle::Button.resolve(ui.style()),
+                                        env,
+                                    )
+                                    .size()
+                                    .x
+                                });
+                                let centre = egui::pos2(
+                                    r.rect.left()
+                                        + ui.spacing().button_padding.x
+                                        + glyph_width / 2.0,
+                                    r.rect.center().y,
                                 );
+                                ui.painter().circle_filled(centre, glyph_width * 0.22, env);
                                 if r.on_hover_text(t("Connection_Open")).clicked() {
                                     chosen = Some(descriptor.clone());
                                 }

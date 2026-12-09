@@ -192,6 +192,7 @@ mod tests {
         "ext.editorFontFile",
         "ext.explorerLayout",
         "ext.welcomeShown",
+        "ext.recentColors",
         "ext.tabWidth",
         "ext.insertSpaces",
         "ext.wordWrap",
@@ -206,6 +207,7 @@ mod tests {
         "ext.shortcuts",
         "ext.reconnectAnswer",
         "ext.ai.model",
+        "ext.updates",
     ];
 
     fn leaves(value: &Value, path: String, out: &mut Vec<(String, Value)>) {

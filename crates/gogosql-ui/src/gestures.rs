@@ -22,6 +22,9 @@ pub const SAVE_FILE: KeyboardShortcut = KeyboardShortcut::new(COMMAND, Key::S);
 pub const ER_APPLY_PENDING: KeyboardShortcut = SAVE_FILE;
 pub const SAVE_FILE_AS: KeyboardShortcut =
     KeyboardShortcut::new(COMMAND.plus(Modifiers::SHIFT), Key::S);
+/// Hides the minimized tool panel sliding over the workspace.
+pub const HIDE_MINIMIZED_PANEL: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::NONE, Key::Escape);
 pub const RESET_LAYOUT: KeyboardShortcut =
     KeyboardShortcut::new(COMMAND.plus(Modifiers::SHIFT), Key::R);
 /// F5 executes on every platform (the whole script, or the selection when there is one).

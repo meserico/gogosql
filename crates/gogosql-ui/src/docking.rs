@@ -3,18 +3,18 @@
 //! Messages, Query History).
 //!
 //! Documents live *in* the dock tree as `Box<dyn Document>`; closing one always goes through
-//! [`AppCommand::CloseDocument`], so the unsaved-work question is asked in one place.
+//! [`AppCommand::CloseDocuments`], so the unsaved-work question is asked in one place.
 
 use crate::commands::AppCommand;
 use crate::documents::{Document, DocumentId};
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 use crate::icons;
 use crate::state::AppState;
 use crate::theme::Palette;
 use crate::tools::Tools;
 use egui::{Color32, CornerRadius, Id, Margin, Stroke, Ui, WidgetText};
 use egui_dock::tab_viewer::OnCloseResponse;
-use egui_dock::{DockState, NodeIndex, SurfaceIndex, TabViewer};
+use egui_dock::{DockEdge, DockState, MinimizedTab, NodeIndex, SurfaceIndex, TabViewer};
 
 /// The tool panels of the shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -439,12 +439,18 @@ impl ShellTabViewer<'_> {
                 let color = d.session().and_then(|s| {
                     gogosql_abstractions::connection_options::connection_color(s.descriptor())
                 });
-                (dirty, color).hash(&mut h);
+                // A tab waiting for its save to close says so.
+                let saving = self.state.closing_documents.contains(&d.id());
+                (dirty, color, saving).hash(&mut h);
                 let icon = d.icon();
                 self.titles.get(id, h.finish(), || {
                     let title = d.title();
                     let dot = if dirty { "• " } else { "" };
-                    let text = format!("{icon}  {dot}{title}");
+                    let text = if saving {
+                        format!("{icon}  {dot}{}", tf("Shell_TabSaving", &[&title]))
+                    } else {
+                        format!("{icon}  {dot}{title}")
+                    };
                     let widget = match color {
                         Some([r, g, b]) => {
                             let mut job = egui::text::LayoutJob::default();
@@ -513,8 +519,8 @@ impl TabViewer for ShellTabViewer<'_> {
             let doc_id = d.id();
             popup.show(|ui| {
                 if ui.button(t("Common_Close")).clicked() {
-                    self.state.send(AppCommand::CloseDocument {
-                        id: doc_id,
+                    self.state.send(AppCommand::CloseDocuments {
+                        ids: vec![doc_id],
                         force: false,
                     });
                     ui.close();
@@ -532,8 +538,8 @@ impl TabViewer for ShellTabViewer<'_> {
             Tab::Tool(_) => OnCloseResponse::Close,
             Tab::Document(d) => {
                 // Closing goes through the shell, which asks about unsaved work first.
-                self.state.send(AppCommand::CloseDocument {
-                    id: d.id(),
+                self.state.send(AppCommand::CloseDocuments {
+                    ids: vec![d.id()],
                     force: false,
                 });
                 OnCloseResponse::Ignore
@@ -542,14 +548,51 @@ impl TabViewer for ShellTabViewer<'_> {
     }
 
     fn context_menu(&mut self, ui: &mut Ui, tab: &mut Tab, _path: egui_dock::NodePath) {
-        if let Tab::Document(d) = tab
-            && ui.button(t("Common_Close")).clicked()
-        {
-            self.state.send(AppCommand::CloseDocument {
-                id: d.id(),
-                force: false,
-            });
-            ui.close();
+        match tab {
+            Tab::Document(d) => {
+                if self.state.closing_documents.contains(&d.id())
+                    && ui.button(t("Dock_CancelClose")).clicked()
+                {
+                    self.state.send(AppCommand::CancelClose(d.id()));
+                    ui.close();
+                }
+                if ui.button(t("Common_Close")).clicked() {
+                    self.state.send(AppCommand::CloseDocuments {
+                        ids: vec![d.id()],
+                        force: false,
+                    });
+                    ui.close();
+                }
+                if ui.button(t("Dock_CloseOthers")).clicked() {
+                    self.state.send(AppCommand::CloseOtherDocuments(d.id()));
+                    ui.close();
+                }
+                if ui.button(t("Dock_CloseAll")).clicked() {
+                    self.state.send(AppCommand::CloseAllDocuments);
+                    ui.close();
+                }
+            }
+            // Close follows, added by the dock itself.
+            Tab::Tool(kind) => {
+                if ui.button(t("Dock_Minimize")).clicked() {
+                    self.state.send(AppCommand::MinimizeTool(*kind));
+                    ui.close();
+                }
+                if ui.button(t("Dock_Move")).clicked() {
+                    self.state.send(AppCommand::MoveTool(*kind));
+                    ui.close();
+                }
+            }
+        }
+    }
+
+    fn is_minimizable(&self, tab: &Tab) -> bool {
+        matches!(tab, Tab::Tool(_))
+    }
+
+    fn on_minimize(&mut self, tab: &mut Tab) {
+        if let Tab::Tool(kind) = tab {
+            self.state.send(AppCommand::MinimizeTool(*kind));
         }
     }
 
@@ -571,10 +614,151 @@ pub struct HiddenTool {
 }
 
 /// Removes a tool panel from the dock, remembering where it was. `None` when it was not open.
+/// A minimized panel is taken off its strip, remembering where it was docked.
 pub fn hide_tool(dock: &mut DockState<Tab>, kind: ToolKind) -> Option<HiddenTool> {
+    if let Some(index) = minimized_index(dock, kind) {
+        let minimized = dock.minimized_mut().remove(index);
+        return Some(HiddenTool {
+            path: minimized.origin,
+        });
+    }
     let path = dock.find_tab_from(|t| matches!(t, Tab::Tool(k) if *k == kind))?;
     dock.remove_tab(path)?;
     Some(HiddenTool { path })
+}
+
+// ---- minimized tool panels -------------------------------------------------------------------
+//
+// A minimized panel leaves the tree for the dock's own list (vendored egui_dock patch), which
+// keeps the tab, the place it left, the edge it sat against and its size: a **Memento** saved
+// with the layout and dropped with it by Reset layout.
+
+/// Where `kind` sits in the minimized list, if it is minimized.
+pub fn minimized_index(dock: &DockState<Tab>, kind: ToolKind) -> Option<usize> {
+    dock.minimized()
+        .iter()
+        .position(|m| matches!(m.tab, Tab::Tool(k) if k == kind))
+}
+
+/// The minimized tool panels, in the order they were minimized.
+pub fn minimized_tools(dock: &DockState<Tab>) -> impl Iterator<Item = (ToolKind, DockEdge, f32)> {
+    dock.minimized().iter().filter_map(|m| match m.tab {
+        Tab::Tool(kind) => Some((kind, m.edge, m.extent)),
+        Tab::Document(_) => None,
+    })
+}
+
+/// The edge a leaf sits against and its size across that edge: the bottom for a wide leaf on
+/// the bottom edge, else the left or right edge it touches; a leaf touching none (or never laid
+/// out) goes by the panel's usual side.
+fn edge_of(dock: &DockState<Tab>, node: egui_dock::NodePath, kind: ToolKind) -> (DockEdge, f32) {
+    const NEAR: f32 = 2.0;
+    let area = dock.main_surface()[NodeIndex::root()].rect();
+    let leaf = dock[node].rect();
+    if let (Some(a), Some(r)) = (area, leaf)
+        && a.is_finite()
+        && r.is_finite()
+    {
+        let bottom = (r.bottom() - a.bottom()).abs() < NEAR;
+        let left = (r.left() - a.left()).abs() < NEAR;
+        let right = (r.right() - a.right()).abs() < NEAR;
+        if bottom && r.width() > r.height() {
+            return (DockEdge::Bottom, r.height());
+        }
+        if left && !right {
+            return (DockEdge::Left, r.width());
+        }
+        if right && !left {
+            return (DockEdge::Right, r.width());
+        }
+        if bottom {
+            return (DockEdge::Bottom, r.height());
+        }
+    }
+    if kind.is_left() {
+        (DockEdge::Left, 280.0)
+    } else {
+        (DockEdge::Bottom, 220.0)
+    }
+}
+
+/// Minimizes a docked tool panel to the strip of its edge. `false` when it is not docked.
+pub fn minimize_tool(dock: &mut DockState<Tab>, kind: ToolKind) -> bool {
+    let Some(path) = dock.find_tab_from(|t| matches!(t, Tab::Tool(k) if *k == kind)) else {
+        return false;
+    };
+    let (edge, extent) = edge_of(dock, path.node_path(), kind);
+    let Some(tab) = dock.remove_tab(path) else {
+        return false;
+    };
+    dock.minimized_mut().push(MinimizedTab {
+        tab,
+        origin: path,
+        edge,
+        extent,
+    });
+    true
+}
+
+/// Docks a minimized panel back, in front: into the group it left when that group of tools is
+/// still there, otherwise in a new group along its edge, as wide (or tall) as it was.
+pub fn restore_minimized(dock: &mut DockState<Tab>, kind: ToolKind) {
+    let Some(index) = minimized_index(dock, kind) else {
+        return;
+    };
+    let MinimizedTab {
+        tab,
+        origin,
+        edge,
+        extent,
+    } = dock.minimized_mut().remove(index);
+    if let Ok(leaf) = dock.leaf_mut(origin.node_path())
+        && leaf.tabs.iter().any(|t| matches!(t, Tab::Tool(_)))
+    {
+        let at = origin.tab.0.min(leaf.tabs.len());
+        leaf.insert_tab(at, tab);
+        leaf.active = egui_dock::TabIndex(at);
+        return;
+    }
+    let surface = dock.main_surface_mut();
+    let area = surface[NodeIndex::root()].rect().filter(|r| r.is_finite());
+    let share = |across: Option<f32>| {
+        across
+            .filter(|a| *a > 0.0)
+            .map_or(0.25, |a| (extent / a).clamp(0.1, 0.6))
+    };
+    match edge {
+        DockEdge::Left => {
+            surface.split_left(NodeIndex::root(), share(area.map(|r| r.width())), vec![tab]);
+        }
+        DockEdge::Right => {
+            let f = share(area.map(|r| r.width()));
+            surface.split_right(NodeIndex::root(), 1.0 - f, vec![tab]);
+        }
+        DockEdge::Bottom => {
+            let f = share(area.map(|r| r.height()));
+            surface.split_below(NodeIndex::root(), 1.0 - f, vec![tab]);
+        }
+    }
+}
+
+/// Closes a minimized panel: it leaves the strip. `false` when it was not minimized.
+pub fn close_minimized(dock: &mut DockState<Tab>, kind: ToolKind) -> bool {
+    match minimized_index(dock, kind) {
+        Some(index) => {
+            dock.minimized_mut().remove(index);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Starts moving a docked tool panel as press-and-hold does: it follows the pointer until a
+/// click drops it on a dock target (vendored egui_dock patch).
+pub fn start_move(dock: &mut DockState<Tab>, kind: ToolKind) {
+    if let Some(path) = dock.find_tab_from(|t| matches!(t, Tab::Tool(k) if *k == kind)) {
+        dock.start_tab_move(path);
+    }
 }
 
 /// Puts a hidden tool panel back: at its old place when that group of tools still exists there,
@@ -651,6 +835,38 @@ mod layout_tests {
             "one above the other"
         );
         assert!(doc.node.is_left(), "the document area on top");
+    }
+
+    #[test]
+    fn a_minimized_tool_is_saved_with_the_layout_and_docks_back() {
+        let mut dock = default_layout(Vec::new());
+        assert!(minimize_tool(&mut dock, ToolKind::Messages));
+        assert!(!minimize_tool(&mut dock, ToolKind::Messages));
+        assert!(
+            dock.find_tab_from(|t| matches!(t, Tab::Tool(ToolKind::Messages)))
+                .is_none()
+        );
+        let json = layout_to_json(&dock).expect("serializes");
+        let mut restored = layout_from_json(&json, Vec::new())
+            .ok()
+            .expect("reads back");
+        let kinds: Vec<_> = minimized_tools(&restored).map(|(k, ..)| k).collect();
+        assert_eq!(kinds, vec![ToolKind::Messages]);
+        restore_minimized(&mut restored, ToolKind::Messages);
+        assert!(minimized_index(&restored, ToolKind::Messages).is_none());
+        assert!(
+            restored
+                .find_tab_from(|t| matches!(t, Tab::Tool(ToolKind::Messages)))
+                .is_some()
+        );
+        // A lone panel whose group went away comes back in a group of its own.
+        assert!(minimize_tool(&mut restored, ToolKind::Sessions));
+        restore_minimized(&mut restored, ToolKind::Sessions);
+        assert!(
+            restored
+                .find_tab_from(|t| matches!(t, Tab::Tool(ToolKind::Sessions)))
+                .is_some()
+        );
     }
 
     #[test]

@@ -305,3 +305,26 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 |---|---|---|---|---|
 | [Providers: SQL Server (cycle 36)](2026-12-09-c36-sqlserver.md) | 0 | 3 | 3 | Fixed |
 | [Providers: SQLite, DuckDB and ODBC (cycle 36)](2026-12-09-c36-sqlite-duckdb-odbc.md) | 0 | 1 | 4 | Fixed |
+
+## Cycle 37 (2026-12-09)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Interface documents: sweep (cycle 37)](2026-12-09-c37-ui-documents-sweep.md) | 0 | 0 | 3 | Fixed |
+| [Interface: results grid and editor, hot paths (cycle 37)](2026-12-09-c37-ui-results-grid.md) | 0 | 1 | 1 | Fixed |
+
+
+## Cycle 38 (2026-12-09)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Interface: table designer, object, trigger and data editors (cycle 38)](2026-12-09-c38-designer-editors.md) | 0 | 2 | 12 | Fixed |
+| [Interface: SQL editor (cycle 38)](2026-12-09-c38-sql-editor.md) | 0 | 1 | 4 | Fixed |
+
+
+## Cycle 39 (2026-12-09)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Interface: ER diagram, print and canvas (cycle 39)](2026-12-09-c39-er-diagram.md) | 0 | 5 | 10 | Fixed |
+

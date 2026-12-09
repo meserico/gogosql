@@ -53,7 +53,7 @@ pub fn show(
             rect.right_bottom(),
         );
         ui.painter()
-            .rect_filled(strip, CornerRadius::ZERO, p.session(active.color));
+            .rect_filled(strip, CornerRadius::ZERO, p.session_color(active.color));
         ui.painter().hline(
             strip.x_range(),
             strip.top() - 0.5,
@@ -309,24 +309,27 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
                     state.send(AppCommand::ShowTool(kind));
                 }
             }
-            ui.menu_button(t("Menu_View_ExplorerLayout"), |ui| {
-                reset_menu_style(ui);
-                let current = state.settings.ext.explorer_layout;
-                for layout in gogosql_abstractions::ExplorerLayout::ALL {
-                    if ui.radio(current == layout, t(layout.key())).clicked() {
-                        state.send(AppCommand::SetExplorerLayout(layout));
-                        ui.close();
+            ui.menu_button(
+                format!("{}  {}", icons::LAYOUT, t("Menu_View_ExplorerLayout")),
+                |ui| {
+                    reset_menu_style(ui);
+                    let current = state.settings.ext.explorer_layout;
+                    for layout in gogosql_abstractions::ExplorerLayout::ALL {
+                        if ui.radio(current == layout, t(layout.key())).clicked() {
+                            state.send(AppCommand::SetExplorerLayout(layout));
+                            ui.close();
+                        }
                     }
-                }
-                ui.separator();
-                if item(ui, t("Menu_View_ExplorerLayout_Choose"), None, true) {
-                    state.send(AppCommand::ShowWelcome);
-                }
-            });
+                    ui.separator();
+                    if item(ui, t("Menu_View_ExplorerLayout_Choose"), None, true) {
+                        state.send(AppCommand::ShowWelcome);
+                    }
+                },
+            );
             ui.separator();
             if item(
                 ui,
-                t("Menu_View_ResetLayout"),
+                &format!("{}  {}", icons::RESET_LAYOUT, t("Menu_View_ResetLayout")),
                 Some(&gestures::RESET_LAYOUT),
                 true,
             ) {
@@ -402,16 +405,28 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
             }
             ui.separator();
             // Hidden where the engine cannot list its sessions (SQLite, DuckDB).
+            // A general command: disabled, with the reason, where the engine cannot list its
+            // sessions (SQLite, DuckDB).
             let monitored =
                 active_or_first_session(state).filter(|s| s.provider().activity_query().is_some());
-            if let Some(session) = monitored
-                && item(
-                    ui,
-                    &format!("{}  {}", icons::MONITOR, t("Menu_Database_ActivityMonitor")),
-                    None,
-                    true,
-                )
+            let response = ui.add_enabled(
+                monitored.is_some(),
+                Button::new(format!(
+                    "{}  {}",
+                    icons::MONITOR,
+                    t("Menu_Database_ActivityMonitor")
+                ))
+                .min_size(Vec2::new(220.0, 0.0)),
+            );
+            let response = if ctx.has_session {
+                response.on_disabled_hover_text(t("Admin_NotSupported"))
+            } else {
+                response
+            };
+            if response.clicked()
+                && let Some(session) = monitored
             {
+                ui.close();
                 state.send(AppCommand::ActivityMonitor(session));
             }
             if item(
@@ -551,6 +566,11 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
             ui.separator();
             if item(ui, t("Menu_Help_Welcome"), None, true) {
                 state.send(AppCommand::ShowWelcome);
+            }
+            if item(ui, t("Menu_Help_CheckForUpdates"), None, true) {
+                state.send(AppCommand::Update(crate::commands::UpdateAction::Check {
+                    manual: true,
+                }));
             }
             if item(ui, t("Menu_Help_About"), None, true) {
                 state.send(AppCommand::ShowAbout);

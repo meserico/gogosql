@@ -49,6 +49,43 @@ pub struct DockState<Tab> {
     /// Contains translations of text shown in [`DockArea`](crate::DockArea).
     #[cfg_attr(feature = "serde", serde(skip))]
     pub translations: Translations,
+
+    /// GoGoSql patch: tabs taken out of the tree while minimized, with where they came from.
+    /// Saved with the layout; older layouts without it read as none.
+    #[cfg_attr(feature = "serde", serde(default = "Vec::new"))]
+    minimized: Vec<MinimizedTab<Tab>>,
+
+    /// GoGoSql patch: a tab being moved without a held button ("Move" from a menu): it follows
+    /// the pointer until a click drops it on a dock target, or Escape cancels.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    tab_move: Option<TabPath>,
+}
+
+/// GoGoSql patch: the edge of the dock a minimized tab sat against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub enum DockEdge {
+    /// The left edge.
+    Left,
+    /// The right edge.
+    Right,
+    /// The bottom edge.
+    Bottom,
+}
+
+/// GoGoSql patch: a tab minimized out of the tree (**Memento**, GoF): the tab, the place it
+/// left and the size it had there, so it can go back.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+pub struct MinimizedTab<Tab> {
+    /// The tab itself.
+    pub tab: Tab,
+    /// Where it was in the tree.
+    pub origin: TabPath,
+    /// The edge it sat against.
+    pub edge: DockEdge,
+    /// Its width (left, right) or height (bottom) in points.
+    pub extent: f32,
 }
 
 impl<Tab> ops::Index<SurfaceIndex> for DockState<Tab> {
@@ -116,7 +153,36 @@ impl<Tab> DockState<Tab> {
             surfaces: vec![Surface::Main(Tree::new(tabs))],
             focused_surface: None,
             translations: Translations::english(),
+            minimized: Vec::new(),
+            tab_move: None,
         }
+    }
+
+    /// GoGoSql patch: the minimized tabs, in the order they were minimized.
+    pub fn minimized(&self) -> &[MinimizedTab<Tab>] {
+        &self.minimized
+    }
+
+    /// GoGoSql patch: the minimized tabs, to add, restore or drop one.
+    pub fn minimized_mut(&mut self) -> &mut Vec<MinimizedTab<Tab>> {
+        &mut self.minimized
+    }
+
+    /// GoGoSql patch: starts moving the tab at `path` as a press-and-hold drag would, without a
+    /// held button: the next primary click drops it on the target under the pointer, Escape
+    /// cancels.
+    pub fn start_tab_move(&mut self, path: TabPath) {
+        self.tab_move = Some(path);
+    }
+
+    /// GoGoSql patch: the tab being moved from a menu, if any.
+    pub fn tab_move(&self) -> Option<TabPath> {
+        self.tab_move
+    }
+
+    /// GoGoSql patch: ends a move started with [`Self::start_tab_move`].
+    pub fn end_tab_move(&mut self) {
+        self.tab_move = None;
     }
 
     /// Sets translations of text later displayed in [`DockArea`](crate::DockArea).
@@ -624,6 +690,8 @@ impl<Tab> DockState<Tab> {
             surfaces,
             focused_surface,
             translations,
+            minimized,
+            tab_move,
         } = self;
         let surfaces = surfaces
             .iter()
@@ -636,6 +704,18 @@ impl<Tab> DockState<Tab> {
             surfaces,
             focused_surface: *focused_surface,
             translations: translations.clone(),
+            minimized: minimized
+                .iter()
+                .filter_map(|m| {
+                    Some(MinimizedTab {
+                        tab: function(&m.tab)?,
+                        origin: m.origin,
+                        edge: m.edge,
+                        extent: m.extent,
+                    })
+                })
+                .collect(),
+            tab_move: *tab_move,
         }
     }
 

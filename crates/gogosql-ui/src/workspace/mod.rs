@@ -66,18 +66,34 @@ pub enum WorkbenchCommand {
     ExportConnections,
     ImportConnections,
     CopyConnectionUrl(uuid::Uuid),
+    /// Puts a saved connection in a folder (the top level when empty).
     MoveConnection {
         id: uuid::Uuid,
-        folder: String,
+        folder: Vec<String>,
     },
     RenameConnection {
         id: uuid::Uuid,
         name: String,
     },
-    RenameFolder {
-        from: String,
-        to: String,
+    /// Adds a folder (kept while empty), a subfolder when its path is nested.
+    CreateFolder(Vec<String>),
+    /// Renames or moves a folder: it and everything inside it (connections and folders, at
+    /// any depth) go from `from` to `to`.
+    MoveFolder {
+        from: Vec<String>,
+        to: Vec<String>,
     },
+    /// Deletes a folder: at once when empty, otherwise after asking what happens to the
+    /// contents ([`Self::DeleteFolderWith`]).
+    DeleteFolder(Vec<String>),
+    /// Deletes a folder with its contents: forgotten (`forget`) or moved to the top level, each
+    /// keeping its own nesting.
+    DeleteFolderWith {
+        path: Vec<String>,
+        forget: bool,
+    },
+    /// Opens or closes a folder in the trees.
+    ToggleFolder(Vec<String>),
     TogglePrivacy,
     /// Lets the run with this approval key through once (see `safety::approval_key`).
     ApproveNextRun(u64),
@@ -98,14 +114,21 @@ pub enum WorkbenchCommand {
     /// Opens a work session (switching to it, or loading it when the start page was shown).
     SwitchWorkSession(uuid::Uuid),
     /// Creates a work session (an empty name picks one; no colour picks the next unused one)
-    /// and opens it.
-    NewWorkSession(String, Option<u8>),
-    SetWorkSessionColor(uuid::Uuid, u8),
+    /// and opens it. A new session starts with no connections unless it copies another's.
+    NewWorkSession {
+        name: String,
+        color: Option<crate::theme::SessionColor>,
+        /// The session whose saved connections and folders the new one starts with (copied,
+        /// passwords through the secret store); `None` starts empty.
+        copy_from: Option<uuid::Uuid>,
+    },
+    SetWorkSessionColor(uuid::Uuid, crate::theme::SessionColor),
     /// Opens a work session and brings one of its tabs to the front.
     FocusWorkSessionTab(uuid::Uuid, sessions_view::TabRef),
     RenameWorkSession(uuid::Uuid, String),
     DuplicateWorkSession(uuid::Uuid),
-    DeleteWorkSession(uuid::Uuid),
+    /// Deletes a work session; `true` once the user agreed to lose its unsaved documents.
+    DeleteWorkSession(uuid::Uuid, bool),
     /// The answer to "reconnect the session's connections?".
     Reconnect {
         connections: Vec<ConnectionDescriptor>,
@@ -169,7 +192,11 @@ impl WorkbenchCommand {
             Self::CopyConnectionUrl(_) => "CopyConnectionUrl",
             Self::MoveConnection { .. } => "MoveConnection",
             Self::RenameConnection { .. } => "RenameConnection",
-            Self::RenameFolder { .. } => "RenameFolder",
+            Self::CreateFolder(_) => "CreateFolder",
+            Self::MoveFolder { .. } => "MoveFolder",
+            Self::DeleteFolder(_) => "DeleteFolder",
+            Self::DeleteFolderWith { .. } => "DeleteFolderWith",
+            Self::ToggleFolder(_) => "ToggleFolder",
             Self::TogglePrivacy => "TogglePrivacy",
             Self::ApproveNextRun(_) => "ApproveNextRun",
             Self::CartCopyTo(_) => "CartCopyTo",
@@ -181,10 +208,10 @@ impl WorkbenchCommand {
             Self::SetWorkSessionColor(..) => "SetWorkSessionColor",
             Self::FocusWorkSessionTab(..) => "FocusWorkSessionTab",
             Self::SwitchWorkSession(_) => "SwitchWorkSession",
-            Self::NewWorkSession(..) => "NewWorkSession",
+            Self::NewWorkSession { .. } => "NewWorkSession",
             Self::RenameWorkSession(..) => "RenameWorkSession",
             Self::DuplicateWorkSession(_) => "DuplicateWorkSession",
-            Self::DeleteWorkSession(_) => "DeleteWorkSession",
+            Self::DeleteWorkSession(..) => "DeleteWorkSession",
             Self::Reconnect { .. } => "Reconnect",
             Self::QuitResolving(_) => "QuitResolving",
             Self::QuitDiscardEdits => "QuitDiscardEdits",

@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod ddl;
 pub mod dialect;
 pub mod driver;
+pub mod import;
 pub mod scripter;
 
 #[cfg(test)]
@@ -105,6 +106,13 @@ impl DatabaseProvider for DuckDbProvider {
 
     fn dialect(&self) -> Arc<dyn Dialect> {
         DuckDbDialect::instance()
+    }
+
+    fn import_connection_string(
+        &self,
+        text: &str,
+    ) -> GgsResult<gogosql_abstractions::ImportedConnection> {
+        import::import(text)
     }
 
     fn connection_parameters(&self) -> Vec<ConnectionParameter> {

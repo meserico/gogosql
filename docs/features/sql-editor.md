@@ -23,6 +23,8 @@ appears in the results area as soon as it finishes, so a long script fills in ta
   | Cancel Execution | Shift+F5 | stops the run |
 
 - The statement that Ctrl+Enter would run is underlined in the editor as the caret moves.
+- The connection list in the editor header ignores a new choice while a run or an EXPLAIN is
+  still working, so its outcome always belongs to the connection it ran on.
 - **Notes:** a cancelled run keeps the results already received. Cancel Execution and the
   command timeout stop the command on every engine and show it as cancelled, never as an error;
   a timeout reports "The command did not finish within N seconds and was cancelled.". The
@@ -90,7 +92,9 @@ error card that links back to the statement.
     row counts are listed one by one, the rest added up in "N more statements changed M rows;
     their counts are not listed one by one."
   - "Pin: keep this result on the next run" keeps a tab when the script runs again.
-  - "Run in a new results tab" keeps all current tabs and adds the new results beside them.
+  - "Run in a new results tab" keeps all current tabs and adds the new results beside them. The
+    choice belongs to that run alone, through the values window, the SQLCMD expansion and any
+    confirmation; a run that never starts leaves the next ordinary run unchanged.
   - An error card has "Go to the statement (line N)".
 
 ## Parameters and variables
@@ -344,7 +348,9 @@ do not affect other editors.
 
 SQL Server scripts written for sqlcmd run in the editor.
 
-- **Where:** Query > SQLCMD mode (toggle).
+- **Where:** the SQLCMD mode checkbox in the editor's More menu, shown only when the editor's
+  connection is SQL Server (and while the mode is on); also in the Open anything (Ctrl+P)
+  while a SQL Server connection is active. Turning it says whether the mode is now on or off.
 - **How:** `:setvar NAME value`, `$(NAME)`, `:r file`, `:on error exit|ignore` and `GO n` (run a
   batch n times, at most 10,000; `GO` and `GO n` may carry a trailing `-- comment`) are expanded on the client before the script runs, as a
   background task ("Expanding the SQLCMD script") because `:r` reads files. The expansion is
@@ -367,7 +373,9 @@ SQL Server scripts written for sqlcmd run in the editor.
 
 Listen to PostgreSQL notification channels and send notifications.
 
-- **Where:** View > LISTEN / NOTIFY.
+- **Where:** object explorer, context menu of a PostgreSQL connection or database > LISTEN /
+  NOTIFY, which opens the panel already listening on that connection; also in Open
+  anything (Ctrl+P) while a PostgreSQL connection is active.
 - **How:** choose a connection, Listen on a channel; each notification shows Time, Channel, PID
   and Payload; filter by channel or payload; Notify sends one; Stop listening (UNLISTEN).
 - **Engines:** PostgreSQL.

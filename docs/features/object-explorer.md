@@ -5,6 +5,10 @@ tables, views, routines, triggers, sequences, indexes and packages. From its con
 open data, write scripts, design and edit objects, and run maintenance. Every action that changes
 the server shows its SQL first and asks before it runs.
 
+Commands that belong to one engine only are not in the main menus: the context menu of a
+connection or database offers them only when its engine supports them, and acts on that
+connection — LISTEN / NOTIFY on PostgreSQL, Query Store on SQL Server.
+
 ![Object Explorer with the Properties panel](../screenshots/08-explorer-properties.png)
 
 ## Browsing the tree
@@ -42,9 +46,8 @@ The tree loads each level on demand and keeps what it read until you refresh it.
   - Show row counts and sizes: shows them next to the tables.
   - Hide system objects.
   - Favourites only: shows just the objects you marked as favourites.
-  - Hide objects matching (per connection): name patterns such as `tmp_*, *_old` (separated by
-    commas or semicolons), saved for each
-    connection (the field always shows the patterns of the connection in front). `*` and `?` are wildcards and case is ignored; a pattern without wildcards
+  - Hide objects matching…: asks name patterns such as `tmp_*, *_old` (separated by commas or
+    semicolons), prefilled with and saved for the connection in front. `*` and `?` are wildcards and case is ignored; a pattern without wildcards
     hides every name containing it. Schema compare's exclusions use the same matcher, but there
     a pattern without wildcards must match the whole name.
 
@@ -71,10 +74,11 @@ read or opened.
 | Columns layout | Columns per level, with the selected object's details below |
 | Tabs layout | One tab per open connection above its tree |
 
-In the unified layout you can create, rename and delete folders (New folder, Delete folder) and
-drag connections into them. Renaming a folder moves the folders below it too, empty ones
-included; renamed onto an existing folder, the two merge. The New folder field takes the focus
-when it opens; Escape in it, or the close button, cancels it.
+The layouts that list connections show the connection folders nested (unified and grouped as
+a tree, the columns layout's first column and the selector's drop-down indented). **New
+folder** on the unified and grouped toolbars asks the name of a top-level folder. Folders are
+created, renamed, moved and deleted from their context menu and by drag and drop, as described
+in [Connections](connections.md#folders-and-colours).
 
 The Columns layout draws only the rows in view of each column, so a schema of thousands of
 objects scrolls as freely as the default tree. A level that could not be read shows the error
@@ -128,34 +132,99 @@ Creates a table or changes an existing one, and applies the change directly.
 - **Where:** context menu on a table > Design table; context menu on a schema or database >
   New table….
 - **How:**
-  - Tab **Columns, keys and indexes:** name, type, nullable, default, auto-increment, computed
-    (and stored) columns, comment, primary key order, indexes (unique, descending columns; on
-    SQL Server the columns an index includes beside its key, kept as read and scripted as
-    `INCLUDE (…)`) and
-    foreign keys (on delete / on update). The key, the indexes and the foreign keys refer to
-    each column by its row, not its name: renaming a column (even the first of a composite
-    primary key) keeps the key order, the index and foreign key columns, and the script writes
-    only the rename.
-  - Tab **CHECK / UNIQUE constraints:** add, edit or drop constraints. A new one is named
-    `ck_<table>_<n>` or `uq_<table>_<n>` with the first number no other constraint of the table
-    holds, so adding one after a removal never repeats a name.
-  - Tab **Comment and options:** table comment and engine options (storage engine and collation
-    on MySQL, tablespace on PostgreSQL and Oracle).
-  - The generated script is shown as you edit. **Apply…** runs it after a preview;
-    **Open in editor** copies it to a SQL editor instead. Once the script has run, the
-    designer reads the table back under the name the design gives it, so a renamed table
-    stays open under its new name and a new table becomes an existing one: the next Apply
-    alters it instead of creating it again. When the script stops on an error after
+  - **Header:** the table's name as "schema.table". Click it to edit the name in place, or
+    use **Rename…** (with **Schema** for a table not created yet, and **New name**). On the
+    right, **Script** puts the script in a SQL editor ("Open in editor"), and
+    **Apply (n changes)…** runs it after a preview (asking first on a production connection).
+    With nothing changed it reads **Apply…** and is disabled with the reason ("The design
+    changes nothing yet, so there is no script to open.").
+  - **Tabs:** **Columns**, **Keys & indexes**, **Foreign keys**, **CHECK / UNIQUE
+    constraints**, **Comment and options**. Each list tab shows a list on the left and the
+    selected item's form on the right, with a resizable split; on a narrow window the form
+    goes under the list. Up and Down move through a list (Tab moves into the form), Delete
+    removes the selected item, Alt+Up and Alt+Down move a column, as dragging its row does.
+  - **Columns:** a read-only list with a key icon, Name, Type (`nvarchar(60)`), Nullable
+    (Yes / No) and Default; **Add column** below it. The form has the column's name and
+    groups: **Type** (a type box, with **Length**, **Precision** and **Scale** shown only for
+    the types that take them), **Values** (**Primary key**, **Allow NULL**, **Default**,
+    **Computed**, and **Stored (persisted)** where the engine lets a computed column be
+    stored or not), **Identity** (**Auto-increment**, with **First value** and **Step** where
+    the engine takes them; hidden on an engine that numbers no column) and **Other**
+    (**Comment**, and **Collation** where a column can have a collation of its own), then Move
+  up, Move down and **Remove this column**. **Collation** is an editable list of the engine's
+  collations, read once per connection in the background (SQL Server `sys.fn_helpcollations()`,
+  PostgreSQL `pg_collation` for the database's encoding, MySQL and MariaDB
+  `information_schema.collations`, SQLite `pragma_collation_list`, DuckDB `pragma_collations()`,
+  Oracle 12.2+ the linguistic sorts with their `_CI` and `_AI` forms); typing narrows the list
+  (at most 200 shown). It shows only a collation that is the column's own, one that differs
+  from the default: on SQL Server the database's collation, on PostgreSQL the type's, on MySQL
+  and MariaDB the table's, on Oracle the table's default collation, on SQLite and DuckDB
+  anything but `BINARY` written in the table's statement. Empty means the default. It is
+  written as `COLLATE` in CREATE TABLE and ADD COLUMN (quoted as an identifier on PostgreSQL);
+  a change is written as `ALTER COLUMN … type COLLATE … NULL|NOT NULL` on SQL Server (emptied:
+  `COLLATE DATABASE_DEFAULT`), `ALTER COLUMN … TYPE … COLLATE …` on PostgreSQL (emptied:
+  `COLLATE "default"`), `MODIFY COLUMN` restating the column on MySQL and MariaDB,
+  `MODIFY (column type COLLATE …)` on Oracle (emptied: `COLLATE USING_NLS_COMP`), and a
+  rebuild of the table on SQLite and DuckDB. On Oracle a column takes a collation only from 12.2
+  with `MAX_STRING_SIZE = EXTENDED`, read from `v$parameter` when the session opens (or, when
+  that view cannot be read, by asking for a `VARCHAR2(4001)`); otherwise the field is disabled
+  with "This server does not accept a collation on a column: it needs Oracle 12.2 or later with
+  MAX_STRING_SIZE = EXTENDED." and the script reports the same instead of writing `COLLATE`. ODBC connections have no Collation field: the
+  driver's catalogue reports none.
+  - **Keys & indexes:** the primary key first ("Primary key (id)"), then each index
+    ("ix_orders_1 · UNIQUE (customer, note DESC)"). The primary key's form lists its columns
+    in key order, moved, removed and added there (the order decides how rows are sorted and
+    searched). An index's form has **Index name**, **Kind** (Index, Unique index; FULLTEXT and
+    SPATIAL kept as read), its **Columns** in order with ASC/DESC, and the **Included columns
+    (INCLUDE)** kept as read (SQL Server, PostgreSQL). With no index the list says "No index
+    other than the primary key." beside **Add index**.
+  - **Foreign keys:** each row reads as a sentence, for example "fk_line: order_id →
+    orders(id) · on delete: refuse". The form has **Constraint name**, **Referenced table**
+    (schema and table), the column pairs (a column of this table → a referenced column, whose
+    choices are the referenced table's columns, read in the background once its name is
+    typed: "Reading the referenced table's columns…"), **On delete**, **On update**, and
+    **Check** and **Match** only on the engines that have them.
+  - **CHECK / UNIQUE constraints:** **Add CHECK** and **Add UNIQUE** below the list ("No
+    CHECK or UNIQUE constraints." when empty); the form has **Kind**, **Name** and
+    **Expression / columns**. A new one is named `ck_<table>_<n>` or `uq_<table>_<n>` with the
+    first number no other constraint of the table holds, so adding one after a removal never
+    repeats a name.
+  - **Comment and options:** **Table comment**, **Storage** (only where the engine has it) and
+    the engine's options (storage engine and collation on MySQL, tablespace on PostgreSQL and
+    Oracle).
+  - **Change marks:** on an existing table, an added item carries a "new" badge, a modified one
+    an accent bar on its left, and a removed one is struck through with **Undo** until the
+    changes are applied ("Removed: it is dropped when the changes are applied."); an item
+    added and removed before Apply simply goes. A screen reader hears the mark with the row
+    ("name varchar(20), modified").
+  - **Changes (n):** a collapsible panel at the bottom with the generated script, highlighted
+    like the editor, and what the engine cannot express. It is hidden while the design changes
+    nothing.
+  - The key, the indexes and the foreign keys refer to each column by its row, not its name:
+    renaming a column (even the first of a composite primary key) keeps the key order, the
+    index and foreign key columns, and the script writes only the rename. Once the script has
+    run, the designer reads the table back under the name the design gives it, so a renamed
+    table stays open under its new name and a new table becomes an existing one: the next
+    Apply alters it instead of creating it again. When the script stops on an error after
     statements that stayed applied (DDL is not transactional on MySQL, MariaDB and Oracle,
     or any script not run as one unit), the designer reads the table again (under its new
     name, or the old one if the rename did not run) and keeps your design, now compared with
     what the server has: "The script stopped partway. The table was read again: the script now
-    holds only the changes still to apply." The next Apply runs only what is left. A table
-    read that is replaced by another (a reload after Apply) is cancelled. A new table that was only opened (with the `id`
-    column it proposes) closes without asking; once anything is edited, closing asks first.
-  - Every field and check box of a column row is named for screen readers after its header
-    and the column (for example "Nullable, column id"). Two designers open side by side keep
-    their own drop-downs and scroll positions.
+    holds only the changes still to apply." The next Apply runs only what is left. While the
+    Apply dialog is open the design can still be edited, but Apply is disabled ("The Apply
+    dialog for this script is already open."), so one script is never queued twice; edits made
+    meanwhile are kept once the script ran, compared with the table read back, and stay in the
+    script for the next Apply. When the table cannot be read again, the design stays as it was
+    with "The table could not be read again: the script may repeat what already ran." Names used
+    twice are found with the engine's identifier rule, so two quoted names differing only in
+    case are two names where the engine keeps case. A table read that is replaced by another (a
+    reload after Apply) is cancelled. A new table that was only opened (with the `id` column it
+    proposes) closes without asking; once anything is edited, closing asks first.
+  - Every field of the column form is named for screen readers after its caption and the
+    column (for example "Allow NULL, column id"), and every part of an index or pair of a
+    foreign key after its place and its index or key ("Column, part 2 of ix_orders_1",
+    "Order, part 2 of ix_orders_1"). Two designers open side by side keep their own
+    drop-downs, splits and scroll positions.
 - **Notes:** the designer explains what an engine cannot express. Column comments are read
   back from the catalogue and written on every engine that keeps them: `COMMENT ON COLUMN` on
   PostgreSQL, Oracle and DuckDB, the `COMMENT` clause of the column on MySQL, and the
@@ -175,7 +244,7 @@ Creates a table or changes an existing one, and applies the change directly.
   only adds, drops and renames columns, any other change (a column's type, nullability, default
   or auto-increment, a foreign key, a CHECK or UNIQUE constraint) rebuilds the table in one
   transaction: a new table is created, the rows are copied across, the old table is dropped and
-  the new one renamed, with foreign keys switched off around it and checked before commit. The views, triggers and indexes come back from the statements SQLite kept for them (a trigger is found whatever letter case its ON clause gave the table name); one ending in a line comment gets its `;` on a line of its own, so the next statement of the rebuild is not swallowed by the comment. The indexes the design leaves unchanged are created again from the statement the engine kept for them, so partial (`WHERE`), expression and collated indexes come back exactly (also on DuckDB, whose rebuild keeps expression indexes and generated columns: their expressions are read from the statement DuckDB kept for the table, and the rebuilt table, and any table rebuilt with it, computes them again); an index changed in the designer is written from its design, and when that design cannot carry its WHERE clause, expressions or collations the designer says so before Apply. A foreign key declared as `REFERENCES parent` with no column list is read as pointing at the parent's primary key. Generated columns (stored and virtual) are read with their expression and shown in the tree and the details with `GENERATED STORED` or `GENERATED VIRTUAL`; a rebuild writes them back with each column's `COLLATE`, read from the statement SQLite kept for the table. The Options tab has **Without row id (WITHOUT ROWID)** and **Strict types (STRICT)**, read from that statement; changing either rebuilds the table. Each foreign key has **Check** (At once, Deferrable, initially immediate, Deferred to commit) and **Match** (Simple, Full, Partial): SQLite takes both with all three kinds, PostgreSQL both (read from `pg_constraint`) with Match limited to Simple and Full, since PostgreSQL refuses Partial, Oracle the deferral only; elsewhere they are shown disabled with the reason ("This engine cannot defer a foreign key check.", "This engine has no MATCH clause on foreign keys.", a kind the engine refuses is reported before Apply as "This engine does not accept this MATCH kind on foreign keys.", and "This engine has no WITHOUT ROWID or STRICT tables." on the Options tab). A new NOT NULL column with no default cannot be filled for the rows already there, so the designer reports it ("Column '…' rejects nulls but has no default…") and writes no script until a default is given (or the column allows nulls); a SQLite `INTEGER PRIMARY KEY` column, filled by the engine, is exempt. The rows are copied with `INSERT OR ROLLBACK`, so a row the new table refuses (NOT NULL, CHECK, UNIQUE, a STRICT type) rolls the whole transaction back at once instead of leaving it open. Apply runs a rebuild script (from the table designer or the ER diagram, on SQLite and DuckDB) as one unit: it stops at the first error of any statement (a new UNIQUE index meeting a duplicate, say), rolls the transaction back and puts the foreign-key switch back, so a failed rebuild never leaves a transaction open. With a transaction of your own still open on the connection, Apply refuses the rebuild before running anything ("This script runs in a transaction of its own and is undone whole if it fails: commit or roll back the open transaction first", `GGS-SES-0010`), so your pending work is never committed or rolled back by it. If a row of the table, or a row pointing at it, then breaks a foreign key, the whole transaction is rolled back and the error (`GGS-SQLITE-0001`) gives the count and lists the first rows. A script that stops before its end (this one, or any script run from an editor) never leaves foreign keys off: the connection puts back the setting it had when the script started, at once or as soon as a transaction the failure left open is committed or rolled back. On Oracle an index another user owns on the table keeps its owner: it is dropped and created again in that user's schema. Every index keeps what makes it what it is: on MySQL and MariaDB a FULLTEXT index (with its `WITH PARSER`) or a SPATIAL index shows its kind beside the name instead of Unique, a prefix part shows its length after the column (`(10)`), and an expression part (MySQL 8 functional indexes, ODBC drivers that report the expression) shows its expression in place of the column choice; all of them are written back as read by Apply, schema compare and copy. An index with a part the ODBC driver does not describe, or with a filter condition, is shown read-only with the reason ("The index \"…\" has a part the driver does not describe, so it is kept as it is and cannot be changed here.", or the same for a filter condition) and is never dropped or rebuilt by a change of design; it can still be removed. On PostgreSQL an expression part is read as the engine writes it and the columns stored beside the key as `INCLUDE`; an index using another access method than B-tree (GIN, GiST, BRIN, hash…), a `WHERE` condition, a NULLS ordering other than the default, or a non-default operator class or collation is shown read-only ("The index \"…\" uses an access method, a WHERE condition, a NULLS ordering, an operator class or a collation the designer does not write, so it is kept as it is and cannot be changed here.") and never rebuilt narrower. On ODBC connections the existing CHECK constraints cannot be read, and the
+  the new one renamed, with foreign keys switched off around it and checked before commit. The views, triggers and indexes come back from the statements SQLite kept for them (a trigger is found whatever letter case its ON clause gave the table name); one ending in a line comment gets its `;` on a line of its own, so the next statement of the rebuild is not swallowed by the comment. The indexes the design leaves unchanged are created again from the statement the engine kept for them, so partial (`WHERE`), expression and collated indexes come back exactly (also on DuckDB, whose rebuild keeps expression indexes and generated columns: their expressions are read from the statement DuckDB kept for the table, and the rebuilt table, and any table rebuilt with it, computes them again); an index changed in the designer is written from its design, and when that design cannot carry its WHERE clause, expressions or collations the designer says so before Apply. A foreign key declared as `REFERENCES parent` with no column list is read as pointing at the parent's primary key. Generated columns (stored and virtual) are read with their expression and shown in the tree and the details with `GENERATED STORED` or `GENERATED VIRTUAL`; a rebuild writes them back with each column's `COLLATE`, read from the statement SQLite kept for the table. The Options tab has **Without row id (WITHOUT ROWID)** and **Strict types (STRICT)**, read from that statement; changing either rebuilds the table. Each foreign key has **Check** (At once, Deferrable, initially immediate, Deferred to commit) and **Match** (Simple, Full, Partial): SQLite takes both with all three kinds, PostgreSQL both (read from `pg_constraint`) with Match limited to Simple and Full, since PostgreSQL refuses Partial, Oracle the deferral only; elsewhere they are not offered (and the Options tab has no storage section), and a kind the engine refuses is reported before Apply as "This engine does not accept this MATCH kind on foreign keys." A new NOT NULL column with no default cannot be filled for the rows already there, so the designer reports it ("Column '…' rejects nulls but has no default…") and writes no script until a default is given (or the column allows nulls); a SQLite `INTEGER PRIMARY KEY` column, filled by the engine, is exempt. The rows are copied with `INSERT OR ROLLBACK`, so a row the new table refuses (NOT NULL, CHECK, UNIQUE, a STRICT type) rolls the whole transaction back at once instead of leaving it open. Apply runs a rebuild script (from the table designer or the ER diagram, on SQLite and DuckDB) as one unit: it stops at the first error of any statement (a new UNIQUE index meeting a duplicate, say), rolls the transaction back and puts the foreign-key switch back, so a failed rebuild never leaves a transaction open. With a transaction of your own still open on the connection, Apply refuses the rebuild before running anything ("This script runs in a transaction of its own and is undone whole if it fails: commit or roll back the open transaction first", `GGS-SES-0010`), so your pending work is never committed or rolled back by it. If a row of the table, or a row pointing at it, then breaks a foreign key, the whole transaction is rolled back and the error (`GGS-SQLITE-0001`) gives the count and lists the first rows. A script that stops before its end (this one, or any script run from an editor) never leaves foreign keys off: the connection puts back the setting it had when the script started, at once or as soon as a transaction the failure left open is committed or rolled back. On Oracle an index another user owns on the table keeps its owner: it is dropped and created again in that user's schema. Every index keeps what makes it what it is: on MySQL and MariaDB a FULLTEXT index (with its `WITH PARSER`) or a SPATIAL index shows its kind beside the name instead of Unique, a prefix part shows its length after the column (`(10)`), and an expression part (MySQL 8 functional indexes, ODBC drivers that report the expression) shows its expression in place of the column choice; all of them are written back as read by Apply, schema compare and copy. An index with a part the ODBC driver does not describe, or with a filter condition, is shown read-only with the reason ("The index \"…\" has a part the driver does not describe, so it is kept as it is and cannot be changed here.", or the same for a filter condition) and is never dropped or rebuilt by a change of design; it can still be removed. On PostgreSQL an expression part is read as the engine writes it and the columns stored beside the key as `INCLUDE`; an index using another access method than B-tree (GIN, GiST, BRIN, hash…), a `WHERE` condition, a NULLS ordering other than the default, or a non-default operator class or collation is shown read-only ("The index \"…\" uses an access method, a WHERE condition, a NULLS ordering, an operator class or a collation the designer does not write, so it is kept as it is and cannot be changed here.") and never rebuilt narrower. On ODBC connections the existing CHECK constraints cannot be read, and the
   constraints tab says so (see [ODBC connections](connections.md#odbc-connections)). A dark-theme
   view is in
   [24-table-designer-dark](../screenshots/24-table-designer-dark.png).
@@ -197,8 +266,11 @@ Creates a table or changes an existing one, and applies the change directly.
   `WITH SCHEMABINDING`, `ENCRYPTION`, `VIEW_METADATA`, PostgreSQL's `WITH (…)`) are kept and
   written back on save. Format lays out
   the query. New view… asks whether to write the statement by hand or with the query builder.
-- **Notes:** on a connection tagged production, saving asks for confirmation. A definition the
-  editor cannot split into its CREATE VIEW and query is shown whole and saved exactly as
+- **Notes:** on a connection tagged production, saving asks for confirmation, and what runs is
+  the text and name confirmed, whatever is typed while the question is open. A disabled Save
+  says why when hovered ("Nothing changed since the last save.", "The text is empty.", "A save
+  is running.", or what is wrong with the name), in the view, routine and trigger editors
+  alike. A definition the editor cannot split into its CREATE VIEW and query is shown whole and saved exactly as
   written; its name field is then disabled ("The statement could not be split into name and
   query, so the name is edited in the statement text…"), so a save never drops the view it just
   wrote. SQLite has no CREATE OR
@@ -221,8 +293,12 @@ Creates a table or changes an existing one, and applies the change directly.
   read with the engine's comment rules: a header inside a comment (`--`, `/* */`, MySQL `#`), a
   string, or further down the body is never taken for the name, and a body that does not open
   with a header is saved in place, so nothing is dropped unless the rename is certain.
-  After a save the parameters are read again; if that read fails, the form keeps the previous
-  parameters and an error notification says the definition could not be read.
+  After a save the parameters are read again, and Save waits for that read ("The definition is
+  being read again after the last save."), so a second save never writes from a stale name or
+  parameter list; if that read fails, the form keeps the previous parameters and an error
+  notification says the definition could not be read, and if the routine is not found again a
+  warning says "… was saved, but it could not be read again: the form shows the earlier
+  signature."
 
 ## Routine debugger
 
@@ -319,7 +395,8 @@ Steps through a stored routine line by line.
     SQL Server (renaming it in the text creates the new one and drops the old), DROP and CREATE
     in one transaction on PostgreSQL and SQLite (a definition that fails leaves the old trigger
     in place), DROP and CREATE on MySQL and MariaDB, which commit each DDL statement on their
-    own.
+    own. Where the trigger's DROP could not be read, Save is disabled with "This text cannot be
+    written back as the trigger (the trigger's current definition is needed to replace it)."
 - **Engines:** new sequences on PostgreSQL, SQL Server, Oracle and DuckDB; Edit sequence on
   PostgreSQL, SQL Server, Oracle and MariaDB (DuckDB has no ALTER SEQUENCE: the entry is
   disabled with the reason). Trigger templates and Edit trigger on PostgreSQL, MySQL, SQL Server,

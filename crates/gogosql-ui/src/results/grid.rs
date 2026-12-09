@@ -7,6 +7,7 @@
 //! engine returned until the changes are applied, so a revert is free and the writer always
 //! finds each row by its original values.
 
+use super::aggregates::{CellJob, Cells};
 use super::copy::{self, CopyFormat};
 use crate::commands::AppCommand;
 use crate::gestures;
@@ -82,6 +83,20 @@ impl Selection {
 /// `editing`) uses these ids.
 pub(crate) const NEW_ROW_BASE: usize = usize::MAX / 2;
 
+/// Views up to this many rows are sorted in the frame; larger ones on a background thread.
+pub const SORT_INLINE_ROWS: usize = 50_000;
+
+/// Orders `view` (row ids) by column `col` of `cells`: the one sort of the grid, run in the frame
+/// or in the background. Each row's key is computed once (text lowercased once, not per
+/// comparison).
+fn sort_view(view: &mut [usize], cells: &impl Cells, col: usize, ascending: bool) {
+    if ascending {
+        view.sort_by_cached_key(|r| sort_key(cells.cell(*r, col)));
+    } else {
+        view.sort_by_cached_key(|r| std::cmp::Reverse(sort_key(cells.cell(*r, col))));
+    }
+}
+
 /// Whether a row id names a row added in the grid (not one read from the engine).
 pub(crate) fn is_new_row(row: usize) -> bool {
     row >= NEW_ROW_BASE
@@ -109,6 +124,16 @@ pub struct ResultGrid {
     /// Per original row, its non-NULL cells formatted and lowercased (built on first search).
     pub(crate) search_text: Vec<Option<String>>,
     pub(crate) sort: Option<(usize, bool)>,
+    /// A sort of more than [`SORT_INLINE_ROWS`] rows running in the background; the view shown
+    /// meanwhile stays the last one built. Replacing or dropping it cancels it.
+    pub(crate) sort_job: Option<CellJob<Vec<usize>>>,
+    /// The `rows_generation` the view was built for: an older view names rows that are gone,
+    /// so it is never kept while a sort runs.
+    pub(crate) view_rows_generation: u64,
+    /// A large copy being formatted in the background; its text lands on the clipboard.
+    pub(crate) copy_job: Option<CellJob<Result<String, String>>>,
+    /// Repaints the window when a background sort lands (the grid's last frame's context).
+    pub(crate) repaint: egui::Context,
     pub(crate) selection: Option<Selection>,
     pub(crate) editing: Option<(usize, usize, String, bool)>,
     pub(crate) widths: Vec<f32>,
@@ -179,6 +204,10 @@ impl ResultGrid {
             filter_edited: None,
             search_text: Vec::new(),
             sort: None,
+            sort_job: None,
+            view_rows_generation: 0,
+            copy_job: None,
+            repaint: egui::Context::default(),
             selection: None,
             editing: None,
             table_generation: 0,
@@ -871,6 +900,10 @@ impl ResultGrid {
 
     /// Recomputes which rows show, in which order.
     pub(crate) fn rebuild_view(&mut self) {
+        if let Some(view) = self.sort_job.as_ref().and_then(CellJob::poll) {
+            self.sort_job = None;
+            self.install_view(view);
+        }
         let filter_due = self.applied_filter != self.filter
             && self
                 .filter_edited
@@ -908,16 +941,46 @@ impl ResultGrid {
                 view.push(row);
             }
         }
-        if let Some((col, ascending)) = self.sort {
-            // Each row's key is computed once (text lowercased once, not per comparison).
-            if ascending {
-                view.sort_by_cached_key(|r| sort_key(self.value(*r, col)));
-            } else {
-                view.sort_by_cached_key(|r| std::cmp::Reverse(sort_key(self.value(*r, col))));
+        // Whatever sort was running was for an older view.
+        self.sort_job = None;
+        match self.sort {
+            Some((col, ascending)) if view.len() > SORT_INLINE_ROWS => {
+                // The last view stays until the sorted one lands, unless its rows are gone.
+                if self.view_rows_generation != self.rows_generation {
+                    self.install_view(view.clone());
+                }
+                let source = self.cell_source(view, vec![col]);
+                self.sort_job = Some(CellJob::spawn(source, &self.repaint, move |s, stop| {
+                    let mut view = s.view_rows.clone();
+                    if !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        sort_view(&mut view, s, col, ascending);
+                    }
+                    view
+                }));
             }
+            Some((col, ascending)) => {
+                sort_view(&mut view, self, col, ascending);
+                self.install_view(view);
+            }
+            None => self.install_view(view),
         }
+    }
+
+    /// Shows `view` as the grid's rows.
+    fn install_view(&mut self, view: Vec<usize>) {
         self.view = view;
+        self.view_rows_generation = self.rows_generation;
         self.view_generation = self.view_generation.wrapping_add(1);
+    }
+
+    /// Whether a sort of a large view is still running in the background.
+    pub fn sorting(&self) -> bool {
+        self.sort_job.is_some()
+    }
+
+    /// Whether a large copy is still being formatted in the background.
+    pub fn copying(&self) -> bool {
+        self.copy_job.is_some()
     }
 
     fn measure_widths(&self) -> Vec<f32> {
@@ -946,52 +1009,53 @@ impl ResultGrid {
             .collect()
     }
 
-    /// The selection as TSV (Ctrl+C), the way spreadsheets paste it.
-    fn selection_as(&self, format: CopyFormat, header: bool) -> Option<String> {
-        let sel = self.selection?;
+    /// Copies the selection (bare cells for Ctrl+C, a transfer format with a header for "Copy
+    /// as"). Up to [`super::aggregates::INLINE_CELLS`] cells are formatted in the frame; a larger
+    /// selection in the background ([`Self::copy_job`]), so copying a million rows never stalls
+    /// the window. Either way the cells are borrowed, never copied out of the rows.
+    pub(crate) fn copy_selection(&mut self, ctx: &egui::Context, format: CopyFormat, header: bool) {
+        let Some(sel) = self.selection else { return };
         let (r0, r1) = sel.rows_range();
         let visible = self.visible_columns();
         let (c0, c1) = sel.cols_range(visible.len());
         let ordinals: Vec<usize> = (c0..=c1.min(visible.len().saturating_sub(1)))
             .map(|d| visible[d])
             .collect();
-        let cols: Vec<_> = ordinals.iter().map(|c| &self.result.columns[*c]).collect();
-        let rows: Vec<Vec<&Value>> = (r0..=r1)
+        let rows: Vec<usize> = (r0..=r1)
             .filter_map(|v| self.view.get(v).copied())
-            .map(|row| ordinals.iter().map(|c| self.value(row, *c)).collect())
             .collect();
-        let table = self
-            .result
-            .identity
-            .qualified_name
-            .clone()
-            .unwrap_or_default();
-        // "Copy as" (always with a header) goes through the transfer formats, so the clipboard
-        // matches what an export writes. Plain Ctrl+C wants bare cells, which those formats cannot
-        // write, and a transfer error should still leave something on the clipboard: both use ours.
-        if header {
-            let owned_cols: Vec<_> = cols.iter().map(|c| (*c).clone()).collect();
-            let owned_rows: Vec<Vec<Value>> = rows
+        let request = super::copy::CopyRequest {
+            format,
+            header,
+            columns: ordinals
                 .iter()
-                .map(|r| r.iter().map(|v| (*v).clone()).collect())
-                .collect();
-            let context = gogosql_transfer::TransferContext {
-                dialect: None,
-                source_name: (!table.is_empty()).then(|| table.clone()),
-                ..Default::default()
-            };
-            if let Ok(text) = gogosql_transfer::copy_rows_as(
-                format.transfer_id(),
-                &owned_cols,
-                &owned_rows,
-                &context,
-            ) {
-                return Some(text);
-            }
+                .map(|c| self.result.columns[*c].clone())
+                .collect(),
+            ordinals,
+            table: self
+                .result
+                .identity
+                .qualified_name
+                .clone()
+                .unwrap_or_default(),
+        };
+        if rows.len().saturating_mul(request.ordinals.len()) <= super::aggregates::INLINE_CELLS {
+            self.copy_job = None;
+            self.copied(ctx, request.render(self, &rows));
+        } else {
+            let source = self.cell_source(rows, request.ordinals.clone());
+            self.copy_job = Some(CellJob::spawn(source, ctx, move |s, _| {
+                request.render(s, &s.view_rows)
+            }));
         }
-        Some(copy::format_rows(
-            format, &cols, &rows, header, &table, None,
-        ))
+    }
+
+    /// A copy's outcome: the text on the clipboard, or the message why there is none.
+    fn copied(&mut self, ctx: &egui::Context, outcome: Result<String, String>) {
+        match outcome {
+            Ok(text) => ctx.copy_text(text),
+            Err(message) => self.tools.message = Some(message),
+        }
     }
 
     /// Reads, once, which columns are foreign keys of the table the rows came from.
@@ -1066,6 +1130,11 @@ impl ResultGrid {
     /// Draws the grid with its toolbar and footer.
     pub fn show(&mut self, ui: &mut Ui, state: &mut AppState) -> Vec<GridEvent> {
         let mut events = Vec::new();
+        self.repaint.clone_from(ui.ctx());
+        if let Some(outcome) = self.copy_job.as_ref().and_then(CellJob::poll) {
+            self.copy_job = None;
+            self.copied(ui.ctx(), outcome);
+        }
         self.poll_references(state);
         self.poll_tools(state);
         // A remembered key waits for the engine's dialect, which quotes the table's name; a
@@ -1284,8 +1353,8 @@ impl ResultGrid {
             return;
         }
         let copy = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
-        if copy && let Some(text) = self.selection_as(CopyFormat::Tsv, false) {
-            ui.ctx().copy_text(text);
+        if copy {
+            self.copy_selection(ui.ctx(), CopyFormat::Tsv, false);
         }
         self.grid_keys(ui, editable);
         let Some(sel) = self.selection else { return };
@@ -1897,16 +1966,8 @@ impl ResultGrid {
                     ui.ctx()
                         .copy_text(copy::full_text(self.value(row, c)).unwrap_or_default());
                 }
-                CellAction::CopyAs(format) => {
-                    if let Some(text) = self.selection_as(format, true) {
-                        ui.ctx().copy_text(text);
-                    }
-                }
-                CellAction::CopySelection => {
-                    if let Some(text) = self.selection_as(CopyFormat::Tsv, false) {
-                        ui.ctx().copy_text(text);
-                    }
-                }
+                CellAction::CopyAs(format) => self.copy_selection(ui.ctx(), format, true),
+                CellAction::CopySelection => self.copy_selection(ui.ctx(), CopyFormat::Tsv, false),
                 CellAction::Copy(text) => ui.ctx().copy_text(text),
                 CellAction::ViewValue(row, c) => self.open_value_viewer(state, row, c),
                 CellAction::FollowReference(row, c) => self.follow_reference(state, row, c),
@@ -2850,5 +2911,67 @@ mod tests {
         assert_eq!(g.value(1, 1), &Value::Text("x".into()));
         assert_eq!(g.pending_count(), 2);
         assert!(g.tools.message.is_none());
+    }
+
+    #[test]
+    fn a_large_copy_runs_in_the_background_with_edits_and_keeps_the_view() {
+        let n = aggregates_rows();
+        let mut g = grid(
+            (0..n as i64)
+                .map(|i| vec![Value::Int(i), Value::Text(format!("n{i}"))])
+                .collect(),
+        );
+        g.rebuild_view();
+        g.set_value(0, 1, Value::Text("edited".into()));
+        g.selection = Some(Selection {
+            anchor: (0, 0),
+            cursor: (n - 1, 1),
+            rows: false,
+        });
+        let ctx = egui::Context::default();
+        g.copy_selection(&ctx, CopyFormat::Tsv, false);
+        assert!(
+            g.copying(),
+            "past the inline limit the copy leaves the frame"
+        );
+        let mut text = None;
+        for _ in 0..500 {
+            if let Some(out) = g.copy_job.as_ref().and_then(CellJob::poll) {
+                text = Some(out);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let text = text.expect("the copy never finished").expect("copied");
+        assert!(text.starts_with("0\tedited"), "{}", &text[..20]);
+        assert_eq!(text.lines().count(), n);
+    }
+
+    #[test]
+    fn a_large_sort_keeps_the_last_view_until_it_lands() {
+        let n = SORT_INLINE_ROWS + 5;
+        let mut g = grid(
+            (0..n as i64)
+                .map(|i| vec![Value::Int(i), Value::Null])
+                .collect(),
+        );
+        g.rebuild_view();
+        let before = g.view.clone();
+        g.set_sort(Some((0, false)));
+        g.rebuild_view();
+        assert!(g.sorting());
+        assert_eq!(g.view, before, "the last view stays meanwhile");
+        for _ in 0..500 {
+            g.rebuild_view();
+            if !g.sorting() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(g.view.first(), Some(&(n - 1)));
+    }
+
+    fn aggregates_rows() -> usize {
+        super::super::aggregates::INLINE_CELLS / 2 + 10
     }
 }

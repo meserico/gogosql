@@ -87,7 +87,12 @@ pub struct SqlEditorDocument {
     row_limit: Option<usize>,
     /// When the text of a file-backed editor last changed without a revision being kept since.
     history_due: Option<Instant>,
+    /// The session combo's caption and what it was made for (the session, and the "no
+    /// connection" text of the current language): built on a change, not every frame.
+    session_caption: Option<(SessionCaptionKey, String)>,
 }
+
+type SessionCaptionKey = (Option<uuid::Uuid>, usize);
 
 /// How long a file-backed editor waits after the last keystroke before keeping a revision in
 /// the local history (the store keeps a bounded number per file and skips identical texts).
@@ -160,6 +165,7 @@ impl SqlEditorDocument {
             studio: studio::Studio::checking_names(),
             row_limit: None,
             history_due: None,
+            session_caption: None,
         }
     }
 
@@ -322,6 +328,13 @@ impl SqlEditorDocument {
 
     /// Runs the statements of `scope`. Unapplied grid edits are asked about first unless `force`.
     pub fn execute(&mut self, scope: ExecuteScope, force: bool, state: &mut AppState) {
+        self.run(scope, false, force, state);
+    }
+
+    /// Runs the statements of `scope`; `new_tab` keeps the tabs already there. The flag travels
+    /// with the run itself (values window, SQLCMD expansion, confirmations), so a run that never
+    /// starts leaves nothing behind for the next one.
+    pub fn run(&mut self, scope: ExecuteScope, new_tab: bool, force: bool, state: &mut AppState) {
         if self.execution.is_some() {
             return;
         }
@@ -339,7 +352,7 @@ impl SqlEditorDocument {
                 t("Grid_DiscardTitle"),
                 t("Grid_DiscardMessage"),
                 t("Grid_DiscardAndRun"),
-                vec![self.forced_run(scope)],
+                vec![self.forced_run(scope, new_tab)],
             ))));
             return;
         }
@@ -360,7 +373,7 @@ impl SqlEditorDocument {
             statements,
             repeats,
             stop_on_error,
-        }) = self.prepare_run(scope, statements, dialect.as_ref(), force, state)
+        }) = self.prepare_run(scope, new_tab, statements, dialect.as_ref(), force, state)
         else {
             return;
         };
@@ -370,12 +383,12 @@ impl SqlEditorDocument {
             &session,
             &statements,
             scope,
-            self.forced_run(scope),
+            self.forced_run(scope, new_tab),
         ) {
             self.awaiting_confirmation();
             return;
         }
-        self.begin_run();
+        self.begin_run(new_tab);
         self.results.clear_unpinned(state);
         self.marked_line = None;
         let request = ExecutionRequest {
@@ -414,10 +427,11 @@ impl SqlEditorDocument {
 
     /// The command that runs `scope` again in this editor, forced (see
     /// [`AppCommand::ExecuteForced`]).
-    pub fn forced_run(&self, scope: ExecuteScope) -> AppCommand {
+    pub fn forced_run(&self, scope: ExecuteScope, new_tab: bool) -> AppCommand {
         AppCommand::ExecuteForced {
             document: self.id,
             scope,
+            new_tab,
         }
     }
 
@@ -790,6 +804,30 @@ impl SqlEditorDocument {
         });
     }
 
+    /// The session combo's caption, made again only when the session or the language changed.
+    fn session_caption(&mut self) -> String {
+        let none = t("Editor_NoConnection");
+        let key = (
+            self.session.as_ref().map(|s| s.id()),
+            none.as_ptr() as usize,
+        );
+        if self.session_caption.as_ref().is_none_or(|(k, _)| *k != key) {
+            let caption = match &self.session {
+                Some(s) => format!(
+                    "{}  {}",
+                    icons::DATABASE,
+                    crate::workspace::connection_name(s.descriptor())
+                ),
+                None => format!("{}  {none}", icons::DISCONNECT),
+            };
+            self.session_caption = Some((key, caption));
+        }
+        self.session_caption
+            .as_ref()
+            .map(|(_, c)| c.clone())
+            .unwrap_or_default()
+    }
+
     fn toolbar(&mut self, ui: &mut Ui, state: &mut AppState) {
         let p = Palette::of(ui.ctx());
         let executing = self.execution.is_some();
@@ -797,14 +835,7 @@ impl SqlEditorDocument {
             // The session this editor runs against.
             let sessions = state.sessions();
             let current = self.session.as_ref().map(|s| s.id());
-            let label = match &self.session {
-                Some(s) => format!(
-                    "{}  {}",
-                    icons::DATABASE,
-                    crate::workspace::connection_name(s.descriptor())
-                ),
-                None => format!("{}  {}", icons::DISCONNECT, t("Editor_NoConnection")),
-            };
+            let label = self.session_caption();
             let mut chosen = None;
             let picker = egui::ComboBox::from_id_salt(("editor_session", self.id))
                 .selected_text(label)
@@ -826,8 +857,9 @@ impl SqlEditorDocument {
                     }
                 });
             crate::widgets::name_combo(&picker.response, t("Editor_SessionPicker"));
+            // Not while a run or an EXPLAIN is pending: its outcome belongs to this session.
             if let Some(s) = chosen
-                && !executing
+                && !self.is_executing()
             {
                 self.set_session(Some(s));
             }
@@ -1144,10 +1176,10 @@ impl Document for SqlEditorDocument {
     }
 
     fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
-        let title = match &self.title {
-            TitleSource::Custom(t) => Some(t.clone()),
-            TitleSource::Script(name) => Some(tf("Editor_ScriptTitle", &[name])),
-            _ => None,
+        let (title, script) = match &self.title {
+            TitleSource::Custom(t) => (Some(t.clone()), None),
+            TitleSource::Script(name) => (None, Some(name.clone())),
+            _ => (None, None),
         };
         Some(super::snapshot::DocumentSnapshot::SqlEditor {
             title,
@@ -1157,6 +1189,7 @@ impl Document for SqlEditorDocument {
             caret: self.editor.selection().1,
             connection_id: self.session.as_ref().map(|s| super::connection_id(s)),
             row_limit: self.row_limit,
+            script,
         })
     }
 

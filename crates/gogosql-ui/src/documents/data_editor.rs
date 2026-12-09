@@ -209,6 +209,8 @@ pub struct DataEditorDocument {
     id: DocumentId,
     session: Arc<Session>,
     node: MetadataNode,
+    /// The table's qualified name, written once: the node does not change under the document.
+    table: String,
     filter: String,
     order: String,
     page: usize,
@@ -234,6 +236,7 @@ impl DataEditorDocument {
     pub fn new(id: DocumentId, session: Arc<Session>, node: MetadataNode) -> Self {
         Self {
             id,
+            table: Self::table_of(&node, &session),
             session,
             node,
             filter: String::new(),
@@ -266,12 +269,8 @@ impl DataEditorDocument {
         self
     }
 
-    fn table(&self) -> String {
-        Self::table_of(&self.node, &self.session)
-    }
-
     /// The table `node` names, qualified: the one place that names it, for reading, editing
-    /// and exporting alike.
+    /// and exporting alike (kept in `table`).
     fn table_of(node: &MetadataNode, session: &Session) -> String {
         node.qualified_name.clone().unwrap_or_else(|| {
             let dialect = session.dialect();
@@ -295,14 +294,52 @@ impl DataEditorDocument {
         }
     }
 
+    /// Whether the rows shown hold edits that cannot be kept while another read replaces them:
+    /// without a row key, edits of existing rows could land on the wrong rows, so they must be
+    /// applied first. Told to the user when so. The one owner of that rule, checked before any
+    /// state changes for a read.
+    fn edits_pin_page(&self, state: &AppState) -> bool {
+        let pinned = self
+            .grid
+            .as_ref()
+            .is_some_and(|g| g.pending_count() > 0 && g.export_pending().is_none());
+        if pinned {
+            state.notify_simple(
+                gogosql_abstractions::NotificationSeverity::Warning,
+                "Grid_DiscardTitle",
+                Some("DataEditor_ApplyFirst"),
+                &[],
+            );
+        }
+        pinned
+    }
+
+    /// Moves the grid's column filter into the WHERE clause, for a read from the first page.
+    /// Nothing changes when that read would be refused (see [`Self::edits_pin_page`]), so the
+    /// toolbar never shows a WHERE that was not applied. Returns whether it moved.
+    fn take_grid_filter(&mut self, state: &AppState) -> bool {
+        if self.edits_pin_page(state) {
+            return false;
+        }
+        let Some(g) = &mut self.grid else {
+            return false;
+        };
+        let grid = g
+            .tools
+            .filter
+            .where_sql(&g.result.columns, Some(self.session.dialect().as_ref()));
+        self.filter = combine_filters(&self.filter, &grid);
+        g.tools.filter.conditions.clear();
+        true
+    }
+
     fn load_page(&mut self, state: &mut AppState, page: usize) {
-        if self.reload_blocked().is_some() {
+        if self.reload_blocked().is_some() || self.edits_pin_page(state) {
             return;
         }
         // Edits of this page are kept by row key (with the rows as read) while another page is
         // shown, and written together with that page's by one Apply; new rows move along with
-        // the page shown. Without a key, edits of existing rows could land on the wrong rows, so
-        // the page cannot change until they are applied.
+        // the page shown.
         if let Some(grid) = &mut self.grid
             && (grid.pending_count() > 0 || grid.inserted_count() > 0)
             && let Some(current) = grid.export_pending()
@@ -313,23 +350,12 @@ impl DataEditorDocument {
             });
             grid.revert();
         }
-        if let Some(grid) = &self.grid
-            && grid.pending_count() > 0
-        {
-            state.notify_simple(
-                gogosql_abstractions::NotificationSeverity::Warning,
-                "Grid_DiscardTitle",
-                Some("DataEditor_ApplyFirst"),
-                &[],
-            );
-            return;
-        }
         let dialect = self.session.dialect();
         let placement = dialect.page_row_limit();
         let sql = page_sql(
             placement,
             dialect.statement_terminator(),
-            &self.table(),
+            &self.table,
             &self.filter,
             &self.order,
             page,
@@ -363,6 +389,44 @@ impl DataEditorDocument {
         self.loading = Some((pending, collector, Instant::now()));
         self.loading_page = page;
         self.error = None;
+    }
+
+    /// Writes the grid's pending edits (and those kept for other pages) in one transaction.
+    /// The one place an apply starts: the grid's Apply button and the close question's Apply.
+    fn start_apply(
+        &mut self,
+        state: &mut AppState,
+        mut changes: Vec<gogosql_abstractions::RowChange>,
+    ) {
+        let Some(grid) = &mut self.grid else { return };
+        if self.apply.is_some() {
+            return;
+        }
+        grid.begin_apply();
+        // One Apply writes every page's edits, in one transaction.
+        if let Some(other) = &self.restore {
+            let (more, missing) = changes_from_pending(&grid.result, other);
+            if missing > 0 {
+                state.notify_simple(
+                    gogosql_abstractions::NotificationSeverity::Warning,
+                    "DataEditor_RestoredEditsTitle",
+                    Some("DataEditor_RestoredEditsMissing"),
+                    &[missing.to_string()],
+                );
+            }
+            changes.extend(more);
+            self.applying_other_pages = true;
+        }
+        let count = changes.len();
+        self.apply = Some((
+            super::sql_editor::spawn_apply(
+                state,
+                self.session.clone(),
+                grid.result.clone(),
+                changes,
+            ),
+            count,
+        ));
     }
 
     fn poll(&mut self, state: &mut AppState) {
@@ -474,6 +538,26 @@ impl Document for DataEditorDocument {
             || other_pages_count(self.restore.as_ref()) > 0
     }
 
+    /// Apply in the close question writes the pending edits.
+    fn save_work(&mut self, state: &mut AppState) -> bool {
+        let Some(grid) = &self.grid else { return false };
+        let changes = grid.pending_changes();
+        self.start_apply(state, changes);
+        self.apply.is_some()
+    }
+
+    fn is_saving(&self) -> bool {
+        self.apply.is_some()
+    }
+
+    fn poll_save(&mut self, state: &mut AppState) {
+        self.poll(state);
+    }
+
+    fn save_label(&self) -> &'static str {
+        "DataEditor_Apply"
+    }
+
     fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
         Some(super::snapshot::DocumentSnapshot::DataEditor {
             connection_id: super::connection_id(&self.session),
@@ -518,10 +602,8 @@ impl Document for DataEditorDocument {
         let mut reload: Option<usize> = None;
         let blocked = self.reload_blocked();
         widgets::toolbar(ui, |ui| {
-            ui.label(
-                RichText::new(format!("{}  {}", icons::TABLE, self.table()))
-                    .family(crate::theme::semibold_family()),
-            );
+            ui.label(RichText::new(icons::TABLE).family(crate::theme::semibold_family()));
+            ui.label(RichText::new(&self.table).family(crate::theme::semibold_family()));
             widgets::toolbar_separator(ui);
             ui.label(RichText::new("WHERE").monospace().color(p.syntax_keyword));
             let r = widgets::name_field(
@@ -623,16 +705,8 @@ impl Document for DataEditorDocument {
                     )
                     .on_disabled_hover_text(blocked.unwrap_or_default())
                     .clicked()
-                && let Some(g) = &self.grid
+                && self.take_grid_filter(state)
             {
-                let grid = g
-                    .tools
-                    .filter
-                    .where_sql(&g.result.columns, Some(self.session.dialect().as_ref()));
-                self.filter = combine_filters(&self.filter, &grid);
-                if let Some(g) = &mut self.grid {
-                    g.tools.filter.conditions.clear();
-                }
                 reload = Some(0);
             }
             if ui
@@ -646,7 +720,7 @@ impl Document for DataEditorDocument {
                 let sql = page_sql(
                     dialect.page_row_limit(),
                     dialect.statement_terminator(),
-                    &self.table(),
+                    &self.table,
                     &self.filter,
                     &self.order,
                     self.page,
@@ -694,6 +768,7 @@ impl Document for DataEditorDocument {
             grid.other_pages_pending = 0;
         }
         let mut reload_next = false;
+        let mut apply = None;
         for event in events {
             match event {
                 GridEvent::Preview(mut changes) => {
@@ -702,39 +777,11 @@ impl Document for DataEditorDocument {
                     }
                     super::sql_editor::show_preview(state, &self.session, &grid.result, &changes)
                 }
-                GridEvent::Apply(mut changes) => {
-                    if self.apply.is_none() {
-                        grid.begin_apply();
-                        // One Apply writes every page's edits, in one transaction.
-                        if let Some(other) = &self.restore {
-                            let (more, missing) = changes_from_pending(&grid.result, other);
-                            if missing > 0 {
-                                state.notify_simple(
-                                    gogosql_abstractions::NotificationSeverity::Warning,
-                                    "DataEditor_RestoredEditsTitle",
-                                    Some("DataEditor_RestoredEditsMissing"),
-                                    &[missing.to_string()],
-                                );
-                            }
-                            changes.extend(more);
-                            self.applying_other_pages = true;
-                        }
-                        let count = changes.len();
-                        self.apply = Some((
-                            super::sql_editor::spawn_apply(
-                                state,
-                                self.session.clone(),
-                                grid.result.clone(),
-                                changes,
-                            ),
-                            count,
-                        ));
-                    }
-                }
+                GridEvent::Apply(changes) => apply = Some(changes),
                 GridEvent::Export => {
                     let source = gogosql_abstractions::ExportSource::Table {
                         // The table the grid reads, named by the one place that names it.
-                        qualified_name: Self::table_of(&self.node, &self.session),
+                        qualified_name: self.table.clone(),
                         display_name: self.node.name.clone(),
                     };
                     state.send(AppCommand::ExportWizard {
@@ -755,6 +802,9 @@ impl Document for DataEditorDocument {
                     }));
                 }
             }
+        }
+        if let Some(changes) = apply {
+            self.start_apply(state, changes);
         }
         if reload_next {
             self.load_page(state, self.page + 1);
@@ -912,6 +962,31 @@ mod tests {
                 .accesskit_node()
                 .is_disabled()
         );
+
+        // An edit the engine cannot find by key pins the page: the grid filter is not moved
+        // into the WHERE (it would show a WHERE never applied) and stays on the grid.
+        {
+            let s = h.state_mut();
+            let grid = s.doc.grid.as_mut().unwrap();
+            grid.result.identity.key_ordinals.clear();
+            grid.set_value(0, 1, gogosql_abstractions::Value::Text("x".into()));
+            grid.tools
+                .filter
+                .conditions
+                .push(crate::results::column_filter::Condition {
+                    column: 1,
+                    operator: crate::results::column_filter::Operator::IsNotNull,
+                    value: String::new(),
+                    value2: String::new(),
+                    enabled: true,
+                });
+            assert!(!s.doc.take_grid_filter(&s.app));
+            assert!(s.doc.filter.is_empty(), "the WHERE is unchanged");
+            assert_eq!(
+                s.doc.grid.as_ref().unwrap().tools.filter.conditions.len(),
+                1
+            );
+        }
     }
 
     #[test]

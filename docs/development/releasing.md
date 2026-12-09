@@ -53,3 +53,27 @@ before publishing, fix the cause on `main`, delete the tag (`git push origin :re
 and `git tag -d vX.Y.Z`), tag the fixed commit with the same version and push the tag again.
 
 It never runs on ordinary commits.
+
+## Update signature
+The in-app updater ([updates](../features/updates.md)) installs a package only when the
+release's `SHA256SUMS` carries a valid minisign signature, `SHA256SUMS.minisig`, by the update
+key, and the package matches the digest listed there. The public key is
+`installer/app-update.pub` (key id `26F6B339156EB148`), built into the app with `include_str!`;
+the encrypted secret key is kept outside the repository.
+
+The release job writes `SHA256SUMS`, installs `minisign` (apt) and runs
+`gogosql-cmd.py sign-sums dist/SHA256SUMS`, which reads the organization secrets
+`UPDATE_SIGNING_KEY` (the contents of the encrypted key file) and
+`UPDATE_SIGNING_KEY_PASSWORD`. The key goes to a private temporary file that is deleted at once,
+the password to minisign on stdin; the trusted comment is `GoGoSql <version>`. The signature is
+published with the other assets. A release without it, or signed by another key, is refused by
+every installed copy (`GGS-UPD-0005`, `GGS-UPD-0006`).
+
+Locally, `gogosql-cmd.py sign-sums [file] [--key <file>]` signs a checksum list (the password
+from `UPDATE_SIGNING_KEY_PASSWORD` or a prompt), and `gogosql-cmd.py release` signs the
+`SHA256SUMS` it publishes when `UPDATE_SIGNING_KEY` is set (it warns otherwise). `minisign` must
+be on the `PATH` (apt, dnf, brew or scoop).
+
+The Windows installer takes `/RELAUNCH=1`: the updater runs it with
+`/SILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1`, and its `[Run]` section starts GoGoSql again
+at the end, as the user who started the update.

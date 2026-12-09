@@ -1,4 +1,4 @@
-//! Headless UI test of the table designer's column grid: renaming the first column of a
+//! Headless UI test of the table designer's column form: renaming the first column of a
 //! composite primary key by typing in its name box keeps the key's order, so the script never
 //! rebuilds PRIMARY KEY (a, b) as (b, x).
 
@@ -6,17 +6,16 @@ use egui::Key;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use gogosql_abstractions::{ColumnDefinition, TableDefinition};
-use gogosql_sql::Dialect;
-use gogosql_ui::documents::table_designer::{FieldNames, TableDesign, TableDesignerDocument};
-use std::sync::Arc;
+use gogosql_ui::documents::table_designer::{
+    DesignerContext, DesignerTab, DesignerView, TableDesign,
+};
 
 mod common;
 
 struct Screen {
     design: TableDesign,
-    names: FieldNames,
-    selected: Option<usize>,
-    dialect: Arc<dyn Dialect>,
+    view: DesignerView,
+    context: DesignerContext,
 }
 
 fn key_column(name: &str, ordinal: u32) -> ColumnDefinition {
@@ -28,7 +27,7 @@ fn key_column(name: &str, ordinal: u32) -> ColumnDefinition {
 }
 
 #[test]
-fn renaming_a_key_column_in_the_grid_keeps_the_key_order() {
+fn renaming_a_key_column_in_the_form_keeps_the_key_order() {
     let table = TableDefinition {
         name: "t".into(),
         columns: vec![key_column("a", 1), key_column("b", 2)],
@@ -38,27 +37,15 @@ fn renaming_a_key_column_in_the_grid_keeps_the_key_order() {
     let dialect = gogosql_providers::all()[1].dialect();
     let screen = Screen {
         design: TableDesign::new(Some(table), None),
-        names: FieldNames::default(),
-        selected: None,
-        dialect,
+        view: DesignerView::new(1, DesignerTab::Columns),
+        context: DesignerContext::new(dialect, Vec::new()),
     };
     let mut h = Harness::builder()
-        .with_size([1400.0, 500.0])
+        .with_size([1400.0, 700.0])
         .build_ui_state(
             |ui, s: &mut Screen| {
-                if !common::ready(ui) {
-                    return;
-                }
-                if TableDesignerDocument::columns_ui(
-                    &mut s.design,
-                    ui,
-                    &[],
-                    s.dialect.ddl(),
-                    &mut s.selected,
-                    &mut s.names,
-                ) {
-                    s.design.sync_key_order();
-                    s.design.refresh(s.dialect.as_ref());
+                if common::ready(ui) {
+                    s.view.show(&mut s.design, &s.context, ui, false, None);
                 }
             },
             screen,
@@ -91,4 +78,6 @@ fn renaming_a_key_column_in_the_grid_keeps_the_key_order() {
         design.script
     );
     assert!(!design.script.contains("PRIMARY KEY"), "{}", design.script);
+    // The list row follows the rename and marks the column as modified.
+    assert!(common::shows(&h, "x integer, modified"));
 }

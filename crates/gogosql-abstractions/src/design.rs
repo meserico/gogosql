@@ -27,6 +27,9 @@ pub struct ColumnDefinition {
     pub identity: Option<ColumnIdentity>,
     pub computed_expression: Option<String>,
     pub is_computed_stored: bool,
+    /// The column's own collation, as the engine names it; `None` when the column follows the
+    /// default of its table or database (catalogues report only a collation that differs).
+    pub collation: Option<String>,
 }
 
 impl ColumnDefinition {
@@ -44,6 +47,7 @@ impl ColumnDefinition {
             identity: None,
             computed_expression: None,
             is_computed_stored: false,
+            collation: None,
         }
     }
 }

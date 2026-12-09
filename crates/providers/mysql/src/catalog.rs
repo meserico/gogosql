@@ -218,6 +218,18 @@ pub struct MySqlCatalog {
 }
 
 impl CatalogReader for MySqlCatalog {
+    /// Every collation, of every character set (the name says which).
+    fn collations(
+        &self,
+        conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+    ) -> GgsResult<Vec<String>> {
+        conn.query_strings(
+            "SELECT collation_name FROM information_schema.collations ORDER BY collation_name",
+            &[],
+        )
+    }
+
     fn find_objects(
         &self,
         conn: &mut dyn DriverConnection,
@@ -420,11 +432,14 @@ pub fn read_design_columns(
                 .is_some_and(|v| mariadb_quotes_defaults(v)),
         };
     let sql = format!(
-        "SELECT column_name, column_type, is_nullable, column_default, data_type, extra, column_comment,\n       \
-         generation_expression\n\
-         FROM information_schema.columns\n\
-         WHERE table_schema = {} AND table_name = {}\n\
-         ORDER BY ordinal_position",
+        "SELECT c.column_name, c.column_type, c.is_nullable, c.column_default, c.data_type, c.extra,\n       \
+         c.column_comment, c.generation_expression,\n       \
+         CASE WHEN c.collation_name <> t.table_collation THEN c.collation_name END\n\
+         FROM information_schema.columns c\n\
+         JOIN information_schema.tables t\n  \
+           ON t.table_schema = c.table_schema AND t.table_name = c.table_name\n\
+         WHERE c.table_schema = {} AND c.table_name = {}\n\
+         ORDER BY c.ordinal_position",
         hooks.parameter_name(dialect, 0),
         hooks.parameter_name(dialect, 1)
     );
@@ -479,6 +494,8 @@ pub fn design_column_for(
     }
     column.engine_attributes = Some(extra).filter(|e| !e.is_empty());
     column.comment = text(r, 6).filter(|c| !c.is_empty());
+    // Only a collation other than the table's default is the column's own.
+    column.collation = text(r, 8).filter(|c| !c.is_empty());
     Some(column)
 }
 
@@ -650,6 +667,30 @@ mod tests {
             default_for("2024-01-01", "date", "", false, d.as_ref()),
             "'2024-01-01'"
         );
+    }
+
+    #[test]
+    fn a_collation_other_than_the_tables_is_read() {
+        let d = MySqlDialect::instance();
+        let cells = |collation| {
+            row(&[
+                Some("name"),
+                Some("varchar(20)"),
+                Some("YES"),
+                None,
+                Some("varchar"),
+                Some(""),
+                Some(""),
+                Some(""),
+                collation,
+            ])
+        };
+        let read = |collation| design_column_for(&cells(collation), false, false, d.as_ref());
+        assert_eq!(
+            read(Some("utf8mb4_bin")).unwrap().collation.as_deref(),
+            Some("utf8mb4_bin")
+        );
+        assert_eq!(read(None).unwrap().collation, None);
     }
 
     #[test]

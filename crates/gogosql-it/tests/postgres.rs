@@ -1290,3 +1290,11 @@ fn table_designer_reads_index_shapes() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn table_designer_column_collation() {
+    let s = session();
+    table(&s, "collated");
+    designer_column_collation(&s, &node(&s, "collated"), "C", "POSIX");
+}

@@ -117,6 +117,10 @@ pub struct PrintPalette {
     pub foreign_key: Color32,
     /// Inline code background in HTML.
     pub code: Color32,
+    /// A note card on the ER diagram: its fill, outline and text.
+    pub note_fill: Color32,
+    pub note_stroke: Color32,
+    pub note_text: Color32,
 }
 
 /// The one print palette.
@@ -131,6 +135,9 @@ pub const PRINT: PrintPalette = PrintPalette {
     primary_key: hex(0xB7791F),
     foreign_key: hex(0x2F6DB5),
     code: hex(0xEEF2F7),
+    note_fill: hex(0xFEF3C7),
+    note_stroke: hex(0xD97706),
+    note_text: hex(0x44403C),
 };
 
 /// A colour as CSS / SVG / Graphviz `#rrggbb`.
@@ -203,8 +210,58 @@ pub const ER_HEADER_SWATCHES: [[u8; 3]; 7] = [
     [255, 237, 213],
     [229, 231, 235],
 ];
+/// The colour picker's preset swatches, each with the localization key of its name (the
+/// swatch's accessible name), in rows of seven: greys, then warm to cool.
+pub const PICKER_SWATCHES: [([u8; 3], &str); 28] = [
+    ([31, 35, 40], "Color_Black"),
+    ([68, 75, 85], "Color_Charcoal"),
+    ([128, 136, 147], "Color_Gray"),
+    ([196, 201, 208], "Color_Silver"),
+    ([248, 249, 250], "Color_White"),
+    ([139, 90, 43], "Color_Brown"),
+    ([217, 59, 59], "Color_Red"),
+    ([168, 29, 58], "Color_Crimson"),
+    ([240, 90, 126], "Color_Rose"),
+    ([242, 143, 192], "Color_Pink"),
+    ([255, 127, 102], "Color_Coral"),
+    ([240, 138, 36], "Color_Orange"),
+    ([245, 176, 26], "Color_Amber"),
+    ([212, 160, 23], "Color_Gold"),
+    ([245, 220, 59], "Color_Yellow"),
+    ([128, 128, 36], "Color_Olive"),
+    ([140, 198, 63], "Color_Lime"),
+    ([46, 158, 91], "Color_Green"),
+    ([16, 163, 127], "Color_Emerald"),
+    ([22, 140, 156], "Color_Teal"),
+    ([34, 184, 216], "Color_Cyan"),
+    ([91, 174, 240], "Color_Sky"),
+    ([47, 111, 208], "Color_Blue"),
+    ([30, 52, 122], "Color_Navy"),
+    ([75, 63, 196], "Color_Indigo"),
+    ([122, 82, 199], "Color_Violet"),
+    ([155, 63, 181], "Color_Purple"),
+    ([199, 46, 158], "Color_Magenta"),
+];
 /// The colour a connection starts with when the user turns its colour on.
 pub const DEFAULT_CONNECTION_COLOR: [u8; 3] = [0x4c, 0x8b, 0xf5];
+/// A work session's colour: one of the palette's (which follows the theme) or one the user
+/// picked, kept as `[r, g, b]` user data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionColor {
+    Palette(u8),
+    Custom([u8; 3]),
+}
+
+impl SessionColor {
+    /// The palette index, for a palette colour.
+    pub fn palette_index(self) -> Option<u8> {
+        match self {
+            Self::Palette(i) => Some(i),
+            Self::Custom(_) => None,
+        }
+    }
+}
+
 /// How many colours a work session can take.
 pub const SESSION_COLOR_COUNT: u8 = 8;
 /// The work-session colours on light surfaces: blue, teal, green, amber, orange, red, pink,
@@ -432,6 +489,8 @@ pub const WINDOW_SHADOW_BLUR: u8 = 28;
 /// Corner radius of the main window when it is not maximised (where the frame is painted).
 pub const WINDOW_RADIUS: u8 = 12;
 pub const STATUS_BAR_HEIGHT: f32 = 28.0;
+/// The thickness of the strips holding minimized tool panels.
+pub const MINIMIZED_STRIP: f32 = 30.0;
 
 /// The family registered for the semi-bold weight (headers, titles).
 pub fn semibold_family() -> FontFamily {
@@ -456,6 +515,14 @@ impl Palette {
             (false, true) => &HIGH_CONTRAST_LIGHT,
             (true, false) => &DARK,
             (false, false) => &LIGHT,
+        }
+    }
+
+    /// A work session's colour, from the palette or picked by the user.
+    pub fn session_color(&self, color: SessionColor) -> Color32 {
+        match color {
+            SessionColor::Palette(index) => self.session(index),
+            SessionColor::Custom(c) => rgb(c),
         }
     }
 

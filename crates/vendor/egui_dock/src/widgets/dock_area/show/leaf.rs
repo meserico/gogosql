@@ -417,15 +417,17 @@ impl<Tab> DockArea<'_, Tab> {
                 .with((path.node, "node"))
                 .with((tab_index, "tab"));
             let tab_index = TabIndex(tab_index);
-            let is_being_dragged = tabs_ui.ctx().is_being_dragged(id)
+            // GoGoSql patch: a tab moved from a menu follows the pointer like a dragged one.
+            let is_being_dragged = (tabs_ui.ctx().is_being_dragged(id)
                 && tabs_ui.input(|i| i.pointer.is_decidedly_dragging())
-                && self.draggable_tabs;
+                && self.draggable_tabs)
+                || self.dock_state.tab_move() == Some((path, tab_index).into());
 
             if is_being_dragged {
                 tabs_ui.output_mut(|o| o.cursor_icon = CursorIcon::Grabbing);
             }
 
-            let (is_active, label, tab_style, closeable) = {
+            let (is_active, label, tab_style, closeable, minimizable) = {
                 let leaf = self.dock_state[path]
                     .get_leaf_mut()
                     .expect("This node must be a leaf");
@@ -436,10 +438,18 @@ impl<Tab> DockArea<'_, Tab> {
                     tab_viewer.title(&mut leaf.tabs[tab_index.0]),
                     tab_style.unwrap_or(style.tab.clone()),
                     tab_viewer.is_closeable(&leaf.tabs[tab_index.0]),
+                    // GoGoSql patch: minimizable tabs.
+                    tab_viewer.is_minimizable(&leaf.tabs[tab_index.0]),
                 )
             };
 
             let show_close_button = self.show_close_buttons && closeable;
+            // GoGoSql patch: the title button minimizes the tabs that allow it.
+            let title_button = match (minimizable, show_close_button) {
+                (true, _) if self.show_close_buttons => TitleButton::Minimize,
+                (_, true) => TitleButton::Close,
+                _ => TitleButton::None,
+            };
 
             let (response, title_id) = if is_being_dragged {
                 let layer_id = LayerId::new(Order::Tooltip, id);
@@ -454,7 +464,7 @@ impl<Tab> DockArea<'_, Tab> {
                             is_active,
                             is_being_dragged,
                             preferred_width,
-                            show_close_button,
+                            title_button,
                             fade,
                         )
                     })
@@ -484,11 +494,19 @@ impl<Tab> DockArea<'_, Tab> {
                     is_active,
                     is_being_dragged,
                     preferred_width,
-                    show_close_button,
+                    title_button,
                     fade,
                 );
                 let title_id = response.id;
-                let close_clicked = close_response.is_some_and(|res| res.clicked());
+                let button_clicked = close_response.is_some_and(|res| res.clicked());
+                let close_clicked = button_clicked && title_button == TitleButton::Close;
+                // GoGoSql patch: the minimize button hands the tab to the viewer.
+                if button_clicked && title_button == TitleButton::Minimize {
+                    let leaf = self.dock_state[path]
+                        .get_leaf_mut()
+                        .expect("This node must be a leaf");
+                    tab_viewer.on_minimize(&mut leaf.tabs[tab_index.0]);
+                }
                 let is_lonely_tab = self.dock_state[path.surface].num_tabs() == 1;
 
                 if self.show_tab_name_on_hover {
@@ -1126,9 +1144,10 @@ impl<Tab> DockArea<'_, Tab> {
         active: bool,
         is_being_dragged: bool,
         preferred_width: Option<f32>,
-        show_close_button: bool,
+        title_button: TitleButton,
         fade: Option<&Style>,
     ) -> (Response, Option<Response>) {
+        let show_close_button = title_button != TitleButton::None;
         let style = fade.unwrap_or_else(|| self.style.as_ref().unwrap());
         let title = label.text().to_owned();
         let galley = label.into_galley(ui, None, f32::INFINITY, TextStyle::Button);
@@ -1222,13 +1241,19 @@ impl<Tab> DockArea<'_, Tab> {
             let close_response = ui
                 .interact(close_button_rect, id.with("close-button"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
-            close_response.widget_info(|| {
-                WidgetInfo::labeled(
-                    Role::Button,
-                    ui.is_enabled(),
-                    &self.dock_state.translations.accessibility.close_button,
-                )
-            });
+            // GoGoSql patch: the minimize button is named, and explained on hover.
+            let accessibility = &self.dock_state.translations.accessibility;
+            let name = if title_button == TitleButton::Minimize {
+                &accessibility.minimize_button
+            } else {
+                &accessibility.close_button
+            };
+            close_response.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), name));
+            let close_response = if title_button == TitleButton::Minimize {
+                close_response.on_hover_text(name)
+            } else {
+                close_response
+            };
 
             let color = if close_response.hovered() || close_response.has_focus() {
                 style.buttons.close_tab_active_color
@@ -1250,14 +1275,22 @@ impl<Tab> DockArea<'_, Tab> {
 
             let mut x_rect = close_button_rect;
             rect_set_size_centered(&mut x_rect, Vec2::splat(Style::TAB_CLOSE_X_SIZE));
-            ui.painter().line_segment(
-                [x_rect.left_top(), x_rect.right_bottom()],
-                Stroke::new(1.0_f32, color),
-            );
-            ui.painter().line_segment(
-                [x_rect.right_top(), x_rect.left_bottom()],
-                Stroke::new(1.0_f32, color),
-            );
+            if title_button == TitleButton::Minimize {
+                // GoGoSql patch: a bar low in the square, the usual minimize glyph.
+                ui.painter().line_segment(
+                    [x_rect.left_bottom(), x_rect.right_bottom()],
+                    Stroke::new(1.5_f32, color),
+                );
+            } else {
+                ui.painter().line_segment(
+                    [x_rect.left_top(), x_rect.right_bottom()],
+                    Stroke::new(1.0_f32, color),
+                );
+                ui.painter().line_segment(
+                    [x_rect.right_top(), x_rect.left_bottom()],
+                    Stroke::new(1.0_f32, color),
+                );
+            }
 
             close_response
         });
@@ -1537,4 +1570,12 @@ mod tests {
             tab_body_id(dock_area_id, detached, tab_id)
         );
     }
+}
+
+/// GoGoSql patch: what the button at the end of a tab title does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TitleButton {
+    None,
+    Close,
+    Minimize,
 }

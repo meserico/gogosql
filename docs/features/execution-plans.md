@@ -8,8 +8,9 @@ and expensive queries and lets you force a plan.
 
 Show the plan the engine would use, or run the statement and show what really happened.
 
-- **Where:** Query > Explain query (Ctrl+L); Query > Explain analyze (runs the statement); editor
-  header menu > Explain options.
+- **Where:** Query > Explain query (Ctrl+L); editor More menu > Explain analyze (runs the
+  statement), shown only on engines that can run it (also in Open anything, Ctrl+P);
+  editor header menu > Explain options.
 - **How:**
   - Explain shows the estimated plan; the statement is not run.
   - Explain analyze runs the statement and shows actual rows, time and loops.
@@ -88,7 +89,8 @@ Measures of each run taken by the client.
 
 SQL Server's Query Store in its own tab.
 
-- **Where:** Database > Query Store.
+- **Where:** object explorer, context menu of a SQL Server connection or database > Query
+  Store (also in Open anything while a SQL Server connection is active).
 - **How:**
   - Views: Regressed queries, Top resource consumers, Forced plans, over the "Last hours".
   - Metric: Duration, CPU, Logical reads or Executions.

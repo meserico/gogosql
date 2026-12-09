@@ -8,6 +8,7 @@
 
 pub mod atomic_file;
 pub mod connection;
+pub mod connection_import;
 pub mod connection_options;
 pub mod design;
 pub mod diagnostics;
@@ -26,6 +27,7 @@ pub mod transfer;
 pub mod value;
 
 pub use connection::*;
+pub use connection_import::ImportedConnection;
 pub use connection_options::{ConfirmStatements, EnvironmentRules, SafetyRules};
 pub use design::*;
 pub use diagnostics::*;

@@ -2,7 +2,7 @@
 //! omits the `COLUMN` keyword when adding, and carries comments in their own statement.
 
 use gogosql_abstractions::{ColumnDefinition, DdlLimitation, TableDefinition};
-use gogosql_sql::ddl::ansi;
+use gogosql_sql::ddl::{ansi, collations_differ, column_collation};
 use gogosql_sql::{DdlGenerator, Dialect};
 
 /// Types offered by the designer's type box.
@@ -26,13 +26,27 @@ pub const COLUMN_TYPES: &[&str] = &[
 
 /// Template Method hooks for Oracle; everything not overridden is the standard generator.
 #[derive(Debug, Default)]
-pub struct OracleDdlGenerator;
+pub struct OracleDdlGenerator {
+    /// The server refuses column collations: before 12.2, or with `MAX_STRING_SIZE =
+    /// STANDARD` (ORA-43929).
+    pub collation_refused: bool,
+}
 
 fn is_blank(value: Option<&str>) -> bool {
     value.is_none_or(|v| v.trim().is_empty())
 }
 
 impl DdlGenerator for OracleDdlGenerator {
+    fn column_collation_unavailable(&self) -> Option<&'static str> {
+        self.collation_refused
+            .then_some("Designer_CollationNeedsExtendedStrings")
+    }
+
+    /// Oracle's virtual columns are computed on reading, never stored.
+    fn supports_computed_storage_choice(&self) -> bool {
+        false
+    }
+
     fn column_types(&self) -> &[&'static str] {
         COLUMN_TYPES
     }
@@ -82,8 +96,16 @@ impl DdlGenerator for OracleDdlGenerator {
         // column already has (ORA-01442, ORA-01451), so restating the whole column would fail on
         // any change to a NOT NULL column that leaves it NOT NULL.
         let mut parts: Vec<String> = Vec::new();
-        if !before.type_name.eq_ignore_ascii_case(&after.type_name) {
-            parts.push(after.type_name.clone());
+        let collation_changes = !self.collation_refused && collations_differ(before, after);
+        if !before.type_name.eq_ignore_ascii_case(&after.type_name) || collation_changes {
+            // COLLATE follows a type, so a collation change restates the type. A collation
+            // dropped goes back to the one that follows the session (USING_NLS_COMP).
+            let collate = match column_collation(after) {
+                Some(c) => self.collate_clause(dialect, c),
+                None if collation_changes => " COLLATE USING_NLS_COMP".to_string(),
+                None => String::new(),
+            };
+            parts.push(format!("{}{collate}", after.type_name));
         }
         if before.default_expression != after.default_expression {
             parts.push(match after.default_expression.as_deref() {
@@ -360,5 +382,59 @@ mod tests {
                 .iter()
                 .any(|l| l.message_key == "Designer_MatchUnsupported")
         );
+    }
+
+    #[test]
+    fn a_collation_change_restates_the_type() {
+        let d = OracleDialect::instance();
+        let original = sample();
+        let mut modified = original.clone();
+        modified.columns[1].collation = Some("BINARY_CI".into());
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert_eq!(
+            script.statements,
+            ["ALTER TABLE \"person\" MODIFY (\"name\" VARCHAR2(100) COLLATE BINARY_CI);"]
+        );
+        let script = d.ddl().generate_alter(d.as_ref(), &modified, &original);
+        assert!(script.statements[0].contains("VARCHAR2(100) COLLATE USING_NLS_COMP"));
+        let create = d.ddl().generate_create(d.as_ref(), &modified);
+        assert!(create.statements[0].contains("VARCHAR2(100) COLLATE BINARY_CI NOT NULL"));
+    }
+
+    #[test]
+    fn a_server_without_extended_strings_reports_the_collation() {
+        use gogosql_sql::DdlGenerator;
+        let ddl = super::OracleDdlGenerator {
+            collation_refused: true,
+        };
+        let d = OracleDialect::instance();
+        let original = sample();
+        let mut modified = original.clone();
+        modified.columns[1].collation = Some("BINARY_CI".into());
+        let script = ddl.generate_alter(d.as_ref(), &original, &modified);
+        assert!(script.statements.is_empty(), "{:?}", script.statements);
+        assert_eq!(
+            script.limitations[0].message_key,
+            "Designer_CollationNeedsExtendedStrings"
+        );
+        let create = ddl.generate_create(d.as_ref(), &modified);
+        assert!(!create.statements[0].contains("COLLATE"));
+        assert_eq!(create.limitations.len(), 1);
+        assert_eq!(
+            ddl.column_collation_unavailable(),
+            Some("Designer_CollationNeedsExtendedStrings")
+        );
+        assert!(crate::dialect::collation_possible(
+            Some((19, 0, 0)),
+            "EXTENDED"
+        ));
+        assert!(!crate::dialect::collation_possible(
+            Some((19, 0, 0)),
+            "STANDARD"
+        ));
+        assert!(!crate::dialect::collation_possible(
+            Some((12, 1, 0)),
+            "EXTENDED"
+        ));
     }
 }

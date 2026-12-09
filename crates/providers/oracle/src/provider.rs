@@ -9,11 +9,11 @@ use crate::scripter::OracleScripter;
 use gogosql_abstractions::{
     CancellationToken, ConnectionDescriptor, ConnectionParameter, ConnectionParameterKind,
     ErrorDetail, ExceptionTranslator, GgsError, GgsResult, ProviderCapabilities, ProviderId,
-    ServerInfo,
+    ServerInfo, Value,
 };
 use gogosql_data::{
     CatalogReader, DatabaseProvider, DbExceptionTranslator, DriverConnection, ObjectScripter,
-    PlanReader,
+    PlanLimits, PlanReader,
 };
 use gogosql_sql::Dialect;
 use oracle::{Connector, Privilege};
@@ -221,6 +221,40 @@ impl DatabaseProvider for OracleProvider {
         OracleDialect::for_version(&server.server_version)
     }
 
+    /// Column collations need 12.2 and `MAX_STRING_SIZE = EXTENDED`. The setting is read from
+    /// v$parameter; an account that cannot read it finds it out by asking for a VARCHAR2
+    /// longer than the standard 4000 bytes, which only an extended server accepts.
+    fn dialect_for_connection(
+        &self,
+        server: &ServerInfo,
+        connection: &mut dyn DriverConnection,
+        limits: PlanLimits<'_>,
+    ) -> GgsResult<Arc<dyn Dialect>> {
+        let version = server.parsed_version;
+        let possible = if crate::dialect::collation_possible(version, "EXTENDED") {
+            let setting = match limits.query(
+                connection,
+                "SELECT value FROM v$parameter WHERE name = 'max_string_size'",
+            ) {
+                Ok((_, rows)) => rows
+                    .first()
+                    .and_then(|r| r.first())
+                    .and_then(Value::to_invariant_string)
+                    .unwrap_or_default(),
+                Err(_) => match limits
+                    .query(connection, "SELECT CAST(NULL AS VARCHAR2(4001)) FROM dual")
+                {
+                    Ok(_) => "EXTENDED".to_string(),
+                    Err(_) => "STANDARD".to_string(),
+                },
+            };
+            crate::dialect::collation_possible(version, &setting)
+        } else {
+            false
+        };
+        Ok(OracleDialect::for_server(&server.server_version, possible))
+    }
+
     fn connection_parameters(&self) -> Vec<ConnectionParameter> {
         vec![
             ConnectionParameter::new(HOST_PARAMETER, "Connection_Host")
@@ -255,6 +289,13 @@ impl DatabaseProvider for OracleProvider {
                 )
                 .default(DEFAULT_ROLE),
         ]
+    }
+
+    fn import_connection_string(
+        &self,
+        text: &str,
+    ) -> GgsResult<gogosql_abstractions::ImportedConnection> {
+        crate::import::import(text)
     }
 
     fn describe_connection(&self, descriptor: &ConnectionDescriptor) -> String {

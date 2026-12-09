@@ -30,6 +30,11 @@ impl DdlGenerator for OdbcDdlGenerator {
         COLUMN_TYPES
     }
 
+    /// ODBC's catalogue functions report no collation, and the clause differs per engine.
+    fn supports_column_collation(&self) -> bool {
+        false
+    }
+
     /// ODBC has no catalogue function for CHECK constraints (UNIQUE ones are read as unique
     /// indexes through `SQLStatistics`).
     fn unread_constraints_reason(&self) -> Option<&'static str> {

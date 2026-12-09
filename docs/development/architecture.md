@@ -22,6 +22,7 @@ Dependencies go downward: a crate uses only those listed above it.
 | `gogosql-providers` | The registry of every engine |
 | `gogosql-transfer` | File formats and the import/export and copy services |
 | `gogosql-plugins` | The WebAssembly plugin host ([plugin API](plugin-api.md)) |
+| `gogosql-update` | Application updates: the latest GitHub release, the package for this system, the minisign-signed `SHA256SUMS` check and the per-system install ([updates](../features/updates.md)) |
 | `gogosql-ui` | The interface |
 | `gogosql-app` | The `gogosql` executable: the window, or the MCP server with `--mcp-stdio` |
 | `gogosql-it` | Integration tests against real servers (`scripts/integration-tests.py`) |
@@ -38,20 +39,20 @@ comment where it is used. Where they are used today:
 | Abstract Factory | one `DatabaseProvider` per engine (`gogosql-data`) |
 | Template Method | object editors, wizards, the history store, the schema compare of scripted objects (`diff_scripted`, the definitions read through a supplied scripter) |
 | Adapter | engine drivers, the secret store, the interface's stores, the seekable import file as the Parquet reader's chunk source |
-| Strategy | export formats, query parameters, ER layouts |
+| Strategy | the update's release source (`ReleaseSource`) and install kind (`InstallKind`), the package name per system (`Platform`), export formats, query parameters, ER layouts, each engine's connection string reader (`DatabaseProvider::import_connection_string`) |
 | Builder | the query builder, charts |
 | Observer | the connection manager's listeners (`ConnectionManager::subscribe`), a session's state listeners (`subscribe_state`), the settings store's change listeners (`subscribe`); the core services' `version()` counters the interface polls once per frame |
 | Mediator | `AppState` and the command queue: views never act on each other, they queue an `AppCommand` that the application dispatches |
 | Command | every user action is an `AppCommand`; SQL applied from admin tools; the writes queued to the stores' background writer (`StoreWrite`) |
-| State | open documents, sessions, the quit in progress (`QuitState`), the plugin store being opened or held by a job (`plugins::Slot`) |
+| State | the application update (`updates::Phase`), open documents, sessions, the quit in progress (`QuitState`), the plugin store being opened or held by a job (`plugins::Slot`) |
 | Chain of Responsibility | translating driver errors into `GgsError` |
 | Decorator | connection setup (startup SQL, keep-alive), the command limits (timeout and Stop) around every driver call (`gogosql_data::cancel::guarded` and `CancelWatch`, shared by PostgreSQL, MySQL, SQLite and DuckDB; Oracle bounds its calls the same way with its call timeout), the import source that replays its type sample |
 | Proxy | the guarded MCP executor, plugin panels, SSH tunnels, the MySQL session that owns the connection and its open cursor, the ODBC statement handle published for Stop, the plugin host's compiled-module cache, the SQL editor's laid-out text (kept per text revision), the SQL Server Entra ID sign-in that renews the access token before each login (`EntraSignIn`), the persistence `JsonFile` that never saves over a store file it could not read, the selection aggregates summed in the background (`RunningAggregates`, cancelled when dropped) |
-| Memento | the dock layout, document snapshots, undo of grid edits, the edits a grid Apply sent (`ResultGrid::begin_apply`, folded by `mark_applied`), the connection settings a script may switch off (`DriverConnection::script_started`, put back by `script_finished` when it stops early), the plugin choices written by the background writer (`gogosql_plugins::StateSnapshot`) |
-| Facade | `AppState`, the persistence crate |
+| Memento | the dock layout and its minimized tool panels (`egui_dock::MinimizedTab`), document snapshots, undo of grid edits, the edits a grid Apply sent (`ResultGrid::begin_apply`, folded by `mark_applied`), the connection settings a script may switch off (`DriverConnection::script_started`, put back by `script_finished` when it stops early), the plugin choices written by the background writer (`gogosql_plugins::StateSnapshot`) |
+| Facade | `AppState`, the persistence crate, the updater (`gogosql_update::Updater`) |
 | Singleton | localization, fonts, preferences |
 | Iterator | the statements of a large script read a window at a time (`admin::script_stream::StatementStream`); the rows of an Excel or Calc sheet streamed from a reader thread (`formats::sheet_stream::SheetStream`) and the pull parser over a Calc `content.xml` (`formats::ods::OdsReader`) |
-| Factory Method | the coded errors of imports, exports and copies, each built by its `TransferError` variant (`gogosql_transfer::errors`) |
+| Factory Method | the coded errors of imports, exports and copies, each built by its `TransferError` variant (`gogosql_transfer::errors`); the update errors (`GGS-UPD-nnnn`, `gogosql_update::UpdateError`) |
 
 ## Rules the code keeps
 

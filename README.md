@@ -104,12 +104,13 @@ python gogosql-cmd.py check        # fmt, clippy and tests, as before a release
 python gogosql-cmd.py bump patch   # or minor / major; --push commits, tags and pushes
 python gogosql-cmd.py ci-env linux-amd64   # what the release workflow runs before building
 python gogosql-cmd.py package      # the package for this system
+python gogosql-cmd.py sign-sums    # sign artifacts/SHA256SUMS with the update key (minisign)
 python gogosql-cmd.py screenshots  # regenerate docs/screenshots (or a few: ... screenshots er 05-find)
 ```
 
 Pushing a version tag (`v1.2.3`) starts the release workflow, which builds and publishes a Windows
 installer, AppImages for Linux x86_64 and aarch64, and signed dmgs for macOS (Apple Silicon and
-Intel). It never runs on ordinary commits. Packaging requirements, signing secrets, pre-release
+Intel), with a minisign-signed `SHA256SUMS` the in-app updater checks. It never runs on ordinary commits. Packaging requirements, signing secrets, pre-release
 rules and screenshots are in [docs/development/releasing.md](docs/development/releasing.md).
 
 ## Layout
@@ -125,6 +126,7 @@ rules and screenshots are in [docs/development/releasing.md](docs/development/re
 | `crates/gogosql-persistence` | JSON stores and the secret store |
 | `crates/gogosql-localization` | Strings in five languages (`resources/*.json`) |
 | `crates/gogosql-plugins` | The plugin host |
+| `crates/gogosql-update` | Application updates from the GitHub releases |
 | `crates/gogosql-tunnel` | SSH tunnels and SOCKS proxies for connections |
 | `crates/gogosql-providers` | The registry of every engine |
 | `crates/gogosql-ui` | The interface |

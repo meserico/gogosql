@@ -93,6 +93,10 @@ pub struct AccessibilityTranslations {
     pub expand_window_button: String,
     /// GoGoSql patch: label of a separator between two nodes (role `Splitter`).
     pub splitter: String,
+
+    /// GoGoSql patch: name and tooltip of the button that minimizes a tab (in place of the
+    /// close button on tabs the viewer marks minimizable).
+    pub minimize_button: String,
 }
 
 impl Translations {
@@ -176,6 +180,8 @@ impl AccessibilityTranslations {
             expand_window_button: String::from("Expand window"),
             // GoGoSql patch: splitter label.
             splitter: String::from("Resize panes"),
+            // GoGoSql patch: minimize button label.
+            minimize_button: String::from("Minimize"),
         }
     }
 }

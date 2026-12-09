@@ -38,6 +38,7 @@ use std::time::Duration;
 
 const SAVE: &str = "save";
 const SAVE_CONFIRMED: &str = "save-confirmed";
+const SAVE_CANCELLED: &str = "save-cancelled";
 
 /// A script running on the object's session, and what it said.
 #[derive(Default)]
@@ -129,6 +130,16 @@ impl SaveRun {
                     }
                 });
         }
+    }
+}
+
+/// The schema shown before an object's name ("sales."), as two labels rather than a string
+/// formatted every frame.
+pub(crate) fn schema_prefix(ui: &mut Ui, schema: Option<&str>, colour: egui::Color32) {
+    if let Some(schema) = schema {
+        ui.label(RichText::new(schema).color(colour));
+        ui.add_space(-ui.spacing().item_spacing.x);
+        ui.label(RichText::new(".").color(colour));
     }
 }
 
@@ -225,7 +236,20 @@ pub struct ViewEditorDocument {
     original: String,
     original_name: String,
     save: SaveRun,
-    saving: Option<(String, String, bool)>,
+    /// The save running.
+    saving: Option<ViewSave>,
+    /// The save a production connection's confirmation is asked for: what the user confirms is
+    /// what runs, whatever is typed while the question is open.
+    confirming: Option<ViewSave>,
+}
+
+/// One save of a view: the script, and what the view holds once it ran.
+#[derive(Debug, Clone)]
+struct ViewSave {
+    script: String,
+    query: String,
+    name: String,
+    renaming: bool,
 }
 
 impl ViewEditorDocument {
@@ -245,6 +269,7 @@ impl ViewEditorDocument {
             original: String::new(),
             save: SaveRun::default(),
             saving: None,
+            confirming: None,
         }
     }
 
@@ -281,13 +306,14 @@ impl ViewEditorDocument {
     /// [`view_save_script`] and [`follow_rename`] use): a case-only change is a rename where
     /// quoted names are exact, and nothing where names match whatever their case.
     fn is_renaming(&self) -> bool {
+        let name = self.name.trim();
         self.can_rename()
-            && !self.name.trim().is_empty()
+            && !name.is_empty()
             && !self
                 .session
                 .dialect()
                 .identifier_rules()
-                .same(&self.name, &self.original_name)
+                .same(name, self.original_name.trim())
     }
 
     fn has_changes(&self) -> bool {
@@ -304,47 +330,31 @@ impl ViewEditorDocument {
         }
     }
 
+    /// Why Save cannot run now, as a localization key: the one owner of the rule, read by the
+    /// button (its disabled reason) and by Ctrl+S.
+    #[cfg(test)]
     fn can_save(&self) -> bool {
-        self.has_changes()
-            && !self.save.is_running()
-            && !self.editor.text().trim().is_empty()
-            && self.name_error().is_none()
+        self.save_blocked().is_none()
     }
 
-    fn request_save(&mut self, state: &mut AppState) {
-        if !self.can_save() {
-            return;
+    fn save_blocked(&self) -> Option<&'static str> {
+        if self.save.is_running() {
+            Some("Save_Running")
+        } else if !self.has_changes() {
+            Some("Save_NoChanges")
+        } else if self.editor.text().trim().is_empty() {
+            Some("Save_Empty")
+        } else {
+            self.name_error()
         }
-        if is_production(&self.session) {
-            state.send(AppCommand::ShowConfirmation(Box::new(Confirmation::new(
-                t("View_ProductionTitle"),
-                tf(
-                    "View_ProductionMessage",
-                    &[
-                        &self.name.trim(),
-                        &crate::workspace::connection_name(self.session.descriptor()),
-                    ],
-                ),
-                t("View_Save"),
-                vec![AppCommand::DocumentAction {
-                    id: self.id,
-                    action: SAVE_CONFIRMED,
-                }],
-            ))));
-            return;
-        }
-        self.start_save(state);
     }
 
-    fn start_save(&mut self, state: &mut AppState) {
-        if !self.can_save() {
-            return;
-        }
+    /// The save of the text and name as they are now.
+    fn prepare_save(&self) -> ViewSave {
         let dialect = self.session.dialect();
         let name = self.name.trim().to_string();
         let query = self.editor.text().to_string();
         let renaming = self.is_renaming();
-        let schema = self.node.schema_name.as_deref();
         let original_name = if renaming {
             self.original_name.as_str()
         } else {
@@ -353,21 +363,77 @@ impl ViewEditorDocument {
         let script = view_save_script(
             dialect.as_ref(),
             self.parts.as_ref(),
-            schema,
+            self.node.schema_name.as_deref(),
             original_name,
             &name,
             &query,
         );
-        self.save
-            .start(state, &self.session, script, "View_Saving", &name);
-        self.saving = Some((query, name, renaming));
+        ViewSave {
+            script,
+            query,
+            name,
+            renaming,
+        }
+    }
+
+    fn request_save(&mut self, state: &mut AppState) {
+        if self.save_blocked().is_some() {
+            return;
+        }
+        let save = self.prepare_save();
+        if is_production(&self.session) {
+            state.send(AppCommand::ShowConfirmation(Box::new(
+                Confirmation::new(
+                    t("View_ProductionTitle"),
+                    tf(
+                        "View_ProductionMessage",
+                        &[
+                            &save.name,
+                            &crate::workspace::connection_name(self.session.descriptor()),
+                        ],
+                    ),
+                    t("View_Save"),
+                    vec![AppCommand::DocumentAction {
+                        id: self.id,
+                        action: SAVE_CONFIRMED,
+                    }],
+                )
+                .cancelled(vec![AppCommand::DocumentAction {
+                    id: self.id,
+                    action: SAVE_CANCELLED,
+                }]),
+            )));
+            self.confirming = Some(save);
+            return;
+        }
+        self.start_save(state, save);
+    }
+
+    fn start_save(&mut self, state: &mut AppState, save: ViewSave) {
+        if self.save.is_running() {
+            return;
+        }
+        self.save.start(
+            state,
+            &self.session,
+            save.script.clone(),
+            "View_Saving",
+            &save.name,
+        );
+        self.saving = Some(save);
     }
 
     fn finish_save(&mut self, state: &mut AppState) {
         let Some(ok) = self.save.poll(state, "View_SaveFailed") else {
             return;
         };
-        let Some((query, name, renaming)) = self.saving.take() else {
+        let Some(ViewSave {
+            query,
+            name,
+            renaming,
+            ..
+        }) = self.saving.take()
+        else {
             return;
         };
         if !ok {
@@ -426,6 +492,19 @@ impl Document for ViewEditorDocument {
         self.has_changes()
     }
 
+    fn save_work(&mut self, state: &mut AppState) -> bool {
+        self.request_save(state);
+        self.is_saving()
+    }
+
+    fn is_saving(&self) -> bool {
+        self.confirming.is_some() || self.saving.is_some()
+    }
+
+    fn poll_save(&mut self, state: &mut AppState) {
+        self.finish_save(state);
+    }
+
     fn session(&self) -> Option<Arc<Session>> {
         Some(self.session.clone())
     }
@@ -439,7 +518,12 @@ impl Document for ViewEditorDocument {
     fn on_action(&mut self, action: &str, state: &mut AppState) {
         match action {
             SAVE => self.request_save(state),
-            SAVE_CONFIRMED => self.start_save(state),
+            SAVE_CONFIRMED => {
+                if let Some(save) = self.confirming.take() {
+                    self.start_save(state, save);
+                }
+            }
+            SAVE_CANCELLED => self.confirming = None,
             _ => {}
         }
     }
@@ -480,9 +564,7 @@ impl Document for ViewEditorDocument {
         let mut save = false;
         let mut format = false;
         widgets::toolbar(ui, |ui| {
-            if let Some(schema) = &self.node.schema_name {
-                ui.label(RichText::new(format!("{schema}.")).color(p.muted));
-            }
+            schema_prefix(ui, self.node.schema_name.as_deref(), p.muted);
             let name_error = self.name_error();
             let can_rename = self.can_rename();
             let tip = if can_rename {
@@ -516,12 +598,14 @@ impl Document for ViewEditorDocument {
                 format = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let blocked = self.save_blocked();
                 if ui
                     .add(
                         AccentButton::new(t("View_Save"))
                             .icon(icons::SAVE)
-                            .enabled(self.can_save()),
+                            .enabled(blocked.is_none()),
                     )
+                    .on_disabled_hover_text(blocked.map(t).unwrap_or_default())
                     .clicked()
                 {
                     save = true;
@@ -626,6 +710,9 @@ pub struct RoutineEditorDocument {
     loaded: bool,
     definition: Option<RoutineDefinition>,
     parameters: Vec<RoutineParameter>,
+    /// What each parameter is called on screen (its name, or "Parameter 2"), written once per
+    /// signature rather than every frame.
+    parameter_labels: Vec<String>,
     values: Vec<String>,
     /// The call written for the values typed in; `None` once they or the definition change.
     call_text: Option<String>,
@@ -633,7 +720,11 @@ pub struct RoutineEditorDocument {
     keywords: Keywords,
     original: String,
     save: SaveRun,
+    /// The body being saved.
     saving: Option<String>,
+    /// The save a production connection's confirmation is asked for: the script and the body,
+    /// as confirmed.
+    confirming: Option<(String, String)>,
 }
 
 impl RoutineEditorDocument {
@@ -648,6 +739,7 @@ impl RoutineEditorDocument {
             loaded: false,
             definition: None,
             parameters: Vec::new(),
+            parameter_labels: Vec::new(),
             values: Vec::new(),
             call_text: None,
             editor: CodeEditor::new(Id::unique(("routine_editor", id)), String::new()),
@@ -655,7 +747,30 @@ impl RoutineEditorDocument {
             original: String::new(),
             save: SaveRun::default(),
             saving: None,
+            confirming: None,
         }
+    }
+
+    /// Takes a signature: its parameters, their labels, and the values typed for the ones
+    /// still there.
+    fn set_definition(&mut self, definition: Option<RoutineDefinition>) {
+        if let Some(definition) = &definition {
+            let parameters = shown_parameters(definition);
+            self.values = carry_values(&self.parameters, &self.values, &parameters);
+            self.parameter_labels = parameters
+                .iter()
+                .map(|p| {
+                    if p.name.is_empty() {
+                        tf("Routine_PositionalParameter", &[&p.position])
+                    } else {
+                        p.name.clone()
+                    }
+                })
+                .collect();
+            self.parameters = parameters;
+        }
+        self.definition = definition;
+        self.call_text = None;
     }
 
     /// The call for the values typed in, written again only after they or the definition
@@ -679,41 +794,33 @@ impl RoutineEditorDocument {
         self.loaded && self.editor.text() != self.original
     }
 
+    /// Why Save cannot run now, as a localization key: the one owner of the rule, read by the
+    /// button (its disabled reason) and by Ctrl+S. While the signature is read again after a
+    /// save, the definition is stale (a rename or a new parameter list), so saving waits.
+    #[cfg(test)]
     fn can_save(&self) -> bool {
-        // An empty body would replace the routine with nothing, so it is refused.
-        self.has_changes()
-            && !self.save.is_running()
-            && !self.editor.text().trim().is_empty()
-            && self.definition.is_some()
+        self.save_blocked().is_none()
+    }
+
+    fn save_blocked(&self) -> Option<&'static str> {
+        if self.save.is_running() {
+            Some("Save_Running")
+        } else if self.reloading.is_some() {
+            Some("Save_Reloading")
+        } else if self.definition.is_none() {
+            Some("Designer_CannotRead")
+        } else if !self.has_changes() {
+            Some("Save_NoChanges")
+        } else if self.editor.text().trim().is_empty() {
+            // An empty body would replace the routine with nothing.
+            Some("Save_Empty")
+        } else {
+            None
+        }
     }
 
     fn request_save(&mut self, state: &mut AppState) {
-        if !self.can_save() {
-            return;
-        }
-        if is_production(&self.session) {
-            state.send(AppCommand::ShowConfirmation(Box::new(Confirmation::new(
-                t("Routine_ProductionTitle"),
-                tf(
-                    "Routine_ProductionMessage",
-                    &[
-                        &self.node.name,
-                        &crate::workspace::connection_name(self.session.descriptor()),
-                    ],
-                ),
-                t("Routine_Save"),
-                vec![AppCommand::DocumentAction {
-                    id: self.id,
-                    action: SAVE_CONFIRMED,
-                }],
-            ))));
-            return;
-        }
-        self.start_save(state);
-    }
-
-    fn start_save(&mut self, state: &mut AppState) {
-        if !self.can_save() {
+        if self.save_blocked().is_some() {
             return;
         }
         let Some(definition) = &self.definition else {
@@ -724,7 +831,43 @@ impl RoutineEditorDocument {
             .session
             .dialect()
             .write_routine_replace(definition, &body);
-        let name = definition.name.clone();
+        if is_production(&self.session) {
+            state.send(AppCommand::ShowConfirmation(Box::new(
+                Confirmation::new(
+                    t("Routine_ProductionTitle"),
+                    tf(
+                        "Routine_ProductionMessage",
+                        &[
+                            &self.node.name,
+                            &crate::workspace::connection_name(self.session.descriptor()),
+                        ],
+                    ),
+                    t("Routine_Save"),
+                    vec![AppCommand::DocumentAction {
+                        id: self.id,
+                        action: SAVE_CONFIRMED,
+                    }],
+                )
+                .cancelled(vec![AppCommand::DocumentAction {
+                    id: self.id,
+                    action: SAVE_CANCELLED,
+                }]),
+            )));
+            self.confirming = Some((script, body));
+            return;
+        }
+        self.start_save(state, script, body);
+    }
+
+    fn start_save(&mut self, state: &mut AppState, script: String, body: String) {
+        if self.save.is_running() || self.reloading.is_some() {
+            return;
+        }
+        let name = self
+            .definition
+            .as_ref()
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
         self.save
             .start(state, &self.session, script, "Routine_Saving", &name);
         self.saving = Some(body);
@@ -791,13 +934,15 @@ impl RoutineEditorDocument {
     /// parameters still there; a failure keeps the old form and is reported.
     fn poll_reload(&mut self, state: &AppState) {
         match take_finished(&mut self.reloading) {
-            Some(Ok(Some(reloaded))) => {
-                let parameters = shown_parameters(&reloaded);
-                self.values = carry_values(&self.parameters, &self.values, &parameters);
-                self.parameters = parameters;
-                self.definition = Some(reloaded);
-                self.call_text = None;
-            }
+            Some(Ok(Some(reloaded))) => self.set_definition(Some(reloaded)),
+            // Saved, but not found again (renamed past what the catalogue follows): the form
+            // keeps the earlier signature, and says so.
+            Some(Ok(None)) => state.notify_simple(
+                NotificationSeverity::Warning,
+                "Routine_SavedTitle",
+                Some("Routine_NotReadAgain"),
+                std::slice::from_ref(&self.node.name),
+            ),
             Some(Err(error)) if !error.is_cancelled() => {
                 state.report(&error, "Error_MetadataLoadFailed");
             }
@@ -833,13 +978,13 @@ impl RoutineEditorDocument {
             .spacing([12.0, 6.0])
             .striped(true)
             .show(ui, |ui| {
-                for (parameter, value) in self.parameters.iter().zip(self.values.iter_mut()) {
-                    let name = if parameter.name.is_empty() {
-                        tf("Routine_PositionalParameter", &[&parameter.position])
-                    } else {
-                        parameter.name.clone()
-                    };
-                    ui.label(RichText::new(&name).family(theme::semibold_family()));
+                for ((parameter, value), name) in self
+                    .parameters
+                    .iter()
+                    .zip(self.values.iter_mut())
+                    .zip(&self.parameter_labels)
+                {
+                    ui.label(RichText::new(name).family(theme::semibold_family()));
                     ui.label(
                         RichText::new(&parameter.type_name)
                             .color(p.muted)
@@ -865,7 +1010,7 @@ impl RoutineEditorDocument {
                                 .desired_width(220.0)
                                 .hint_text("NULL"),
                         ),
-                        &name,
+                        name,
                     )
                     .changed()
                     {
@@ -906,6 +1051,19 @@ impl Document for RoutineEditorDocument {
         self.has_changes()
     }
 
+    fn save_work(&mut self, state: &mut AppState) -> bool {
+        self.request_save(state);
+        self.is_saving()
+    }
+
+    fn is_saving(&self) -> bool {
+        self.confirming.is_some() || self.saving.is_some()
+    }
+
+    fn poll_save(&mut self, state: &mut AppState) {
+        self.finish_save(state);
+    }
+
     fn session(&self) -> Option<Arc<Session>> {
         Some(self.session.clone())
     }
@@ -922,7 +1080,12 @@ impl Document for RoutineEditorDocument {
     fn on_action(&mut self, action: &str, state: &mut AppState) {
         match action {
             SAVE => self.request_save(state),
-            SAVE_CONFIRMED => self.start_save(state),
+            SAVE_CONFIRMED => {
+                if let Some((script, body)) = self.confirming.take() {
+                    self.start_save(state, script, body);
+                }
+            }
+            SAVE_CANCELLED => self.confirming = None,
             _ => {}
         }
     }
@@ -945,12 +1108,7 @@ impl Document for RoutineEditorDocument {
             self.loaded = true;
             match result {
                 Ok((definition, source)) => {
-                    if let Some(definition) = &definition {
-                        self.parameters = shown_parameters(definition);
-                        self.values = vec![String::new(); self.parameters.len()];
-                    }
-                    self.definition = definition;
-                    self.call_text = None;
+                    self.set_definition(definition);
                     self.editor.set_text(source.unwrap_or_default());
                     self.original = self.editor.text().to_string();
                 }
@@ -1029,12 +1187,14 @@ impl Document for RoutineEditorDocument {
                 format = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let blocked = self.save_blocked();
                 if ui
                     .add(
                         AccentButton::new(t("Routine_Save"))
                             .icon(icons::SAVE)
-                            .enabled(self.can_save()),
+                            .enabled(blocked.is_none()),
                     )
+                    .on_disabled_hover_text(blocked.map(t).unwrap_or_default())
                     .clicked()
                 {
                     save = true;
@@ -1209,6 +1369,14 @@ mod tests {
     }
 
     fn view_editor(provider: &str, name: &str) -> ViewEditorDocument {
+        view_editor_in(provider, name, Default::default())
+    }
+
+    fn view_editor_in(
+        provider: &str,
+        name: &str,
+        environment: ConnectionEnvironment,
+    ) -> ViewEditorDocument {
         let registry = gogosql_providers::registry();
         let id = gogosql_abstractions::ProviderId::new(provider);
         let descriptor = gogosql_abstractions::ConnectionDescriptor {
@@ -1216,7 +1384,7 @@ mod tests {
             display_name: "v".into(),
             provider_id: id.clone(),
             parameters: Default::default(),
-            environment: Default::default(),
+            environment,
             is_read_only: false,
         };
         let session = Arc::new(Session::new(
@@ -1225,6 +1393,74 @@ mod tests {
         ));
         let node = MetadataNode::new(name, name, gogosql_abstractions::MetadataNodeKind::View);
         ViewEditorDocument::new(1, session, node)
+    }
+
+    #[test]
+    fn a_routine_waits_for_its_signature_before_saving_again() {
+        use crate::documents::test_support::{state, until_cancelled};
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let view = view_editor("postgresql", "f");
+        let node = MetadataNode::new("f", "f", gogosql_abstractions::MetadataNodeKind::Function);
+        let mut routine = RoutineEditorDocument::new(2, view.session.clone(), node);
+        routine.loaded = true;
+        routine.set_definition(Some(RoutineDefinition {
+            name: "f".into(),
+            ..Default::default()
+        }));
+        routine
+            .editor
+            .set_text("CREATE FUNCTION f() RETURNS int AS 'select 1'".into());
+        assert!(routine.can_save());
+        let (_cancelled, work) = until_cancelled();
+        routine.start_reload(&state, work);
+        assert_eq!(routine.save_blocked(), Some("Save_Reloading"));
+    }
+
+    #[test]
+    fn a_routine_not_found_after_its_save_is_told() {
+        use crate::documents::test_support::state;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let view = view_editor("postgresql", "f");
+        let node = MetadataNode::new("f", "f", gogosql_abstractions::MetadataNodeKind::Function);
+        let mut routine = RoutineEditorDocument::new(2, view.session.clone(), node);
+        let before = state.notifications.history().len();
+        routine.start_reload(&state, |_, _| Ok(None));
+        let start = std::time::Instant::now();
+        while routine.reloading.is_some() && start.elapsed() < std::time::Duration::from_secs(5) {
+            routine.poll_reload(&state);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(state.notifications.history().len() > before);
+    }
+
+    #[test]
+    fn a_confirmed_save_runs_what_was_confirmed() {
+        use crate::documents::test_support::state;
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        let mut editor = view_editor_in("postgresql", "orders", ConnectionEnvironment::Production);
+        editor.load("CREATE VIEW orders AS SELECT 1".into());
+        editor.editor.set_text("SELECT 2".into());
+        editor.request_save(&mut state);
+        assert!(editor.saving.is_none(), "production asks first");
+        editor.editor.set_text("SELECT 3".into());
+        editor.on_action(SAVE_CONFIRMED, &mut state);
+        let saving = editor.saving.as_ref().expect("the confirmed save runs");
+        assert_eq!(saving.query, "SELECT 2");
+        assert!(saving.script.contains("SELECT 2"), "{}", saving.script);
+    }
+
+    #[test]
+    fn a_disabled_save_says_why() {
+        let mut editor = view_editor("postgresql", "orders");
+        editor.load("CREATE VIEW orders AS SELECT 1".into());
+        assert_eq!(editor.save_blocked(), Some("Save_NoChanges"));
+        editor.name = "orders2 ".into();
+        assert!(editor.is_renaming());
+        editor.editor.set_text("  ".into());
+        assert_eq!(editor.save_blocked(), Some("Save_Empty"));
     }
 
     #[test]

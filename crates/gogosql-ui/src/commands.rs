@@ -120,13 +120,22 @@ pub enum AppCommand {
     SaveExportAsTask(Box<gogosql_persistence::scheduler::SavedExport>),
     /// Stops a running plugin invocation (cancels its token and any query it is waiting on).
     StopPluginRun(u64),
-    /// Closes a document; `force` skips the unsaved-work question.
-    CloseDocument {
-        id: crate::documents::DocumentId,
+    /// Closes documents; `force` skips the unsaved-work question (the user already answered).
+    CloseDocuments {
+        ids: Vec<crate::documents::DocumentId>,
         force: bool,
     },
-    /// Saves an editor and then closes it.
-    SaveAndCloseDocument(crate::documents::DocumentId),
+    /// Closes every document but this one (asking about unsaved work).
+    CloseOtherDocuments(crate::documents::DocumentId),
+    /// Closes every document (asking about unsaved work).
+    CloseAllDocuments,
+    /// Stops waiting for a document's save to close its tab (the save itself goes on).
+    CancelClose(crate::documents::DocumentId),
+    /// Saves documents and closes each once its save succeeded; `quit` quits after the last.
+    SaveAndClose {
+        ids: Vec<crate::documents::DocumentId>,
+        quit: bool,
+    },
     Quit,
     /// Quits without asking again (the user already said yes).
     ForceQuit,
@@ -183,6 +192,8 @@ pub enum AppCommand {
     ExecuteForced {
         document: crate::documents::DocumentId,
         scope: ExecuteScope,
+        /// The run keeps the tabs already there ("Run in new tab").
+        new_tab: bool,
     },
     CancelExecution,
     Explain,
@@ -199,11 +210,25 @@ pub enum AppCommand {
 
     // ---- shell -------------------------------------------------------------------------------
     ShowTool(ToolKind),
+    /// Minimizes a docked tool panel to the strip on its edge.
+    MinimizeTool(ToolKind),
+    /// Docks a minimized tool panel back where it was.
+    RestoreTool(ToolKind),
+    /// Closes a minimized tool panel (docked ones close from their tab).
+    CloseTool(ToolKind),
+    /// Starts moving a docked tool panel: it follows the pointer until a click drops it.
+    MoveTool(ToolKind),
+    /// Slides a minimized tool panel over the workspace (`None` hides the one showing).
+    PeekTool(Option<ToolKind>),
+    /// The LISTEN/NOTIFY panel, listening on the session (PostgreSQL).
+    ListenNotify(std::sync::Arc<gogosql_data::Session>),
     /// Switches the object explorer's layout, saves it and brings the explorer forward.
     SetExplorerLayout(gogosql_abstractions::ExplorerLayout),
     ResetLayout,
     ShowPreferences,
     ShowAbout,
+    /// A step of updating the application (Help → Check for updates, the update card).
+    Update(UpdateAction),
     /// The Welcome dialog: choose the explorer layout with a drawn preview of each.
     ShowWelcome,
     OpenLogFolder,
@@ -293,8 +318,11 @@ impl AppCommand {
             Self::SaveActiveAs => "SaveActiveAs",
             Self::SaveExportAsTask(_) => "SaveExportAsTask",
             Self::StopPluginRun(_) => "StopPluginRun",
-            Self::CloseDocument { .. } => "CloseDocument",
-            Self::SaveAndCloseDocument(_) => "SaveAndCloseDocument",
+            Self::CloseDocuments { .. } => "CloseDocuments",
+            Self::CloseOtherDocuments(_) => "CloseOtherDocuments",
+            Self::CloseAllDocuments => "CloseAllDocuments",
+            Self::SaveAndClose { .. } => "SaveAndClose",
+            Self::CancelClose(_) => "CancelClose",
             Self::Quit => "Quit",
             Self::ForceQuit => "ForceQuit",
             Self::NewConnection => "NewConnection",
@@ -328,10 +356,17 @@ impl AppCommand {
             Self::Debugger(DebuggerAction::Continue) => "DebuggerContinue",
             Self::Debugger(DebuggerAction::Stop) => "DebuggerStop",
             Self::ShowTool(_) => "ShowTool",
+            Self::MinimizeTool(_) => "MinimizeTool",
+            Self::RestoreTool(_) => "RestoreTool",
+            Self::CloseTool(_) => "CloseTool",
+            Self::MoveTool(_) => "MoveTool",
+            Self::PeekTool(_) => "PeekTool",
+            Self::ListenNotify(_) => "ListenNotify",
             Self::SetExplorerLayout(_) => "SetExplorerLayout",
             Self::ResetLayout => "ResetLayout",
             Self::ShowPreferences => "ShowPreferences",
             Self::ShowAbout => "ShowAbout",
+            Self::Update(_) => "Update",
             Self::ShowWelcome => "ShowWelcome",
             Self::OpenLogFolder => "OpenLogFolder",
             Self::SetCulture(_) => "SetCulture",
@@ -361,4 +396,25 @@ impl AppCommand {
             Self::Studio(c) => c.name(),
         }
     }
+}
+
+/// A step of updating the application ([`crate::updates`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateAction {
+    /// Look for a newer release; `manual` reports "up to date" and failures.
+    Check { manual: bool },
+    /// Download and verify the offered release.
+    Download,
+    /// Open the release's page.
+    ReleaseNotes,
+    /// Do not offer this version at start again.
+    Skip,
+    /// Install the downloaded update and restart.
+    RestartNow,
+    /// Hide the "update ready" card.
+    Later,
+    /// Check and download again after a failed update.
+    Retry,
+    /// Close the card.
+    Dismiss,
 }

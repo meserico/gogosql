@@ -43,6 +43,7 @@ struct ScriptJob {
 #[cfg(feature = "demo")]
 mod demo;
 
+pub(crate) mod closing;
 /// Work sessions and the rest of the workbench's shell side.
 pub(crate) mod work;
 
@@ -77,6 +78,8 @@ pub struct GoGoSqlApp {
     quit: QuitState,
     placement: Option<WindowPlacement>,
     work: work::WorkState,
+    /// Documents waiting for their save before they close.
+    closing: closing::Closing,
     /// Changes to the saved connections, run in the background one batch at a time.
     saved_connections: saved_connections::SavedConnections,
     /// The explorer layout the Connections panel was last matched to (`None`: not yet), and
@@ -85,6 +88,8 @@ pub struct GoGoSqlApp {
         Option<gogosql_abstractions::ExplorerLayout>,
         Option<docking::HiddenTool>,
     ),
+    /// The minimized tool panel sliding over the workspace, if any.
+    peek: Option<ToolKind>,
     #[cfg(feature = "demo")]
     demo: Option<demo::Demo>,
 }
@@ -137,8 +142,10 @@ impl GoGoSqlApp {
             quit: QuitState::Running,
             placement,
             work: work::WorkState::default(),
+            closing: closing::Closing::default(),
             saved_connections: saved_connections::SavedConnections::default(),
             connections_panel: (None, None),
+            peek: None,
             #[cfg(feature = "demo")]
             demo: demo::Demo::from_env(),
         }
@@ -163,6 +170,22 @@ impl GoGoSqlApp {
             let hidden = self.connections_panel.1.take();
             docking::restore_tool(&mut self.dock, ToolKind::Connections, hidden);
         }
+    }
+
+    /// Brings a tool panel forward: a minimized one slides out of its strip, a closed one is
+    /// docked again.
+    fn show_tool(&mut self, kind: ToolKind) {
+        if docking::minimized_index(&self.dock, kind).is_some() {
+            self.peek = Some(kind);
+        } else {
+            docking::show_tool(&mut self.dock, kind);
+        }
+    }
+
+    /// The update steps of a start: "Updated to", "Retry", or the check when it is on. Only the
+    /// real app calls it (`run`), so tests never reach the network.
+    pub fn start_updates(&mut self) {
+        crate::updates::on_start(&mut self.state);
     }
 
     /// Restores the last work session once the shell exists.
@@ -236,32 +259,9 @@ impl GoGoSqlApp {
         self.open(Box::new(doc));
     }
 
-    fn close_document(&mut self, id: DocumentId, force: bool) {
-        let Some(doc) = docking::document_mut(&mut self.dock, id) else {
-            return;
-        };
-        if !force && doc.has_unsaved_work() {
-            let name = doc.title();
-            let confirmation = Confirmation::new(
-                t("Shell_CloseUnsavedTitle"),
-                tf("Shell_CloseUnsavedMessage", &[&name]),
-                t("Shell_DiscardAndClose"),
-                vec![AppCommand::CloseDocument { id, force: true }],
-            );
-            let confirmation = if doc.as_sql_editor().is_some() {
-                confirmation
-                    .alternative(t("Common_Save"), vec![AppCommand::SaveAndCloseDocument(id)])
-            } else {
-                // Views, routines and designers save to the database in the background: Save
-                // starts that (with its own confirmation) and leaves the document open.
-                confirmation.alternative(
-                    t("Common_Save"),
-                    vec![AppCommand::DocumentAction { id, action: "save" }],
-                )
-            };
-            self.overlays.push(Box::new(confirmation), self.now());
-            return;
-        }
+    /// Takes a document away for good, without asking: the question is asked before, by
+    /// [`closing`].
+    fn remove_document(&mut self, id: DocumentId) {
         work::on_close_document(self, id);
         let Some(doc) = docking::document_mut(&mut self.dock, id) else {
             return;
@@ -273,6 +273,17 @@ impl GoGoSqlApp {
         if self.active_document == Some(id) {
             self.active_document = None;
         }
+    }
+
+    /// Whether the shell is writing an SQL editor's file, or waits for its Save dialog.
+    fn saving_file(&self, id: DocumentId) -> bool {
+        self.file_jobs
+            .iter()
+            .any(|j| matches!(j, FileJob::Save { document, .. } if *document == id))
+            || self
+                .dialogs
+                .iter()
+                .any(|d| d.purpose == DialogPurpose::SaveScript { document: id })
     }
 
     /// Writes the dock layout for the next run (at exit; a layout is a preference, so a
@@ -294,7 +305,7 @@ impl GoGoSqlApp {
 
     /// Writes an editor's text to `path` on a background task (atomically: a failed write
     /// leaves the previous file whole); the editor is marked saved when the write lands.
-    fn write_editor(&mut self, id: DocumentId, path: PathBuf, close_after: bool) {
+    fn write_editor(&mut self, id: DocumentId, path: PathBuf) {
         let Some(doc) = docking::document_mut(&mut self.dock, id) else {
             return;
         };
@@ -312,7 +323,6 @@ impl GoGoSqlApp {
         self.file_jobs.push(FileJob::Save {
             document: id,
             path,
-            close_after,
             pending,
         });
     }
@@ -371,7 +381,6 @@ impl GoGoSqlApp {
                 FileJob::Save {
                     document,
                     path,
-                    close_after,
                     pending,
                 } => {
                     let Some(Ok(text)) = pending.poll() else {
@@ -383,15 +392,12 @@ impl GoGoSqlApp {
                         editor.mark_saved(path.clone(), text.clone());
                     }
                     work::on_saved_file(self, path, text);
-                    if close_after {
-                        self.close_document(document, true);
-                    }
                 }
             }
         }
     }
 
-    fn save_editor(&mut self, id: DocumentId, save_as: bool, close_after: bool) {
+    fn save_editor(&mut self, id: DocumentId, save_as: bool) {
         let Some(doc) = docking::document_mut(&mut self.dock, id) else {
             return;
         };
@@ -403,16 +409,13 @@ impl GoGoSqlApp {
         match (&editor.path, save_as) {
             (Some(path), false) => {
                 let path = path.clone();
-                self.write_editor(id, path, close_after);
+                self.write_editor(id, path);
             }
             _ => {
                 let suggested = editor.suggested_file_name();
                 let dialog = file_dialogs::save_file(
                     &self.state.ctx,
-                    DialogPurpose::SaveScript {
-                        document: id,
-                        close_after,
-                    },
+                    DialogPurpose::SaveScript { document: id },
                     t("File_SaveScript").to_string(),
                     suggested,
                     vec![("SQL".into(), vec!["sql".into()])],
@@ -442,6 +445,7 @@ impl GoGoSqlApp {
         if !self.state.connects_in_flight.insert(descriptor.id) {
             return;
         }
+        self.state.claim_connection(descriptor.id);
         let id = descriptor.id;
         let manager = self.state.connections.clone();
         let task = BackgroundTaskDescriptor::new("Connection_Opening")
@@ -523,6 +527,7 @@ impl GoGoSqlApp {
 
     fn poll_background(&mut self) {
         self.poll_file_jobs();
+        closing::poll(self);
         self.saved_connections.poll(&mut self.state);
         self.poll_quit();
         let mut connected = Vec::new();
@@ -617,10 +622,7 @@ impl GoGoSqlApp {
             let Some(path) = answer else { continue };
             match purpose {
                 DialogPurpose::OpenScript => self.open_script(path, None),
-                DialogPurpose::SaveScript {
-                    document,
-                    close_after,
-                } => self.write_editor(document, path, close_after),
+                DialogPurpose::SaveScript { document } => self.write_editor(document, path),
                 DialogPurpose::Other(_) => {}
             }
         }
@@ -630,7 +632,7 @@ impl GoGoSqlApp {
         let mut current = std::mem::take(&mut self.session_scratch);
         current.clear();
         let mut reconnected = Vec::new();
-        for session in self.state.sessions().iter() {
+        for session in self.state.all_sessions().iter() {
             if session.is_open() {
                 current.insert(session.id());
             }
@@ -697,16 +699,28 @@ impl GoGoSqlApp {
                 // SQL editors write their file; object editors and designers save to the
                 // database through their own "save" action.
                 if let Some(id) = self.active_document {
-                    self.save_editor(id, save_as, false);
+                    self.save_editor(id, save_as);
                 }
             }
-            AppCommand::CloseDocument { id, force } => self.close_document(id, force),
+            AppCommand::CloseDocuments { ids, force } => closing::request(self, ids, force),
+            AppCommand::CloseOtherDocuments(keep) => {
+                let ids = docking::documents(&self.dock)
+                    .map(|d| d.id())
+                    .filter(|&id| id != keep)
+                    .collect();
+                closing::request(self, ids, false);
+            }
+            AppCommand::CloseAllDocuments => {
+                let ids = docking::documents(&self.dock).map(|d| d.id()).collect();
+                closing::request(self, ids, false);
+            }
             AppCommand::DocumentAction { id, action } => {
                 if let Some(doc) = docking::document_mut(&mut self.dock, id) {
                     doc.on_action(action, &mut self.state);
                 }
             }
-            AppCommand::SaveAndCloseDocument(id) => self.save_editor(id, false, true),
+            AppCommand::SaveAndClose { ids, quit } => closing::save_and_close(self, ids, quit),
+            AppCommand::CancelClose(id) => closing::cancel(self, id),
             AppCommand::Quit => work::on_quit(self),
             AppCommand::ForceQuit => self.shutdown_sequence(),
             AppCommand::NewConnection => {
@@ -816,10 +830,14 @@ impl GoGoSqlApp {
                 }
             }
             // Only the document the run belongs to, whichever is active now.
-            AppCommand::ExecuteForced { document, scope } => {
+            AppCommand::ExecuteForced {
+                document,
+                scope,
+                new_tab,
+            } => {
                 if let Some(doc) = docking::document_mut(&mut self.dock, document) {
                     match doc.as_sql_editor() {
-                        Some(editor) => editor.execute(scope, true, &mut self.state),
+                        Some(editor) => editor.run(scope, new_tab, true, &mut self.state),
                         None => {
                             doc.execute(&mut self.state);
                         }
@@ -880,10 +898,32 @@ impl GoGoSqlApp {
                 self.state.stores.clear_history();
                 self.state.history_version += 1;
             }
-            AppCommand::ShowTool(kind) => docking::show_tool(&mut self.dock, kind),
+            AppCommand::ShowTool(kind) => self.show_tool(kind),
+            AppCommand::MinimizeTool(kind) => {
+                docking::minimize_tool(&mut self.dock, kind);
+            }
+            AppCommand::RestoreTool(kind) => {
+                docking::restore_minimized(&mut self.dock, kind);
+                self.peek = self.peek.filter(|k| *k != kind);
+            }
+            AppCommand::CloseTool(kind) => {
+                if !docking::close_minimized(&mut self.dock, kind) {
+                    docking::hide_tool(&mut self.dock, kind);
+                }
+                self.peek = self.peek.filter(|k| *k != kind);
+            }
+            AppCommand::MoveTool(kind) => docking::start_move(&mut self.dock, kind),
+            AppCommand::PeekTool(kind) => {
+                self.peek = kind.filter(|k| docking::minimized_index(&self.dock, *k).is_some());
+            }
+            AppCommand::ListenNotify(session) => {
+                self.show_tool(crate::docking::ToolKind::PgListen);
+                let ctx = self.state.ctx.clone();
+                self.tools.pg_listen.listen_on(&session, &ctx, &self.state);
+            }
             AppCommand::SetExplorerLayout(layout) => {
                 self.state.set_explorer_layout(layout);
-                docking::show_tool(&mut self.dock, crate::docking::ToolKind::Explorer);
+                self.show_tool(crate::docking::ToolKind::Explorer);
             }
             AppCommand::ResetLayout => {
                 let mut documents: Vec<Box<dyn Document>> = Vec::new();
@@ -897,6 +937,7 @@ impl GoGoSqlApp {
                     documents.push(Box::new(WelcomeDocument::new(self.ids.next_id())));
                 }
                 self.dock = docking::default_layout(documents);
+                self.peek = None;
                 // The default layout has every panel: match it to the explorer layout again.
                 self.connections_panel = (None, None);
             }
@@ -904,6 +945,7 @@ impl GoGoSqlApp {
                 let prefs = crate::overlays::preferences::Preferences::new(&self.state);
                 self.overlays.push(Box::new(prefs), now);
             }
+            AppCommand::Update(action) => crate::updates::handle(&mut self.state, action),
             AppCommand::ShowAbout => {
                 self.overlays
                     .push(Box::new(crate::overlays::about::About), now);
@@ -1084,7 +1126,7 @@ impl GoGoSqlApp {
         }
         let sessions: Vec<Arc<Session>> = self
             .state
-            .sessions()
+            .all_sessions()
             .iter()
             .filter(|&s| s.has_pending_transaction())
             .cloned()
@@ -1266,16 +1308,35 @@ impl eframe::App for GoGoSqlApp {
             dock_ui.multiply_opacity(opacity);
         }
         if !work::page(self, &mut dock_ui) {
+            // A work-session switch or a restore may have taken the panel off its strip.
+            self.peek = self
+                .peek
+                .filter(|k| docking::minimized_index(&self.dock, *k).is_some());
+            let (dock_rect, strips) = crate::shell::minimized::strips(
+                &mut dock_ui,
+                middle,
+                &self.dock,
+                self.peek,
+                &mut self.state,
+            );
+            let mut dock_ui = dock_ui.new_child(UiBuilder::new().max_rect(dock_rect));
             let mut viewer = ShellTabViewer {
                 state: &mut self.state,
                 tools: &mut self.tools,
                 titles: &mut self.tab_titles,
             };
-            // Named splitters (vendored egui_dock patch); only re-set when the culture changes.
+            // Dock labels (vendored egui_dock patch): re-set when the culture changes, or when the
+            // dock was replaced (a reset or a work-session switch brings English defaults).
             let culture = gogosql_localization::version();
-            if self.splitter_culture != Some(culture) {
+            if self.splitter_culture != Some(culture)
+                || self.dock.translations.accessibility.splitter != t("Dock_Splitter")
+            {
                 self.splitter_culture = Some(culture);
                 self.dock.translations.accessibility.splitter = t("Dock_Splitter").to_string();
+                self.dock.translations.accessibility.minimize_button =
+                    t("Dock_Minimize").to_string();
+                self.dock.translations.tab_context_menu.close_button =
+                    t("Common_Close").to_string();
             }
             DockArea::new(&mut self.dock)
                 .id(egui::Id::unique("gogosql_dock"))
@@ -1283,6 +1344,15 @@ impl eframe::App for GoGoSqlApp {
                 .show_leaf_collapse_buttons(false)
                 .show_leaf_close_all_buttons(false)
                 .show_inside(&mut dock_ui, &mut viewer);
+            crate::shell::minimized::overlay(
+                &ctx,
+                dock_rect,
+                &strips,
+                &self.dock,
+                self.peek,
+                &mut self.tools,
+                &mut self.state,
+            );
         }
 
         // ---- status bar -------------------------------------------------------------------
@@ -1303,6 +1373,7 @@ impl eframe::App for GoGoSqlApp {
             // connection names and results over the cover.
             if !work::is_locked(self) {
                 toasts::show(&ctx, middle, &mut self.toasts, &mut self.state);
+                crate::updates::show(&ctx, middle, &mut self.state);
             }
         }
         if suppressed {
@@ -1340,6 +1411,13 @@ impl eframe::App for GoGoSqlApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Err(error) = self.state.updates.launch_on_exit() {
+            tracing::error!("The update could not start: {error}");
+            // Offered again ("Retry") at the next start.
+            self.state.settings.ext.updates.failed_version =
+                self.state.updates.pending_version().unwrap_or_default();
+            self.state.save_settings();
+        }
         self.state.stores.shutdown();
         crate::documents::er_print::delete_temp_files();
     }
@@ -1416,7 +1494,6 @@ enum FileJob {
     Save {
         document: DocumentId,
         path: PathBuf,
-        close_after: bool,
         pending: Pending<String>,
     },
 }
@@ -1530,6 +1607,27 @@ impl GoGoSqlApp {
         id
     }
 
+    /// Opens a real document in front: `make` gets the app's state and a fresh id.
+    pub fn test_open_with(
+        &mut self,
+        make: impl FnOnce(&AppState, DocumentId) -> Box<dyn Document>,
+    ) -> DocumentId {
+        let id = self.ids.next_id();
+        let doc = make(&self.state, id);
+        self.open(doc);
+        id
+    }
+
+    /// The text of the SQL editor in front.
+    pub fn test_active_editor_text(&mut self) -> Option<String> {
+        self.active_editor().map(|e| e.text().to_string())
+    }
+
+    /// Whether a document is still open.
+    pub fn test_is_open(&self, id: DocumentId) -> bool {
+        docking::documents(&self.dock).any(|d| d.id() == id)
+    }
+
     /// The document in front.
     pub fn test_active_document(&self) -> Option<DocumentId> {
         self.active_document
@@ -1567,6 +1665,49 @@ impl GoGoSqlApp {
             .filter(|d| d.file_path() == Some(path))
             .map(|d| d.id())
             .collect()
+    }
+
+    /// The tool panels minimized to the strips, in order.
+    pub fn test_minimized(&self) -> Vec<ToolKind> {
+        docking::minimized_tools(&self.dock)
+            .map(|(k, ..)| k)
+            .collect()
+    }
+
+    /// Whether a tool panel is docked (a tab of the dock).
+    pub fn test_docked(&self, kind: ToolKind) -> bool {
+        self.dock
+            .find_tab_from(|t| matches!(t, Tab::Tool(k) if *k == kind))
+            .is_some()
+    }
+
+    /// The minimized panel sliding over the workspace.
+    pub fn test_peek(&self) -> Option<ToolKind> {
+        self.peek
+    }
+
+    /// The tab being moved from the tab menu ("Move").
+    pub fn test_moving(&self) -> bool {
+        self.dock.tab_move().is_some()
+    }
+
+    /// The layout as saved at exit.
+    pub fn test_layout_json(&self) -> Option<String> {
+        docking::layout_to_json(&self.dock)
+    }
+
+    /// Rebuilds the dock from a saved layout, as a start-up does, keeping the open documents.
+    pub fn test_load_layout(&mut self, json: &str) {
+        let old = std::mem::replace(&mut self.dock, DockState::new(Vec::new()));
+        let documents = into_tabs(old)
+            .into_iter()
+            .filter_map(|t| match t {
+                Tab::Document(d) => Some(d),
+                Tab::Tool(_) => None,
+            })
+            .collect();
+        self.dock =
+            docking::layout_from_json(json, documents).unwrap_or_else(docking::default_layout);
     }
 
     /// The shared application state.

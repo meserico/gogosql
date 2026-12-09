@@ -206,6 +206,20 @@ jobs:
           merge-multiple: true
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS
+      # The app's updater trusts a release only through this signature (public key in
+      # installer/app-update.pub, built into the app). gogosql-cmd.py writes the encrypted key to a
+      # private temporary file and gives minisign the password on stdin.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: source
+      - name: Sign the checksums
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          UPDATE_SIGNING_KEY_PASSWORD: ${{ secrets.UPDATE_SIGNING_KEY_PASSWORD }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q minisign
+          python3 source/gogosql-cmd.py sign-sums dist/SHA256SUMS
       # A pre-release version (v1.2.0-rc.1: a `-` suffix, the rule ProjectVersion.numeric
       # follows) is published as a pre-release and never becomes the Latest release.
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2

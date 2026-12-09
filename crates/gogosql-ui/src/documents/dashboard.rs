@@ -1021,7 +1021,7 @@ impl DashboardDocument {
                             widgets::name_field(
                                 ui.add(
                                     egui::TextEdit::singleline(&mut spec.chart)
-                                        .hint_text("line x=at y=value"),
+                                        .hint_text(t("Reports_DashboardChartHint")),
                                 ),
                                 t("Reports_Chart"),
                             );
@@ -1145,6 +1145,21 @@ impl Document for DashboardDocument {
 
     fn has_unsaved_work(&self) -> bool {
         self.spec != self.saved
+    }
+
+    fn save_work(&mut self, state: &mut AppState) -> bool {
+        if self.saving.is_none() {
+            self.save(state);
+        }
+        true
+    }
+
+    fn is_saving(&self) -> bool {
+        self.saving.is_some()
+    }
+
+    fn poll_save(&mut self, _state: &mut AppState) {
+        self.poll_save();
     }
 
     fn session(&self) -> Option<Arc<Session>> {

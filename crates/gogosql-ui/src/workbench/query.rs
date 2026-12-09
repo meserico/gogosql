@@ -73,6 +73,7 @@ fn review_pairs(
         AppCommand::ExecuteForced {
             document,
             scope: ExecuteScope::Script,
+            new_tab: false,
         },
     )
 }

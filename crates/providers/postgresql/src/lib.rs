@@ -8,6 +8,7 @@ pub mod ddl;
 pub mod dialect;
 pub mod driver;
 pub mod errors;
+pub mod import;
 pub mod listener;
 pub mod params;
 pub mod plan;
@@ -202,6 +203,13 @@ impl DatabaseProvider for PostgreSqlProvider {
                 )
                 .default("Prefer"),
         ]
+    }
+
+    fn import_connection_string(
+        &self,
+        text: &str,
+    ) -> gogosql_abstractions::GgsResult<gogosql_abstractions::ImportedConnection> {
+        import::import(text)
     }
 
     fn describe_connection(&self, descriptor: &ConnectionDescriptor) -> String {

@@ -92,6 +92,16 @@ fn save_as_view_leaves_the_preview_limit_out() {
     })
     .click();
     h.run_steps(3);
+    // The name field takes the focus once: Tab then moves on to the buttons.
+    assert!(h.get_by_label("View name").is_focused());
+    h.key_press(egui::Key::Tab);
+    h.run_steps(3);
+    assert!(
+        !h.get_by_label("View name").is_focused(),
+        "Tab leaves the view-name field"
+    );
+    h.get_by_label("View name").click();
+    h.run_steps(2);
     h.get_by_label("View name").type_text("v_customers");
     h.run_steps(2);
     h.get_by_label("OK").click();

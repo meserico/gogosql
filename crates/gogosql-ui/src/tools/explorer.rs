@@ -7,6 +7,7 @@ use super::name_pattern::NamePattern;
 use crate::commands::{AppCommand, EditorRequest, ErScope};
 use crate::i18n::{t, tf};
 use crate::icons;
+use crate::overlays::name_prompt::NamePrompt;
 use crate::state::AppState;
 use crate::tasks::Pending;
 use crate::theme::Palette;
@@ -145,8 +146,8 @@ pub struct ExplorerTool {
     /// The preferences being read in the background (`None` in `prefs` until they land).
     prefs_loader: Option<Pending<(ExplorerPrefs, Option<gogosql_abstractions::GgsError>)>>,
     favorites_only: bool,
-    /// The hidden-patterns field: the connection it edits, and its text.
-    hidden_text: (String, String),
+    /// The hidden-patterns prompt: the connection it edits, and where its answer lands.
+    hidden_answer: (String, crate::overlays::name_prompt::Answer),
     /// Connections (descriptor ids) shown expanded by the unified and grouped layouts.
     expanded_connections: HashSet<uuid::Uuid>,
     /// A connection being opened from a layout, selected once it is open.
@@ -167,18 +168,66 @@ pub(super) struct ExplorerPrefs {
     hide_system: bool,
     #[serde(default)]
     show_counts: bool,
-    /// Connection folders the user created in the unified layout (also kept while empty).
-    #[serde(default)]
-    folders: Vec<String>,
+    /// The connection folders kept here before each work session had its own: read once, by
+    /// [`legacy_folders`], into the session that owned the connections of then; kept in the
+    /// file as they were. Earlier files kept each as a `/`-separated path: read as its names.
+    #[serde(default, deserialize_with = "read_folders")]
+    folders: Vec<crate::tools::folders::FolderPath>,
+    /// The folders closed in the trees, as `folders`.
+    #[serde(default, rename = "collapsedFolders")]
+    collapsed_folders: Vec<crate::tools::folders::FolderPath>,
     /// The file, opened once: a file that could not be read is never saved over, and a
     /// damaged one is set aside first.
     #[serde(skip)]
     file: Option<Arc<gogosql_persistence::JsonFile>>,
 }
 
+/// The user's folders of an explorer preferences file: each a list of names, or (files from
+/// before folders nested) a `/`-separated path.
+fn read_folders<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<crate::tools::folders::FolderPath>, D::Error> {
+    use serde::Deserialize;
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Path(String),
+        Names(Vec<String>),
+    }
+    Ok(Vec::<Stored>::deserialize(deserializer)?
+        .into_iter()
+        .map(|f| match f {
+            Stored::Path(p) => gogosql_abstractions::connection_options::split_folder(&p),
+            Stored::Names(n) => n,
+        })
+        .filter(|p| !p.is_empty())
+        .collect())
+}
+
+/// The connection folders the explorer's preferences kept before each work session had its
+/// own (empty when there are none, or the file does not read).
+pub(crate) fn legacy_folders(
+    paths: &gogosql_core::AppPaths,
+) -> gogosql_persistence::SessionFolders {
+    let file = gogosql_persistence::JsonFile::new(ExplorerPrefs::file_path(paths));
+    let prefs = file
+        .try_load::<ExplorerPrefs>()
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    gogosql_persistence::SessionFolders {
+        user: prefs.folders,
+        collapsed: prefs.collapsed_folders,
+    }
+}
+
 impl ExplorerPrefs {
+    fn file_path(paths: &gogosql_core::AppPaths) -> std::path::PathBuf {
+        paths.user_data_dir().join("explorer.json")
+    }
+
     fn path(state: &AppState) -> std::path::PathBuf {
-        state.paths.user_data_dir().join("explorer.json")
+        Self::file_path(&state.paths)
     }
 
     /// Starts reading the preferences in the background; missing or damaged (then set aside),
@@ -674,7 +723,7 @@ impl ExplorerTool {
     }
 
     /// Starts reading the preferences (once) and takes them in when read.
-    fn poll_prefs(&mut self, state: &AppState) {
+    fn poll_prefs(&mut self, state: &mut AppState) {
         if self.prefs.is_some() {
             return;
         }
@@ -696,6 +745,20 @@ impl ExplorerTool {
     fn view_menu(&mut self, ui: &mut Ui, state: &mut AppState, conn_key: Option<String>) {
         self.poll_prefs(state);
         let mut save = false;
+        // The patterns accepted in the prompt, for the connection whose menu asked.
+        let answer = self.hidden_answer.1.lock().take();
+        if let Some(text) = answer
+            && let Some(prefs) = self.prefs.as_mut()
+        {
+            let list: Vec<String> = text
+                // Separated as every other name-pattern list is.
+                .split([',', ';'])
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
+            prefs.hidden.insert(self.hidden_answer.0.clone(), list);
+            save = true;
+        }
         let menu = ui
             .menu_button(icons::FILTER, |ui| {
                 let Some(prefs) = self.prefs.as_mut() else {
@@ -710,38 +773,32 @@ impl ExplorerTool {
                 ui.checkbox(&mut self.favorites_only, t("Explorer_FavoritesOnly"));
                 if let Some(key) = &conn_key {
                     ui.separator();
-                    ui.label(RichText::new(t("Explorer_HiddenPatterns")).size(12.0));
-                    // The text belongs to one connection: another connection's menu starts from
-                    // that connection's own patterns.
-                    if self.hidden_text.0 != *key {
-                        self.hidden_text = (
-                            key.clone(),
-                            prefs
-                                .hidden
-                                .get(key)
-                                .map(|v| v.join(", "))
-                                .unwrap_or_default(),
+                    if ui
+                        .button(format!(
+                            "{}  {}",
+                            icons::FILTER,
+                            t("Explorer_HiddenPatternsItem")
+                        ))
+                        .clicked()
+                    {
+                        ui.close();
+                        let current = prefs
+                            .hidden
+                            .get(key)
+                            .map(|v| v.join(", "))
+                            .unwrap_or_default();
+                        self.hidden_answer.0 = key.clone();
+                        state.send(
+                            NamePrompt::answering(
+                                t("Explorer_HiddenPatterns"),
+                                t("Explorer_HiddenPatterns"),
+                                current,
+                                &self.hidden_answer.1,
+                            )
+                            .check(|_| None)
+                            .hint("tmp_*, *_old")
+                            .command(),
                         );
-                    }
-                    let r = crate::widgets::name_field(
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.hidden_text.1)
-                                .hint_text("tmp_*, *_old")
-                                .desired_width(220.0),
-                        ),
-                        t("Explorer_HiddenPatterns"),
-                    );
-                    if r.changed() {
-                        let list: Vec<String> = self
-                            .hidden_text
-                            .1
-                            // Separated as every other name-pattern list is.
-                            .split([',', ';'])
-                            .map(|p| p.trim().to_string())
-                            .filter(|p| !p.is_empty())
-                            .collect();
-                        prefs.hidden.insert(key.clone(), list);
-                        save = true;
                     }
                 }
             })
@@ -1902,7 +1959,7 @@ fn context_menu(
                     actions.push(cmd(AppCommand::OpenTableDesigner {
                         session: s.clone(),
                         node: node.clone(),
-                        tab: crate::documents::table_designer::DesignerTab::Structure,
+                        tab: crate::documents::table_designer::DesignerTab::Columns,
                     }));
                     ui.close();
                 }
@@ -2081,6 +2138,11 @@ fn context_menu(
                     }));
                     ui.close();
                 }
+            }
+            if node.kind == MetadataNodeKind::Database
+                && let Some(command) = crate::engine_commands::connection_items(ui, session)
+            {
+                actions.push(cmd(command));
             }
             ui.separator();
             let mut out = Vec::new();

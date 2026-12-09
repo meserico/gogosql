@@ -6,7 +6,8 @@
 //! **State** (GoF): the page is in one of a few modes per card (showing, renaming, confirming a
 //! deletion) and for the "New session" card (closed, creating); each draws differently.
 
-use crate::i18n::t;
+use crate::color_picker::{self, ColorPicker};
+use crate::i18n::{t, tf};
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::widgets::{self, AccentButton, IconButton};
@@ -23,8 +24,11 @@ pub struct SessionsPage {
     /// The session whose name is being edited, and the text typed.
     renaming: Option<(uuid::Uuid, String)>,
     confirm_delete: Option<uuid::Uuid>,
-    /// The "New session" card is open: the name typed and the colour chosen.
-    creating: Option<(String, Option<u8>)>,
+    /// The "New session" card is open: the name typed, the colour chosen and the session
+    /// whose connections it copies (none: it starts empty).
+    creating: Option<(String, Option<theme::SessionColor>, Option<uuid::Uuid>)>,
+    /// The colour picker opened from the "New session" card's custom swatch.
+    picker: Option<ColorPicker>,
     /// Focus to put on the text field opened this frame.
     focus_field: bool,
     /// The active session's card still has to take the keyboard focus (once, when the page
@@ -61,7 +65,7 @@ impl SessionsPage {
 
     pub fn creating() -> Self {
         Self {
-            creating: Some((String::new(), None)),
+            creating: Some((String::new(), None, None)),
             focus_field: true,
             ..Default::default()
         }
@@ -143,7 +147,7 @@ impl SessionsPage {
     }
 
     fn card(&mut self, ui: &mut Ui, state: &mut AppState, s: &SessionSummary, p: &Palette) {
-        let color = p.session(s.color);
+        let color = p.session_color(s.color);
         let (rect, _) = ui.allocate_exact_size(CARD, Sense::hover());
         let editing = self.renaming.as_ref().is_some_and(|(id, _)| *id == s.id);
         let confirming = self.confirm_delete == Some(s.id);
@@ -260,10 +264,16 @@ impl SessionsPage {
         });
         if confirming {
             ui.add_space(6.0);
-            ui.label(RichText::new(t("WorkSession_DeleteConfirm")).color(p.danger));
+            ui.label(
+                RichText::new(tf(
+                    "WorkSession_DeleteConfirm",
+                    &[&s.tabs.len(), &s.saved_connections],
+                ))
+                .color(p.danger),
+            );
             ui.horizontal(|ui| {
                 if widgets::button(ui, Some(ph::TRASH), t("WorkSession_Delete")).clicked() {
-                    state.send(wb(W::DeleteWorkSession(s.id)));
+                    state.send(wb(W::DeleteWorkSession(s.id, false)));
                     self.confirm_delete = None;
                 }
                 if widgets::button(ui, None, t("Common_Cancel")).clicked() {
@@ -321,8 +331,11 @@ impl SessionsPage {
         ui.menu_button(
             format!("{}  {}", ph::PALETTE, t("Sessions_ChangeColor")),
             |ui| {
-                color_items(ui, p, Some(s.color), |c| {
-                    state.send(wb(W::SetWorkSessionColor(s.id, c)));
+                color_items(ui, p, s.color.palette_index(), |c| {
+                    state.send(wb(W::SetWorkSessionColor(
+                        s.id,
+                        theme::SessionColor::Palette(c),
+                    )));
                 });
             },
         );
@@ -340,10 +353,16 @@ impl SessionsPage {
 
     /// The "New session" card: a button, or once opened the name and colour of the new one.
     fn new_card(&mut self, ui: &mut Ui, state: &mut AppState, view: &SessionsView, p: &Palette) {
-        let (rect, _) = ui.allocate_exact_size(CARD, Sense::hover());
+        // The open card is taller: it holds the "Copy connections from" choice too.
+        let size = if self.creating.is_some() {
+            CARD + Vec2::new(0.0, 34.0)
+        } else {
+            CARD
+        };
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let radius = CornerRadius::same(theme::CARD_RADIUS);
         let focus = std::mem::take(&mut self.focus_field);
-        let Some((name, color)) = self.creating.as_mut() else {
+        let Some((name, color, copy_from)) = self.creating.as_mut() else {
             let r = ui.interact(rect, ui.scope_id().with("new_session_card"), Sense::click());
             let label = t("Sessions_New");
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
@@ -377,7 +396,7 @@ impl SessionsPage {
                 p.foreground,
             );
             if r.clicked() {
-                self.creating = Some((String::new(), None));
+                self.creating = Some((String::new(), None, None));
                 self.focus_field = true;
             } else {
                 self.focus_field = focus;
@@ -411,22 +430,90 @@ impl SessionsPage {
             r.request_focus();
         }
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let used = view.sessions.iter().map(|s| s.color);
-        let shown = color.unwrap_or_else(|| crate::workspace::sessions_view::next_color(used));
+        let used = view.sessions.iter().filter_map(|s| s.color.palette_index());
+        let shown = color.unwrap_or_else(|| {
+            theme::SessionColor::Palette(crate::workspace::sessions_view::next_color(used))
+        });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for c in 0..theme::SESSION_COLOR_COUNT {
                 let name = t(&format!("Sessions_Color_{c}"));
+                let on = shown == theme::SessionColor::Palette(c);
                 let r = ui.add(
-                    IconButton::new(if c == shown { "◉" } else { "●" }, name)
+                    IconButton::new(if on { "◉" } else { "●" }, name)
                         .color(p.session(c))
-                        .selected(c == shown)
+                        .selected(on)
                         .size(Vec2::new(24.0, 24.0)),
                 );
                 if r.clicked() {
-                    *color = Some(c);
+                    *color = Some(theme::SessionColor::Palette(c));
                 }
             }
+            // The custom swatch: the picked colour, or a palette icon until there is one.
+            let custom = match shown {
+                theme::SessionColor::Custom(c) => Some(c),
+                theme::SessionColor::Palette(_) => None,
+            };
+            let r = ui.add(
+                IconButton::new(
+                    if custom.is_some() { "◉" } else { ph::PALETTE },
+                    t("ColorPicker_Custom"),
+                )
+                .color(custom.map_or(p.muted, theme::rgb))
+                .selected(custom.is_some())
+                .size(Vec2::new(24.0, 24.0)),
+            );
+            if r.clicked() {
+                let start = custom.unwrap_or_else(|| {
+                    let c = p.session_color(shown);
+                    [c.r(), c.g(), c.b()]
+                });
+                self.picker = Some(ColorPicker::new(start));
+            }
+        });
+        // Escape closing the picker must not also cancel the card.
+        let picker_open = self.picker.is_some();
+        let sessions: Vec<(String, [u8; 3])> = (0..theme::SESSION_COLOR_COUNT)
+            .map(|c| {
+                let color = p.session(c);
+                (
+                    t(&format!("Sessions_Color_{c}")).to_string(),
+                    [color.r(), color.g(), color.b()],
+                )
+            })
+            .collect();
+        if let Some(picked) = color_picker::modal(
+            ui.ctx(),
+            "session_color_picker",
+            state,
+            &mut self.picker,
+            &sessions,
+        ) {
+            *color = Some(theme::SessionColor::Custom(picked));
+        }
+        // "Copy connections from": none, or one of the sessions.
+        let mut choices: Vec<Option<uuid::Uuid>> = vec![None];
+        choices.extend(view.sessions.iter().map(|s| Some(s.id)));
+        let session_name = |id: &Option<uuid::Uuid>| match id {
+            None => t("WorkSession_CopyNone").to_string(),
+            Some(id) => view
+                .sessions
+                .iter()
+                .find(|s| s.id == *id)
+                .map(|s| s.name.clone())
+                .unwrap_or_default(),
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t("WorkSession_CopyFrom")).size(12.5));
+            widgets::combo(
+                ui,
+                "new_session_copy_from",
+                t("WorkSession_CopyFrom"),
+                copy_from,
+                &choices,
+                ui.available_width(),
+                session_name,
+            );
         });
         let mut create = enter;
         let mut cancel = false;
@@ -439,9 +526,13 @@ impl SessionsPage {
             }
         });
         if create {
-            state.send(wb(W::NewWorkSession(std::mem::take(name), Some(shown))));
+            state.send(wb(W::NewWorkSession {
+                name: std::mem::take(name),
+                color: Some(shown),
+                copy_from: *copy_from,
+            }));
             self.creating = None;
-        } else if cancel || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        } else if cancel || (!picker_open && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
             self.creating = None;
         }
     }

@@ -14,6 +14,7 @@ gogosql-persistence.workspace = true
 gogosql-transfer.workspace = true
 gogosql-providers.workspace = true
 gogosql-plugins.workspace = true
+gogosql-update.workspace = true
 # The LISTEN / NOTIFY panel talks to the PostgreSQL driver directly.
 gogosql-provider-postgresql.workspace = true
 # The Query Store document reads stored showplan XML with the SQL Server plan parser.

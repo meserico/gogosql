@@ -57,9 +57,14 @@ fn harness_with(print: bool, tables: Vec<ErTable>) -> Harness<'static, Screen> {
                 AppState::new(ui.ctx().clone(), paths, stores)
             });
             if s.open {
-                s.open = s
-                    .panel
-                    .show(ui.ctx(), app, &s.tables, &[], false, "diagram");
+                let view = gogosql_ui::documents::er_diagram::ErView::default();
+                let picture = gogosql_ui::documents::er_diagram::ErPicture {
+                    tables: &s.tables,
+                    relations: &[],
+                    view: &view,
+                    show_schema: false,
+                };
+                s.open = s.panel.show(ui.ctx(), app, &picture, 0, "diagram");
             }
         },
         screen,

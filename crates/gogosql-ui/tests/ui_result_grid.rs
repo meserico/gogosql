@@ -196,3 +196,69 @@ fn pending_edits_survive_a_page_change_and_come_back_with_their_page() {
     assert!(h.query_by_label(&cell_label("name", 1, "edited")).is_some());
     assert_eq!(h.state().grid.pending_count(), 1);
 }
+
+/// The clipboard text a frame asked for, if any.
+fn copied(h: &Harness<'_, Screen>) -> Option<String> {
+    h.output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        })
+}
+
+#[test]
+fn a_large_view_is_sorted_in_the_background_and_lands_in_order() {
+    // More rows than the frame sorts itself, in descending order.
+    let rows = gogosql_ui::results::grid::SORT_INLINE_ROWS as i64 + 10;
+    let mut h = harness(page(0..rows).into_iter().rev().collect());
+    settle(&mut h);
+    assert!(
+        h.query_by_label(&cell_label("id", 1, &(rows - 1).to_string()))
+            .is_some()
+    );
+    // The header reads "<state icon> id"; a click sorts ascending.
+    h.get_by(|n| n.role() == Role::Label && n.value().is_some_and(|v| v.ends_with(" id")))
+        .click();
+    h.step();
+    h.step();
+    for _ in 0..400 {
+        if !h.state().grid.sorting() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.step();
+    }
+    assert!(
+        !h.state().grid.sorting(),
+        "the background sort never landed"
+    );
+    settle(&mut h);
+    assert!(
+        h.query_by_label(&cell_label("id", 1, "0")).is_some(),
+        "ascending after the sort"
+    );
+}
+
+#[test]
+fn ctrl_c_copies_the_selected_cell() {
+    let mut h = harness(page(1..4));
+    settle(&mut h);
+    let pos = h.get_by_label(&cell_label("name", 2, "n2")).rect().center();
+    h.event(Event::PointerMoved(pos));
+    h.run_steps(2);
+    for pressed in [true, false] {
+        h.event(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    settle(&mut h);
+    h.event(Event::Copy);
+    h.step();
+    assert_eq!(copied(&h).as_deref(), Some("n2"));
+}

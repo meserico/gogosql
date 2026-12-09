@@ -213,6 +213,7 @@ impl Section {
                 "Menu_Language",
                 "Settings_RememberPasswords",
                 "Info_Settings_RememberPasswords",
+                "Settings_CheckUpdatesOnStart",
             ],
             Self::Appearance => &[
                 "Settings_Theme",
@@ -536,6 +537,13 @@ fn general(ui: &mut Ui, state: &AppState, edited: &mut UserSettings, f: &mut Fil
         );
         crate::widgets::hint(ui, t("Info_Settings_RememberPasswords"));
         crate::widgets::hint(ui, t(&state.stores.secret_location_key()));
+    });
+    card(ui, None, |ui| {
+        f.check(
+            ui,
+            &mut edited.ext.updates.check_on_start,
+            t("Settings_CheckUpdatesOnStart"),
+        );
     });
 }
 

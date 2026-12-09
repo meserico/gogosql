@@ -1875,3 +1875,48 @@ fn generated_columns_survive_a_rebuild() {
             .any(|c| c.name == "twice" && c.computed_expression.is_some())
     );
 }
+
+#[test]
+fn a_column_collation_is_read_written_and_changed_by_a_rebuild() {
+    let mut conn = DuckDbConnection::open_in_memory().unwrap();
+    run_all(
+        &mut conn,
+        &[
+            "CREATE TABLE named (id INTEGER, name VARCHAR COLLATE NOCASE, plain VARCHAR)",
+            "INSERT INTO named VALUES (1, 'Ann', 'x')",
+        ],
+    );
+    let dialect = DuckDbDialect::instance();
+    let ddl = dialect.ddl();
+    assert!(ddl.supports_column_collation());
+    let original = load(&mut conn, "named");
+    assert_eq!(
+        original.columns[1]
+            .collation
+            .as_deref()
+            .map(str::to_lowercase)
+            .as_deref(),
+        Some("nocase")
+    );
+    assert_eq!(original.columns[2].collation, None);
+    // Read back unchanged, nothing is generated.
+    assert!(
+        ddl.generate_alter(dialect.as_ref(), &original, &original)
+            .statements
+            .is_empty()
+    );
+    let mut modified = original.clone();
+    modified.columns[2].collation = Some("NOCASE".into());
+    let script = ddl.generate_alter(dialect.as_ref(), &original, &modified);
+    assert!(script.limitations.is_empty(), "{:?}", script.limitations);
+    for statement in &script.statements {
+        run(&mut conn, statement);
+    }
+    assert_eq!(
+        conn.query_strings("SELECT id FROM named WHERE plain = 'X'", &[])
+            .unwrap(),
+        ["1"]
+    );
+    let read = load(&mut conn, "named");
+    assert!(read.columns[1].collation.is_some() && read.columns[2].collation.is_some());
+}

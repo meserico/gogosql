@@ -28,30 +28,104 @@ settings different from the defaults.
 
 Saved connections can be grouped in folders and given their own colour.
 
-- **Where:** Appearance and URL tab (**Folder**, **Colour**); Connections panel context menu
-  (Move to folder, Rename folder); New folder / Delete folder in the
-  explorer's unified layout.
+- **Where:** Appearance and URL tab (**Folder**, **Colour**); the Connections panel and every
+  explorer layout that lists connections (folder and connection context menus, drag and drop);
+  **New folder** on the toolbar of the unified and grouped layouts.
 - **How:**
-  - Folders nest: write the path with `/` (for example `Clients/ACME`).
-  - Drag a saved connection onto a folder (or onto another connection in it) to move it.
-  - Move to folder starts from the connection's current folder; text typed in one connection's
-    menu never carries over to another's.
-  - Rename a folder in place from its context menu.
+  - Folders nest at any depth. The Folder field takes a path with `/` between the levels (for
+    example `Clients/ACME`); a folder name itself never holds `/`.
+  - Every tree shows the folders nested, subfolders first, then the connections; a folder's
+    count includes the connections of the folders below it. Click a folder to open or close
+    it: what is closed is remembered and shared by the Connections panel and the explorer.
+  - A folder's context menu: **New query on this folder** (its connections, nested ones
+    included), **New subfolder…**, **Rename…**, **Move to folder** (the hierarchy, and **Top
+    level**; the folder itself and those below it are left out) and **Delete folder**.
+  - A connection's **Move to folder** lists the folders as a tree, indented by level (the
+    connection's own left out), **(no folder)** when it is in one, and **New folder…**, which
+    asks the name of a new top-level folder and moves the connection there.
+  - Names: an empty name, a name with `/` ("A folder name cannot hold "/".") and the name of a
+    folder beside it, compared without case ("A folder with this name is already here."), are
+    refused.
+  - Drag a connection onto a folder (or onto another connection in it), or a folder onto
+    another folder; drop on **Saved connections** (Connections panel) or below the list (explorer) for the
+    top level. A folder never goes into itself or a folder below it.
+  - Renaming or moving a folder carries everything inside it: connections, subfolders and
+    empty folders, each keeping its own nesting.
+  - **Delete folder** on an empty folder deletes it at once. A folder holding connections or
+    subfolders asks first: **Delete the contents too** (after ticking "Forget the N
+    connections inside, with their stored passwords"), **Move the contents to the top level**
+    (each subfolder and connection keeps its own nesting), or **Cancel**.
+  - The connections file stores each connection's folder as a list of names; a file from
+    before (a `/`-separated `Ui.Folder` value) is read and rewritten on the next save. The
+    empty and closed folders are kept with the work session (`work-sessions.json`).
+  - Saved connections and folders belong to the work session in front: each session has its
+    own (see [Work sessions](workspaces.md#what-a-session-keeps)).
   - The colour tints the connection's indicator in the status bar and marks its document tabs.
 
+## Importing a connection string
+A connection string copied from an application's configuration fills the editor's fields.
+
+- **Where:** **Import connection string…** under the engine picker in the connection editor's
+  sidebar.
+- **How:** paste the text into **Connection string**. It is read as you type, and the dialog
+  shows the engine (**Engine: …**, or **The engine changes to …** when the text names another
+  one), every keyword under **Recognised** with the field it fills, and every keyword left out
+  under **Ignored** with why: **Unknown keyword**, **No matching setting** or **Value not
+  understood**. **Apply** fills the form; **Cancel** or Escape closes the dialog and leaves the
+  form as it was. A password goes to the **Password** field and from there to the secret store,
+  as a typed one does.
+- **Forms read:**
+  - **SQL Server:** the `keyword=value;` form, keywords in any case and spacing, with their
+    synonyms: `Server`, `Data Source`, `Addr`, `Address`, `Network Address` (with
+    `host,port`, `host\instance` and the `tcp:` prefix); `Database`, `Initial Catalog`;
+    `User ID`, `UID`, `User`; `Password`, `PWD`; `Integrated Security` and
+    `Trusted_Connection` (`true`, `yes`, `SSPI`); `Encrypt` (`true`, `false`, `mandatory`,
+    `optional`, `strict`); `TrustServerCertificate`; `ApplicationIntent=ReadOnly` (sets
+    **Open read-only**); `Server Certificate` (the CA certificate);
+    `Authentication=Active Directory Service Principal` (the certificate sign-in, with the
+    `User ID` as the application id). The other sign-in methods, `MultiSubnetFailover`,
+    `Connect Timeout`, pooling and the like are listed as having no matching setting. A value
+    may be quoted with `'…'` or `"…"`, holding `;` and the quote doubled. `sqlserver://` and
+    `mssql://` URIs are read too.
+  - **PostgreSQL:** the `keyword=value;` form (`Host`, `Server`, `Port`, `Database`, `Username`,
+    `User ID`, `Password`, `SSL Mode`, `Root Certificate`, `SSL Certificate`, `SSL Key`,
+    `SSL Password`, `Search Path` with one schema) and `postgresql://` (`postgres://`, `pg://`)
+    URIs with `sslmode`, `sslrootcert`, `sslcert` and `sslkey`.
+  - **MySQL and MariaDB:** the `keyword=value;` forms (`Server`, `Host`, `Port`, `Database`, `User ID`,
+    `Uid`, `Password`, `SslMode`, `SSL CA`, `SSL Cert`, `SSL Key`) and `mysql://`
+    (`mariadb://`) URIs.
+  - **Oracle:** the `keyword=value;` form, whose `Data Source` is an Easy Connect
+    `[//]host[:port]/service`, a TNS descriptor or a tnsnames.ora alias (both go to **TNS
+    alias**), with `User Id`, `Password` and `DBA Privilege`; `oracle://host:port/service` URIs.
+  - **SQLite:** `Data Source` (`DataSource`, `Filename`) with `Mode`, `Read Only` and
+    `FailIfMissing`; a `sqlite:///path` URI; a bare file path.
+  - **DuckDB:** `Data Source` with `ACCESS_MODE=READ_ONLY` (sets **Open read-only**); a
+    `duckdb:///path` URI; a bare file path.
+  - **ODBC:** an ODBC string goes as written to **ODBC connection string**, without `UID` and
+    `PWD`, which fill **User name** and **Password**; `DSN=…` alone fills **Data source name
+    (DSN)**.
+  - Every URI may take the SSH form described under Connection URLs.
+- **Engine:** the chosen engine reads the text first. The editor switches engine when the text
+  names another one beyond doubt (its URI scheme, a keyword only that engine uses, an
+  `\instance`, an ODBC `Driver`, a file extension such as `.duckdb`), or when the chosen engine
+  reads nothing and exactly one other does.
+- **Errors:** `GGS-CONN-0010` the text breaks the `keyword=value;` form (the position is
+  given); `GGS-CONN-0011` nothing was recognised; `GGS-CONN-0012` several engines read the text
+  and none is the chosen one (choose the engine, then import again); `GGS-CONN-0009` the engine
+  reads no connection strings (an engine added by a plugin).
+
 ## Connection URLs
+A connection can be copied as a URL, and a URL is read back by **Import connection string…**.
 
-A connection can be filled from a URL and copied back as one.
-
-- **Where:** Appearance and URL tab (**URL**, **Fill from URL**, **Copy URL**); Copy URL in the
-  Connections panel context menu.
-- **How:** accepted schemes: `postgres://` (`postgresql`, `pg`), `mysql://` (`mariadb`),
+- **Where:** Appearance and URL tab (**Copy URL**); Copy URL in the Connections panel context
+  menu.
+- **How:** schemes: `postgres://` (`postgresql`, `pg`), `mysql://` (`mariadb`),
   `sqlserver://` (`mssql`), `oracle://host:1521/service`, `sqlite:///path/file.db`,
   `duckdb:///path`. The SSH form puts the tunnel first:
   `postgres+ssh://sshuser@sshhost:22/user:pass@dbhost:5432/db`. TLS parameters (`sslmode`,
-  `sslrootcert`, `sslcert`, `sslkey`) are read, and Copy URL writes them back. In the SSH form,
+  `sslrootcert`, `sslcert`, `sslkey`) are written and read back. In the SSH form,
   `sshauth` (`password`, `key` or `agent`) and `sshkey` (the key file) keep the tunnel's sign-in
-  across Copy URL and paste; without them the tunnel uses the agent.
+  across Copy URL and import; without them the tunnel uses the agent.
 - **Notes:** Copy URL never includes the password. An IPv6 host is written in brackets
   (`[::1]`), and a SQLite or DuckDB path is percent-encoded where needed, so a copied URL reads
   back to the same settings.

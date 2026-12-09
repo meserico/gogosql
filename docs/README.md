@@ -20,6 +20,7 @@ What GoGoSql does today, area by area.
 | [Preferences and accessibility](features/preferences.md) | Appearance, keyboard shortcuts, screen readers, lock |
 | [MCP server](features/mcp-server.md) | Letting AI agents use GoGoSql, within the powers you grant |
 | [Plugins](features/plugins.md) | Installing and using sandboxed plugins |
+| [Updates](features/updates.md) | Checking for, downloading, verifying and installing new versions |
 
 [Roadmap](roadmap.md): what is not done yet, or only in part.
 

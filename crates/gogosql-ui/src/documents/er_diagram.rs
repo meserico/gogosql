@@ -12,10 +12,13 @@
 
 use super::canvas::{self, Canvas};
 use super::{Document, DocumentId};
+use crate::admin::er_export::ErNote;
+use crate::color_picker::ColorPicker;
 use crate::commands::ErScope;
 use crate::file_dialogs::{self, DialogPurpose, PendingDialog};
 use crate::i18n::{t, tf};
 use crate::icons;
+use crate::overlays::name_prompt::NamePrompt;
 use crate::results::file_io;
 use crate::state::AppState;
 use crate::tasks::{Pending, take_finished};
@@ -90,14 +93,141 @@ impl ErTable {
         Rect::from_min_size(self.position, self.size())
     }
 
-    pub(crate) fn row_y(&self, column: &str) -> Option<f32> {
-        let index = self
-            .definition
+    /// The row of `column`, matched by the engine's identifier rules (`"Id"` and `id` are two
+    /// columns where quoted names are exact).
+    pub fn column_index(&self, column: &str) -> Option<usize> {
+        self.definition
             .columns
             .iter()
-            .position(|c| c.name.eq_ignore_ascii_case(column))?;
-        Some(self.position.y + HEADER + (index as f32 + 0.5) * ROW)
+            .position(|c| self.rules.same(&c.name, column))
     }
+
+    /// Whether `column` belongs to one of the table's foreign keys.
+    pub fn is_fk_column(&self, column: &str) -> bool {
+        self.definition
+            .foreign_keys
+            .iter()
+            .flat_map(|f| f.columns.iter())
+            .any(|c| self.rules.same(c, column))
+    }
+
+    /// The vertical middle of row `index` (the header's middle without a row), in diagram pixels.
+    pub(crate) fn row_y_at(&self, index: Option<usize>) -> f32 {
+        match index {
+            Some(i) => self.position.y + HEADER + (i as f32 + 0.5) * ROW,
+            None => self.position.y + HEADER / 2.0,
+        }
+    }
+
+    /// Whether the column at row `index` accepts NULL (an optional relation end).
+    fn nullable_at(&self, index: Option<usize>) -> bool {
+        index
+            .and_then(|i| self.definition.columns.get(i))
+            .is_some_and(|c| c.is_nullable)
+    }
+}
+
+/// The size of a note card, in diagram pixels.
+pub const NOTE_SIZE: Vec2 = vec2(180.0, 70.0);
+
+/// The card of `note`, in diagram pixels.
+pub fn note_rect(note: &ErNote) -> Rect {
+    Rect::from_min_size(pos2(note.x, note.y), NOTE_SIZE)
+}
+
+/// What a diagram shows beyond its tables and lines: the relation notation, the header colours
+/// and the notes. The screen and every export (PNG, SVG, PDF, print) draw from this one
+/// description, so they all show the same picture.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ErView {
+    pub notation: Notation,
+    /// Header colours by table key.
+    pub colors: HashMap<String, [u8; 3]>,
+    pub notes: Vec<ErNote>,
+}
+
+/// The whole diagram as the writers (SVG, PDF, print) draw it.
+#[derive(Debug, Clone, Copy)]
+pub struct ErPicture<'a> {
+    pub tables: &'a [ErTable],
+    pub relations: &'a [Relation],
+    pub view: &'a ErView,
+    pub show_schema: bool,
+}
+
+impl ErPicture<'_> {
+    /// The table's header colour for paper: its own swatch, or the print palette's.
+    pub(crate) fn header_color(&self, table: &ErTable) -> egui::Color32 {
+        self.view
+            .colors
+            .get(&table.key())
+            .map_or(P.header, |c| crate::theme::rgb(*c))
+    }
+
+    /// Every line's Bézier points and, between two tables, its notation ends and whether it is
+    /// optional (the referencing column accepts NULL).
+    pub(crate) fn curves(&self, mut each: impl FnMut([Pos2; 4], Option<(LinkEnds, bool)>)) {
+        for relation in self.relations {
+            let (from, to) = (&self.tables[relation.from], &self.tables[relation.to]);
+            let same = relation.from == relation.to;
+            for rows in &relation.rows {
+                let curve = relation_curve(from, to, same, *rows);
+                let ends = (!same).then(|| {
+                    (
+                        link_ends(
+                            from.rect(),
+                            to.rect(),
+                            from.row_y_at(rows.0),
+                            to.row_y_at(rows.1),
+                        ),
+                        from.nullable_at(rows.0),
+                    )
+                });
+                each(curve, ends);
+            }
+        }
+    }
+
+    /// Everything drawn, in diagram pixels, with a margin: boxes, notes, and lines (a cubic
+    /// curve stays inside its control points; the notation marks reach a little past them).
+    pub fn bounds(&self) -> Rect {
+        const MARGIN: f32 = 24.0;
+        let mut b = canvas::bounds(
+            self.tables
+                .iter()
+                .map(ErTable::rect)
+                .chain(self.view.notes.iter().map(note_rect)),
+        );
+        self.curves(|points, _| {
+            for p in points {
+                b = b.union(Rect::from_center_size(p, vec2(24.0, 24.0)));
+            }
+        });
+        if !b.is_positive() {
+            return Rect::from_min_size(Pos2::ZERO, vec2(2.0 * MARGIN, 2.0 * MARGIN));
+        }
+        b.expand(MARGIN)
+    }
+
+    /// The texts the diagram writes, for choosing fonts.
+    pub(crate) fn texts(&self) -> impl Iterator<Item = &str> {
+        self.view.notes.iter().map(|n| n.text.as_str())
+    }
+}
+
+/// Where a relation line leaves and arrives: start, its direction, end, its direction.
+pub(crate) type LinkEnds = (Pos2, f32, Pos2, f32);
+
+/// One stroke of a notation end mark, in the coordinates of the ends it was made from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Mark {
+    Line(Pos2, Pos2),
+    Circle {
+        center: Pos2,
+        radius: f32,
+        filled: bool,
+    },
+    Diamond([Pos2; 4]),
 }
 
 /// The key a table is found by: schema and name, matched by the engine's identifier `rules`, so
@@ -117,6 +247,9 @@ pub struct Relation {
     pub to: usize,
     /// Every (column, referenced column) pair of the key: a composite key links each of them.
     pub pairs: Vec<(String, String)>,
+    /// The row of each pair's two columns, found once when the relation is built (the canvas
+    /// draws every frame from these).
+    pub rows: Vec<(Option<usize>, Option<usize>)>,
     pub name: String,
 }
 
@@ -140,23 +273,30 @@ pub fn relations(tables: &[ErTable]) -> Vec<Relation> {
                 .get(&table_key(table.rules, schema, &key.referenced_table))
                 .or_else(|| index.get(&table_key(table.rules, None, &key.referenced_table)));
             if let Some(&to) = target {
+                let pairs: Vec<(String, String)> = if key.columns.is_empty() {
+                    vec![(String::new(), String::new())]
+                } else {
+                    key.columns
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| {
+                            (
+                                c.clone(),
+                                key.referenced_columns.get(i).cloned().unwrap_or_default(),
+                            )
+                        })
+                        .collect()
+                };
+                let target = &tables[to];
+                let rows = pairs
+                    .iter()
+                    .map(|(a, b)| (table.column_index(a), target.column_index(b)))
+                    .collect();
                 found.push(Relation {
                     from,
                     to,
-                    pairs: if key.columns.is_empty() {
-                        vec![(String::new(), String::new())]
-                    } else {
-                        key.columns
-                            .iter()
-                            .enumerate()
-                            .map(|(i, c)| {
-                                (
-                                    c.clone(),
-                                    key.referenced_columns.get(i).cloned().unwrap_or_default(),
-                                )
-                            })
-                            .collect()
-                    },
+                    pairs,
+                    rows,
                     name: key.name.clone(),
                 });
             }
@@ -190,24 +330,14 @@ fn xml_escape(text: &str) -> String {
 }
 
 /// The diagram as an SVG document, drawn from the boxes' positions at 100% (light colours, so
-/// it prints and reads well wherever it is pasted).
-pub fn to_svg(tables: &[ErTable], relations: &[Relation], show_schema: bool) -> String {
+/// it prints and reads well wherever it is pasted), with the view's notation, header colours
+/// and notes, as on screen.
+pub fn to_svg(picture: &ErPicture<'_>) -> String {
     use std::fmt::Write;
-    const MARGIN: f32 = 24.0;
-    let bounds = canvas::bounds(tables.iter().map(|t| t.rect()));
-    let (ox, oy) = if tables.is_empty() {
-        (0.0, 0.0)
-    } else {
-        (bounds.min.x - MARGIN, bounds.min.y - MARGIN)
-    };
-    let (w, h) = if tables.is_empty() {
-        (2.0 * MARGIN, 2.0 * MARGIN)
-    } else {
-        (
-            bounds.width() + 2.0 * MARGIN + 40.0,
-            bounds.height() + 2.0 * MARGIN,
-        )
-    };
+    let bounds = picture.bounds();
+    let (ox, oy) = (bounds.min.x, bounds.min.y);
+    let (w, h) = (bounds.width(), bounds.height());
+    let at = |p: Pos2| p - vec2(ox, oy);
     let mut svg = String::new();
     let _ = writeln!(
         svg,
@@ -218,33 +348,68 @@ pub fn to_svg(tables: &[ErTable], relations: &[Relation], show_schema: bool) -> 
         r#"<rect width="100%" height="100%" fill="{}"/>"#,
         css(P.page)
     );
+    let accent = css(P.accent);
     let _ = writeln!(
         svg,
-        r#"<g fill="none" stroke="{}" stroke-width="1.4">"#,
-        css(P.accent)
+        r#"<g fill="none" stroke="{accent}" stroke-width="1.4">"#
     );
-    for relation in relations {
-        let (from, to) = (&tables[relation.from], &tables[relation.to]);
-        for pair in &relation.pairs {
-            let [start, c1, c2, end] = relation_curve(from, to, relation.from == relation.to, pair)
-                .map(|p| p - vec2(ox, oy));
-            let _ = writeln!(
-                svg,
-                r#"<path d="M{:.1},{:.1} C{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}"><title>{}</title></path>"#,
-                start.x,
-                start.y,
-                c1.x,
-                c1.y,
-                c2.x,
-                c2.y,
-                end.x,
-                end.y,
-                xml_escape(&relation.name)
-            );
+    let mut names = picture
+        .relations
+        .iter()
+        .flat_map(|r| std::iter::repeat_n(r.name.as_str(), r.rows.len()));
+    picture.curves(|points, ends| {
+        let [start, c1, c2, end] = points.map(at);
+        let _ = writeln!(
+            svg,
+            r#"<path d="M{:.1},{:.1} C{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}"><title>{}</title></path>"#,
+            start.x,
+            start.y,
+            c1.x,
+            c1.y,
+            c2.x,
+            c2.y,
+            end.x,
+            end.y,
+            xml_escape(names.next().unwrap_or_default())
+        );
+        if let Some((ends, optional)) = ends {
+            notation_marks(picture.view.notation, ends, optional, 10.0, |mark| {
+                let _ = match mark {
+                    Mark::Line(a, b) => {
+                        let (a, b) = (at(a), at(b));
+                        writeln!(
+                            svg,
+                            r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}"/>"#,
+                            a.x, a.y, b.x, b.y
+                        )
+                    }
+                    Mark::Circle {
+                        center,
+                        radius,
+                        filled,
+                    } => {
+                        let c = at(center);
+                        let fill = if filled { accent.as_str() } else { "none" };
+                        writeln!(
+                            svg,
+                            r#"<circle cx="{:.1}" cy="{:.1}" r="{radius:.1}" fill="{fill}"/>"#,
+                            c.x, c.y
+                        )
+                    }
+                    Mark::Diamond(p) => {
+                        let p = p.map(at);
+                        writeln!(
+                            svg,
+                            r#"<polygon points="{:.1},{:.1} {:.1},{:.1} {:.1},{:.1} {:.1},{:.1}"/>"#,
+                            p[0].x, p[0].y, p[1].x, p[1].y, p[2].x, p[2].y, p[3].x, p[3].y
+                        )
+                    }
+                };
+            });
         }
-    }
+    });
     let _ = writeln!(svg, "</g>");
-    for table in tables {
+    for table in picture.tables {
         let r = table.rect().translate(vec2(-ox, -oy));
         let _ = writeln!(svg, "<g>");
         let _ = writeln!(
@@ -260,7 +425,7 @@ pub fn to_svg(tables: &[ErTable], relations: &[Relation], show_schema: bool) -> 
         let _ = writeln!(
             svg,
             r##"<path d="M{x0:.1},{yh:.1} V{y1:.1} Q{x0:.1},{y0:.1} {x1:.1},{y0:.1} H{x2:.1} Q{x3:.1},{y0:.1} {x3:.1},{y1:.1} V{yh:.1} Z" fill="{header}"/>"##,
-            header = css(P.header),
+            header = css(picture.header_color(table)),
             x0 = r.left(),
             x1 = r.left() + 6.0,
             x2 = r.right() - 6.0,
@@ -270,7 +435,7 @@ pub fn to_svg(tables: &[ErTable], relations: &[Relation], show_schema: bool) -> 
             yh = r.top() + HEADER
         );
         let title = match &table.definition.schema_name {
-            Some(schema) if show_schema => format!("{schema}.{}", table.definition.name),
+            Some(schema) if picture.show_schema => format!("{schema}.{}", table.definition.name),
             _ => table.definition.name.clone(),
         };
         let _ = writeln!(
@@ -281,20 +446,11 @@ pub fn to_svg(tables: &[ErTable], relations: &[Relation], show_schema: bool) -> 
             css(P.text),
             xml_escape(&title)
         );
-        let fk_columns: Vec<&str> = table
-            .definition
-            .foreign_keys
-            .iter()
-            .flat_map(|f| f.columns.iter().map(String::as_str))
-            .collect();
         for (i, column) in table.definition.columns.iter().enumerate() {
             let y = r.top() + HEADER + (i as f32 + 0.5) * ROW;
             let marker = if column.is_primary_key {
                 Some(("PK", P.primary_key))
-            } else if fk_columns
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(&column.name))
-            {
+            } else if table.is_fk_column(&column.name) {
                 Some(("FK", P.foreign_key))
             } else {
                 None
@@ -332,6 +488,36 @@ pub fn to_svg(tables: &[ErTable], relations: &[Relation], show_schema: bool) -> 
             );
         }
         let _ = writeln!(svg, "</g>");
+    }
+    // Notes: cards over the boxes, their text cut at the card's edge as on screen.
+    for (i, note) in picture.view.notes.iter().enumerate() {
+        let r = note_rect(note).translate(vec2(-ox, -oy));
+        let _ = writeln!(
+            svg,
+            r#"<clipPath id="note{i}"><rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"/></clipPath>"#,
+            r.left(),
+            r.top(),
+            r.width(),
+            r.height()
+        );
+        let _ = writeln!(
+            svg,
+            r#"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="4" fill="{}" stroke="{}"/>"#,
+            r.left(),
+            r.top(),
+            r.width(),
+            r.height(),
+            css(P.note_fill),
+            css(P.note_stroke)
+        );
+        let _ = writeln!(
+            svg,
+            r#"<text x="{:.1}" y="{:.1}" font-size="12" fill="{}" dominant-baseline="hanging" clip-path="url(#note{i})">{}</text>"#,
+            r.left() + 6.0,
+            r.top() + 6.0,
+            css(P.note_text),
+            xml_escape(&note.text)
+        );
     }
     svg.push_str("</svg>\n");
     svg
@@ -398,38 +584,97 @@ pub fn auto_layout(tables: &mut [ErTable]) {
     }
 }
 
-/// Only the key columns: primary key and foreign-key columns.
-fn keys_only(definition: &TableDefinition) -> TableDefinition {
-    let fk: Vec<String> = definition
-        .foreign_keys
-        .iter()
-        .flat_map(|f| f.columns.iter().map(|c| c.to_lowercase()))
+/// Places the boxes `known` does not mark, leaving the others where they are: the new boxes are
+/// laid out among themselves ([`auto_layout`]) and set below the ones already placed. With none
+/// known, every box is laid out.
+pub fn place_new(tables: &mut [ErTable], known: &[bool]) {
+    let new: Vec<usize> = (0..tables.len())
+        .filter(|i| !known.get(*i).copied().unwrap_or(false))
         .collect();
+    if new.len() == tables.len() {
+        auto_layout(tables);
+        return;
+    }
+    if new.is_empty() {
+        return;
+    }
+    let placed = canvas::bounds(
+        tables
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| known.get(*i).copied().unwrap_or(false))
+            .map(|(_, t)| t.rect()),
+    );
+    let mut fresh: Vec<ErTable> = new.iter().map(|i| tables[*i].clone()).collect();
+    auto_layout(&mut fresh);
+    let shift = vec2(placed.left(), placed.bottom() + GAP.y);
+    for (i, t) in new.into_iter().zip(fresh) {
+        tables[i].position = t.position + shift;
+    }
+}
+
+/// Only the key columns: primary key and foreign-key columns, matched by the engine's `rules`.
+fn keys_only(definition: &TableDefinition, rules: IdentifierRules) -> TableDefinition {
     let mut d = definition.clone();
-    d.columns
-        .retain(|c| c.is_primary_key || fk.contains(&c.name.to_lowercase()));
+    d.columns.retain(|c| {
+        c.is_primary_key
+            || definition
+                .foreign_keys
+                .iter()
+                .flat_map(|f| f.columns.iter())
+                .any(|k| rules.same(k, &c.name))
+    });
     d
 }
 
-/// The picked tables and those within `depth` foreign-key hops of them, in either direction.
-/// Each schema of the picked tables is read once; the graph is walked in memory.
+/// The definitions of `nodes`, at most [`MAX_TABLES`] of them, with how many were left out.
+fn read_definitions(
+    session: &Session,
+    nodes: &[MetadataNode],
+    ctx: &dyn gogosql_abstractions::TaskContext,
+    cancel: &gogosql_abstractions::CancellationToken,
+) -> gogosql_abstractions::GgsResult<(Vec<TableDefinition>, usize)> {
+    let total = nodes.len();
+    let mut definitions = Vec::new();
+    for (i, node) in nodes.iter().take(MAX_TABLES).enumerate() {
+        cancel.check()?;
+        ctx.report_fraction(i as f64 / total.clamp(1, MAX_TABLES) as f64, None, &[]);
+        if let Some(definition) = session.table_definition(node)? {
+            definitions.push(definition);
+        }
+    }
+    Ok((definitions, total.saturating_sub(MAX_TABLES)))
+}
+
+/// The most tables of one schema read when looking for neighbours.
+const NEIGHBOUR_SCAN: usize = MAX_TABLES * 2;
+
+/// The picked tables and those within `depth` foreign-key hops of them, in either direction,
+/// as definitions (each table is read once), with how many were left out: past
+/// [`MAX_TABLES`], and the tables of a schema past [`NEIGHBOUR_SCAN`], which were not searched.
+/// Each schema of the picked tables is listed once; the graph is walked in memory.
 fn neighbours(
     session: &Session,
     picked: &[MetadataNode],
     depth: usize,
+    ctx: &dyn gogosql_abstractions::TaskContext,
     cancel: &gogosql_abstractions::CancellationToken,
-) -> gogosql_abstractions::GgsResult<Vec<MetadataNode>> {
+) -> gogosql_abstractions::GgsResult<(Vec<TableDefinition>, usize)> {
     let mut schemas: Vec<Option<String>> = picked.iter().map(|n| n.schema_name.clone()).collect();
     schemas.sort();
     schemas.dedup();
     let mut all: Vec<(MetadataNode, TableDefinition)> = Vec::new();
+    let mut unsearched = 0;
     for schema in schemas {
-        for node in canvas::collect_tables(session, schema.as_deref(), cancel)?
+        let nodes: Vec<MetadataNode> = canvas::collect_tables(session, schema.as_deref(), cancel)?
             .into_iter()
             .filter(|n| n.kind == MetadataNodeKind::Table)
-            .take(MAX_TABLES * 2)
-        {
+            .collect();
+        unsearched += nodes.len().saturating_sub(NEIGHBOUR_SCAN);
+        let total = nodes.len().clamp(1, NEIGHBOUR_SCAN);
+        for (i, node) in nodes.into_iter().take(NEIGHBOUR_SCAN).enumerate() {
             cancel.check()?;
+            ctx.report_fraction(i as f64 / total as f64, None, &[]);
             if let Some(d) = session.table_definition(&node)? {
                 all.push((node, d));
             }
@@ -464,17 +709,36 @@ fn neighbours(
         }
         chosen = next;
     }
-    let mut out: Vec<MetadataNode> = picked.to_vec();
-    for (n, d) in all {
-        if chosen.contains(&key_of(&d)) && !out.iter().any(|p| p.id == n.id) {
-            out.push(n);
+    // The picked tables first (read here when the scan did not reach them), then the others.
+    let mut out: Vec<TableDefinition> = Vec::new();
+    let mut taken = std::collections::HashSet::new();
+    for node in picked {
+        let found = all.iter().position(|(n, _)| n.id == node.id);
+        let definition = match found {
+            Some(i) => Some(all[i].1.clone()),
+            None => session.table_definition(node)?,
+        };
+        if let Some(d) = definition
+            && taken.insert(key_of(&d))
+        {
+            out.push(d);
         }
     }
-    Ok(out)
+    for (_, d) in all {
+        let k = key_of(&d);
+        if chosen.contains(&k) && taken.insert(k) {
+            out.push(d);
+        }
+    }
+    let over = out.len().saturating_sub(MAX_TABLES);
+    out.truncate(MAX_TABLES);
+    Ok((out, over + unsearched))
 }
 
 pub struct ErDiagramDocument {
     id: DocumentId,
+    /// The header colour picker, open for the table with this key.
+    color_picker: Option<(String, ColorPicker)>,
     session: Arc<Session>,
     scope: ErScope,
     loading: Option<Pending<(Vec<TableDefinition>, usize)>>,
@@ -496,19 +760,32 @@ pub struct ErDiagramDocument {
     /// The definitions as read, so "keys only" can be switched off again.
     originals: Vec<TableDefinition>,
     keys_only: bool,
-    notation: Notation,
-    /// Header colours by table key.
-    colors: HashMap<String, [u8; 3]>,
-    notes: Vec<crate::admin::er_export::ErNote>,
+    /// Notation, header colours and notes: what every export draws besides the tables.
+    view: ErView,
+    /// Bumped whenever a text the diagram draws changes (tables read, keys only, pending
+    /// changes, notes), so the print dialog chooses its fonts again.
+    version: u64,
+    /// The view as it was before a PNG export fitted the diagram, put back once it is taken.
+    saved_canvas: Option<Canvas>,
+    /// The PNG being taken does not fit the view even at the smallest zoom: told once.
+    png_cropped: bool,
+    /// What a screen reader says for each relation, rebuilt with the relations.
+    relation_texts: Vec<String>,
+    /// The toolbar's counts and zoom, formatted once per change rather than every frame.
+    toolbar_text: ToolbarText,
     moving_note: Option<usize>,
     editing_note: Option<usize>,
     /// Neighbours added around picked tables, in foreign-key hops.
     depth: usize,
     /// The depth of the last read started, so a value that settles where it was reads nothing.
     loaded_depth: usize,
+    /// The depth typed in the prompt the View menu opens, picked up on the next frame.
+    depth_answer: crate::overlays::name_prompt::Answer,
     text_dialog: Option<(PendingDialog, crate::admin::er_export::TextFormat)>,
     /// A layout file being saved (`false`) or opened (`true`).
     layout_dialog: Option<(PendingDialog, bool)>,
+    /// The Apply dialog of the pending changes, while it is open or its script runs.
+    apply_run: Option<crate::admin::apply_sql::RunSignal>,
     /// Exports and layouts being written in the background.
     file_writes: Vec<crate::tasks::Pending<std::path::PathBuf>>,
     /// Layout files being written, with the notes and colours each one holds.
@@ -543,11 +820,22 @@ enum RowMark {
     Link,
 }
 
+/// The toolbar's texts and the values they were formatted from.
+#[derive(Debug, Clone, Default)]
+struct ToolbarText {
+    key: (usize, usize, usize, i32),
+    summary: String,
+    left_out: String,
+    zoom: String,
+}
+
 /// One box's derived drawing data.
 #[derive(Debug, Clone, Default)]
 struct BoxCache {
     key: String,
     title: String,
+    /// What a screen reader says for the table ([`table_announcement`]).
+    announcement: String,
     /// Per column: the type text and the marker.
     rows: Vec<(String, RowMark)>,
 }
@@ -871,7 +1159,7 @@ pub fn table_announcement(table: &ErTable) -> String {
             if let Some(fk) = d
                 .foreign_keys
                 .iter()
-                .find(|f| f.columns.iter().any(|x| x.eq_ignore_ascii_case(&c.name)))
+                .find(|f| f.columns.iter().any(|x| table.rules.same(x, &c.name)))
             {
                 parts.push(tf("Er_A11yReferences", &[&fk.referenced_table]));
             }
@@ -953,13 +1241,10 @@ pub(crate) fn relation_curve(
     from: &ErTable,
     to: &ErTable,
     same: bool,
-    pair: &(String, String),
+    rows: (Option<usize>, Option<usize>),
 ) -> [Pos2; 4] {
     let (fr, tr) = (from.rect(), to.rect());
-    let y_from = from
-        .row_y(&pair.0)
-        .unwrap_or(from.position.y + HEADER / 2.0);
-    let y_to = to.row_y(&pair.1).unwrap_or(to.position.y + HEADER / 2.0);
+    let (y_from, y_to) = (from.row_y_at(rows.0), to.row_y_at(rows.1));
     let (start, sd, end, ed, reach) = if same {
         (
             pos2(fr.right(), y_from),
@@ -987,7 +1272,7 @@ pub(crate) fn relation_curve(
 }
 
 /// The side of each box a relation line leaves from, as [`canvas::link`] picks it.
-fn link_ends(from: Rect, to: Rect, y_from: f32, y_to: f32) -> (Pos2, f32, Pos2, f32) {
+fn link_ends(from: Rect, to: Rect, y_from: f32, y_to: f32) -> LinkEnds {
     let overlap = from.left() < to.right() && to.left() < from.right();
     if overlap {
         (pos2(from.right(), y_from), 1.0, pos2(to.right(), y_to), 1.0)
@@ -999,57 +1284,93 @@ fn link_ends(from: Rect, to: Rect, y_from: f32, y_to: f32) -> (Pos2, f32, Pos2, 
 }
 
 /// Crow's foot / IDEF1X marks at the ends of a relation: `start` is the referencing (many)
-/// end, `end` the referenced (one) end.
-fn draw_notation(
-    painter: &egui::Painter,
+/// end, `end` the referenced (one) end, `k` the mark's size. The one geometry the canvas, the
+/// SVG and the PDF draw from, each handing every stroke to `each`.
+pub(crate) fn notation_marks(
     notation: Notation,
-    (start, sdir, end, edir): (Pos2, f32, Pos2, f32),
+    (start, sdir, end, edir): LinkEnds,
     optional: bool,
-    stroke: Stroke,
-    zoom: f32,
+    k: f32,
+    mut each: impl FnMut(Mark),
 ) {
-    let k = 10.0 * zoom;
     match notation {
         Notation::Simple => {}
         Notation::CrowsFoot => {
             // Many: the foot opens towards the box.
             let tip = start + vec2(sdir * k, 0.0);
             for dy in [-k * 0.6, 0.0, k * 0.6] {
-                painter.line_segment([tip, pos2(start.x, start.y + dy)], stroke);
+                each(Mark::Line(tip, pos2(start.x, start.y + dy)));
             }
             let mark = start + vec2(sdir * k * 1.5, 0.0);
             if optional {
-                painter.circle_stroke(mark + vec2(sdir * k * 0.3, 0.0), k * 0.3, stroke);
+                each(Mark::Circle {
+                    center: mark + vec2(sdir * k * 0.3, 0.0),
+                    radius: k * 0.3,
+                    filled: false,
+                });
             } else {
-                painter.line_segment(
-                    [mark + vec2(0.0, -k * 0.6), mark + vec2(0.0, k * 0.6)],
-                    stroke,
-                );
+                each(Mark::Line(
+                    mark + vec2(0.0, -k * 0.6),
+                    mark + vec2(0.0, k * 0.6),
+                ));
             }
             // One (and only one): two bars.
             for step in [0.6, 1.1] {
                 let x = end + vec2(edir * k * step, 0.0);
-                painter.line_segment([x + vec2(0.0, -k * 0.6), x + vec2(0.0, k * 0.6)], stroke);
+                each(Mark::Line(x + vec2(0.0, -k * 0.6), x + vec2(0.0, k * 0.6)));
             }
         }
         Notation::Idef1x => {
-            painter.circle_filled(start + vec2(sdir * k * 0.5, 0.0), k * 0.45, stroke.color);
+            each(Mark::Circle {
+                center: start + vec2(sdir * k * 0.5, 0.0),
+                radius: k * 0.45,
+                filled: true,
+            });
             if optional {
                 let c = end + vec2(edir * k * 0.7, 0.0);
                 let d = k * 0.45;
-                painter.add(egui::Shape::convex_polygon(
-                    vec![
-                        c + vec2(0.0, -d),
-                        c + vec2(d, 0.0),
-                        c + vec2(0.0, d),
-                        c + vec2(-d, 0.0),
-                    ],
-                    egui::Color32::TRANSPARENT,
-                    stroke,
-                ));
+                each(Mark::Diamond([
+                    c + vec2(0.0, -d),
+                    c + vec2(d, 0.0),
+                    c + vec2(0.0, d),
+                    c + vec2(-d, 0.0),
+                ]));
             }
         }
     }
+}
+
+/// The notation marks on screen.
+fn draw_notation(
+    painter: &egui::Painter,
+    notation: Notation,
+    ends: LinkEnds,
+    optional: bool,
+    stroke: Stroke,
+    zoom: f32,
+) {
+    notation_marks(notation, ends, optional, 10.0 * zoom, |mark| match mark {
+        Mark::Line(a, b) => {
+            painter.line_segment([a, b], stroke);
+        }
+        Mark::Circle {
+            center,
+            radius,
+            filled: true,
+        } => {
+            painter.circle_filled(center, radius, stroke.color);
+        }
+        Mark::Circle { center, radius, .. } => {
+            painter.circle_stroke(center, radius, stroke);
+        }
+        Mark::Diamond(points) => {
+            painter.add(egui::Shape::convex_polygon(
+                points.to_vec(),
+                egui::Color32::TRANSPARENT,
+                stroke,
+            ));
+        }
+    });
 }
 
 impl ErDiagramDocument {
@@ -1067,6 +1388,7 @@ impl ErDiagramDocument {
     ) -> Self {
         let mut document = Self {
             id,
+            color_picker: None,
             session,
             scope,
             loading: None,
@@ -1085,15 +1407,20 @@ impl ErDiagramDocument {
             canvas_rect: Rect::NOTHING,
             originals: Vec::new(),
             keys_only: false,
-            notation: Notation::default(),
-            colors: HashMap::new(),
-            notes: Vec::new(),
+            view: ErView::default(),
+            version: 0,
+            saved_canvas: None,
+            png_cropped: false,
+            relation_texts: Vec::new(),
+            toolbar_text: ToolbarText::default(),
             moving_note: None,
             editing_note: None,
             depth: depth.min(MAX_DEPTH),
             loaded_depth: 0,
+            depth_answer: Default::default(),
             text_dialog: None,
             layout_dialog: None,
+            apply_run: None,
             file_writes: Vec::new(),
             layout_writes: Vec::new(),
             saved_marks: LayoutMarks::default(),
@@ -1121,29 +1448,19 @@ impl ErDiagramDocument {
         let descriptor = BackgroundTaskDescriptor::new("Er_Loading")
             .category(BackgroundTaskCategory::Metadata)
             .owner(session.id().to_string());
-        self.loading = Some(state.spawn(descriptor, move |ctx, cancel| {
-            let nodes: Vec<MetadataNode> = match scope {
-                ErScope::Schema(schema) => {
+        self.loading = Some(state.spawn(descriptor, move |ctx, cancel| match scope {
+            ErScope::Schema(schema) => {
+                let nodes: Vec<MetadataNode> =
                     canvas::collect_tables(&session, schema.as_deref(), cancel)?
                         .into_iter()
                         .filter(|n| n.kind == MetadataNodeKind::Table)
-                        .collect()
-                }
-                ErScope::Tables(nodes) if depth > 0 && !nodes.is_empty() => {
-                    neighbours(&session, &nodes, depth, cancel)?
-                }
-                ErScope::Tables(nodes) => nodes,
-            };
-            let total = nodes.len();
-            let mut definitions = Vec::new();
-            for (i, node) in nodes.iter().take(MAX_TABLES).enumerate() {
-                cancel.check()?;
-                ctx.report_fraction(i as f64 / total.clamp(1, MAX_TABLES) as f64, None, &[]);
-                if let Some(definition) = session.table_definition(node)? {
-                    definitions.push(definition);
-                }
+                        .collect();
+                read_definitions(&session, &nodes, ctx, cancel)
             }
-            Ok((definitions, total.saturating_sub(MAX_TABLES)))
+            ErScope::Tables(nodes) if depth > 0 && !nodes.is_empty() => {
+                neighbours(&session, &nodes, depth, ctx, cancel)
+            }
+            ErScope::Tables(nodes) => read_definitions(&session, &nodes, ctx, cancel),
         }));
     }
 
@@ -1206,10 +1523,47 @@ impl ErDiagramDocument {
 
     /// Hands the pending script to the apply dialog (the "Apply pending" button and Ctrl+S);
     /// it is cleared, and the diagram read again, once it ran clean.
-    fn apply_pending(&self, state: &mut AppState) {
-        if self.pending.is_empty() {
+    /// Asks where to save the layout (positions, notes and colours); written once answered.
+    fn ask_layout_file(&mut self, ctx: &egui::Context) {
+        self.layout_dialog = Some((
+            file_dialogs::save_file(
+                ctx,
+                DialogPurpose::Other("er-layout".into()),
+                t("Er_SaveLayout").to_string(),
+                format!("{}.ggser", self.file_stem()),
+                vec![("GoGoSql ER".into(), vec!["ggser".into()])],
+            ),
+            false,
+        ));
+    }
+
+    /// Follows the Apply dialog of the pending changes, the one place its outcome is taken in:
+    /// a run that succeeded clears them and reads the tables again; a failed, cancelled or
+    /// dismissed one ends the apply with the changes still pending (a partial run arrives as
+    /// [`REREAD`]).
+    fn poll_apply(&mut self, state: &mut AppState) {
+        use crate::admin::apply_sql::RunState;
+        let Some(signal) = &self.apply_run else {
+            return;
+        };
+        match signal.get() {
+            RunState::Pending => {}
+            RunState::Succeeded => {
+                self.apply_run = None;
+                self.pending.clear();
+                self.session.invalidate(None);
+                self.load(state);
+            }
+            RunState::NotRun | RunState::Failed => self.apply_run = None,
+        }
+    }
+
+    fn apply_pending(&mut self, state: &mut AppState) {
+        if self.pending.is_empty() || self.apply_run.is_some() {
             return;
         }
+        let signal = crate::admin::apply_sql::RunSignal::default();
+        self.apply_run = Some(signal.clone());
         state.send(
             crate::admin::apply_sql::ApplySql::new(
                 self.session.clone(),
@@ -1217,10 +1571,7 @@ impl ErDiagramDocument {
                 pending_script(&self.pending),
             )
             .rollback_on_error(self.pending.iter().any(|p| p.atomic))
-            .then(vec![crate::commands::AppCommand::DocumentAction {
-                id: self.id,
-                action: APPLIED,
-            }])
+            .report_to(signal)
             .on_partial(vec![crate::commands::AppCommand::DocumentAction {
                 id: self.id,
                 action: REREAD,
@@ -1293,7 +1644,8 @@ impl ErDiagramDocument {
             .map(|t| t.definition.name.clone())
             .unwrap_or_default();
         let mut add = false;
-        let mut cancel = false;
+        // Escape cancels the form, as its Cancel button does.
+        let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
         widgets::toolbar(ui, |ui| {
             ui.label(
                 RichText::new(tf("Er_AddColumnTo", &[&table_name]))
@@ -1391,7 +1743,7 @@ impl ErDiagramDocument {
                 .find(|o| table_key(rules, o.schema_name.as_deref(), &o.name) == k);
             if let Some(d) = pending.or(read) {
                 t.definition = if self.keys_only {
-                    keys_only(d)
+                    keys_only(d, rules)
                 } else {
                     d.clone()
                 };
@@ -1399,11 +1751,12 @@ impl ErDiagramDocument {
         }
         self.relations = relations(&self.tables);
         self.rebuild_boxes();
+        self.version += 1;
     }
 
     /// Recomputes what the boxes draw from their definitions.
     fn rebuild_boxes(&mut self) {
-        let show_schema = !matches!(self.scope, ErScope::Schema(Some(_)));
+        let show_schema = self.show_schema();
         self.boxes = self
             .tables
             .iter()
@@ -1425,11 +1778,7 @@ impl ErDiagramDocument {
                             RowMark::Added
                         } else if column.is_primary_key {
                             RowMark::Key
-                        } else if d.foreign_keys.iter().any(|f| {
-                            f.columns
-                                .iter()
-                                .any(|c| c.eq_ignore_ascii_case(&column.name))
-                        }) {
+                        } else if table.is_fk_column(&column.name) {
                             RowMark::Link
                         } else {
                             RowMark::None
@@ -1443,8 +1792,18 @@ impl ErDiagramDocument {
                         (text, mark)
                     })
                     .collect();
-                BoxCache { key, title, rows }
+                BoxCache {
+                    key,
+                    title,
+                    announcement: table_announcement(table),
+                    rows,
+                }
             })
+            .collect();
+        self.relation_texts = self
+            .relations
+            .iter()
+            .map(|r| relation_announcement(&self.tables, r))
             .collect();
     }
 
@@ -1458,11 +1817,11 @@ impl ErDiagramDocument {
                     key: t.key(),
                     x: t.position.x,
                     y: t.position.y,
-                    color: self.colors.get(&t.key()).copied(),
+                    color: self.view.colors.get(&t.key()).copied(),
                 })
                 .collect(),
-            notes: self.notes.clone(),
-            notation: self.notation.id().to_string(),
+            notes: self.view.notes.clone(),
+            notation: self.view.notation.id().to_string(),
             keys_only: self.keys_only,
         }
     }
@@ -1470,14 +1829,14 @@ impl ErDiagramDocument {
     /// The notes and colours as they are now.
     fn marks(&self) -> LayoutMarks {
         LayoutMarks {
-            notes: self.notes.clone(),
-            colors: self.colors.clone(),
+            notes: self.view.notes.clone(),
+            colors: self.view.colors.clone(),
         }
     }
 
     /// Notes or colours changed since the layout was last saved or read.
     fn marks_changed(&self) -> bool {
-        self.notes != self.saved_marks.notes || self.colors != self.saved_marks.colors
+        self.view.notes != self.saved_marks.notes || self.view.colors != self.saved_marks.colors
     }
 
     fn restore_layout(&mut self, layout: crate::admin::er_export::ErLayout) {
@@ -1487,16 +1846,18 @@ impl ErDiagramDocument {
             }
             match placement.color {
                 Some(c) => {
-                    self.colors.insert(placement.key.clone(), c);
+                    self.view.colors.insert(placement.key.clone(), c);
                 }
                 None => {
-                    self.colors.remove(&placement.key);
+                    self.view.colors.remove(&placement.key);
                 }
             }
         }
-        self.notes = layout.notes;
+        self.view.notes = layout.notes;
+        self.editing_note = None;
+        self.moving_note = None;
         self.saved_marks = self.marks();
-        self.notation = Notation::from_id(&layout.notation);
+        self.view.notation = Notation::from_id(&layout.notation);
         self.keys_only = layout.keys_only;
         self.apply_keys_only();
         self.fit_pending = true;
@@ -1571,8 +1932,24 @@ impl ErDiagramDocument {
             });
     }
 
+    /// Everything drawn (boxes, notes, lines), so Fit and the PNG show all of it.
     fn content_bounds(&self) -> Rect {
-        canvas::bounds(self.tables.iter().map(|t| t.rect()))
+        self.picture().bounds()
+    }
+
+    /// Whether box titles carry their schema (not when the diagram is one schema's).
+    fn show_schema(&self) -> bool {
+        !matches!(self.scope, ErScope::Schema(Some(_)))
+    }
+
+    /// The diagram as the exports draw it.
+    fn picture(&self) -> ErPicture<'_> {
+        ErPicture {
+            tables: &self.tables,
+            relations: &self.relations,
+            view: &self.view,
+            show_schema: self.show_schema(),
+        }
     }
 
     fn file_stem(&self) -> String {
@@ -1611,11 +1988,7 @@ impl ErDiagramDocument {
         {
             self.svg_dialog = None;
             if let Some(path) = answer {
-                let svg = to_svg(
-                    &self.tables,
-                    &self.relations,
-                    !matches!(self.scope, ErScope::Schema(Some(_))),
-                );
+                let svg = to_svg(&self.picture());
                 self.file_writes
                     .push(file_io::spawn_write(state, path, svg.into_bytes()));
             }
@@ -1626,6 +1999,7 @@ impl ErDiagramDocument {
             self.export_dialog = None;
             if let Some(path) = answer {
                 self.export_path = Some(path);
+                self.saved_canvas = Some(self.canvas);
                 self.fit_pending = true;
             }
         }
@@ -1635,6 +2009,10 @@ impl ErDiagramDocument {
             let region = image.region(rect, Some(*ppp));
             let path = self.export_path.take();
             self.export_shot = None;
+            // The user's view comes back once the picture is taken.
+            if let Some(view) = self.saved_canvas.take() {
+                self.canvas = view;
+            }
             if let Some(path) = path {
                 let bytes: Vec<u8> = region.pixels().iter().flat_map(|c| c.to_array()).collect();
                 let [w, h] = region.resolution();
@@ -1671,19 +2049,32 @@ impl ErDiagramDocument {
             ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         self.canvas_rect = rect;
         if self.fit_pending && !self.tables.is_empty() {
-            self.canvas.fit(
+            let fits = self.canvas.fit(
                 Rect::from_min_size(Pos2::ZERO, rect.size()),
                 self.content_bounds(),
             );
+            if self.export_path.is_some() && !fits {
+                self.png_cropped = true;
+            }
             self.fit_pending = false;
         }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, p.surface_alt);
         let origin = rect.min;
         let zoom = self.canvas.zoom;
-        // Lines under the boxes; the selected table's lines stand out.
+        // Lines under the boxes; the selected table's lines stand out. A line whose two boxes
+        // (and the curve's reach around them) are out of view is not drawn.
         for relation in &self.relations {
             let (from, to) = (&self.tables[relation.from], &self.tables[relation.to]);
+            let from_rect = self.canvas.rect_to_screen(origin, from.rect());
+            let to_rect = self.canvas.rect_to_screen(origin, to.rect());
+            if !from_rect
+                .union(to_rect)
+                .expand(60.0 * zoom)
+                .intersects(rect)
+            {
+                continue;
+            }
             let highlighted = self
                 .selected
                 .is_some_and(|s| s == relation.from || s == relation.to);
@@ -1695,15 +2086,15 @@ impl ErDiagramDocument {
                     p.accent.gamma_multiply(0.6)
                 },
             );
-            let from_rect = self.canvas.rect_to_screen(origin, from.rect());
-            let to_rect = self.canvas.rect_to_screen(origin, to.rect());
-            for (from_column, to_column) in &relation.pairs {
-                let y_from = from
-                    .row_y(from_column)
-                    .unwrap_or(from.position.y + HEADER / 2.0);
-                let y_to = to.row_y(to_column).unwrap_or(to.position.y + HEADER / 2.0);
-                let y_from = self.canvas.to_screen(origin, pos2(0.0, y_from)).y;
-                let y_to = self.canvas.to_screen(origin, pos2(0.0, y_to)).y;
+            for &(from_row, to_row) in &relation.rows {
+                let y_from = self
+                    .canvas
+                    .to_screen(origin, pos2(0.0, from.row_y_at(from_row)))
+                    .y;
+                let y_to = self
+                    .canvas
+                    .to_screen(origin, pos2(0.0, to.row_y_at(to_row)))
+                    .y;
                 if relation.from == relation.to {
                     // A table referencing itself: a loop on its right side.
                     let x = from_rect.right();
@@ -1721,16 +2112,11 @@ impl ErDiagramDocument {
                     painter.add(shape);
                 } else {
                     canvas::link(&painter, from_rect, to_rect, y_from, y_to, stroke);
-                    let optional = from
-                        .definition
-                        .columns
-                        .iter()
-                        .any(|c| c.name.eq_ignore_ascii_case(from_column) && c.is_nullable);
                     draw_notation(
                         &painter,
-                        self.notation,
+                        self.view.notation,
                         link_ends(from_rect, to_rect, y_from, y_to),
-                        optional,
+                        from.nullable_at(from_row),
                         stroke,
                         zoom,
                     );
@@ -1738,9 +2124,9 @@ impl ErDiagramDocument {
             }
         }
         let mut clicked = None;
-        let mut color_change: Option<(String, Option<[u8; 3]>)> = None;
         let mut focus_to: Option<usize> = None;
         let mut focus_step: Option<isize> = None;
+        let mut color_change: Option<ColorPick> = None;
         if self.boxes.len() != self.tables.len() {
             self.rebuild_boxes();
         }
@@ -1770,7 +2156,7 @@ impl ErDiagramDocument {
                         sw: 0,
                         se: 0,
                     },
-                    match self.colors.get(&cache.key) {
+                    match self.view.colors.get(&cache.key) {
                         Some([r, g, b]) if ui.visuals().dark_mode => {
                             crate::theme::rgb([*r, *g, *b]).gamma_multiply(0.35)
                         }
@@ -1850,7 +2236,7 @@ impl ErDiagramDocument {
                     egui::Role::ListItem,
                     true,
                     self.selected == Some(index),
-                    table_announcement(table),
+                    cache.announcement.clone(),
                 )
             });
             if response.gained_focus() {
@@ -1884,39 +2270,13 @@ impl ErDiagramDocument {
             }
             let key = &cache.key;
             response.context_menu(|ui| {
-                ui.label(RichText::new(t("Er_Color")).size(12.0));
-                ui.horizontal(|ui| {
-                    for (c, name) in crate::theme::ER_HEADER_SWATCHES
-                        .into_iter()
-                        .zip(SWATCH_KEYS)
-                    {
-                        let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-                        resp.widget_info(|| {
-                            egui::WidgetInfo::labeled(egui::Role::Button, true, t(name))
-                        });
-                        ui.painter()
-                            .rect_filled(r, CornerRadius::same(4), crate::theme::rgb(c));
-                        if resp.clicked() {
-                            color_change = Some((key.clone(), Some(c)));
-                            ui.close();
-                        }
-                    }
-                });
-                if ui.button(t("Er_ColorReset")).clicked() {
-                    color_change = Some((key.clone(), None));
-                    ui.close();
+                if let Some(change) = color_menu(ui, key) {
+                    color_change = Some(change);
                 }
             });
         }
-        if let Some((key, color)) = color_change {
-            match color {
-                Some(c) => {
-                    self.colors.insert(key, c);
-                }
-                None => {
-                    self.colors.remove(&key);
-                }
-            }
+        if let Some(pick) = color_change {
+            self.color_pick(pick);
         }
         // Relationships for screen readers: a focusable node in the middle of each line.
         for (i, relation) in self.relations.iter().enumerate() {
@@ -1932,11 +2292,12 @@ impl ErDiagramDocument {
                 Id::unique(("er_relation", self.id, i)),
                 Sense::focusable_noninteractive(),
             );
+            let text = self.relation_texts.get(i);
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(
                     egui::Role::Label,
                     true,
-                    relation_announcement(&self.tables, relation),
+                    text.cloned().unwrap_or_default(),
                 )
             });
             if response.has_focus() {
@@ -1969,15 +2330,14 @@ impl ErDiagramDocument {
                 let start = self.canvas.rect_to_screen(origin, table.rect()).center();
                 painter.line_segment([start, pointer], Stroke::new(2.0, p.accent));
                 if !ui.input(|i| i.pointer.primary_down()) {
-                    let target = self.tables.iter().position(|t| {
+                    // The box drawn last is the one on top.
+                    let target = self.tables.iter().rposition(|t| {
                         self.canvas
                             .rect_to_screen(origin, t.rect())
                             .contains(pointer)
                     });
-                    if let Some(to) = target
-                        && let Err(reason) = self.link(from, to)
-                    {
-                        self.link_refused = Some(reason);
+                    if let Some(to) = target {
+                        self.link_or_report(from, to);
                     }
                     self.linking = None;
                 }
@@ -1985,49 +2345,46 @@ impl ErDiagramDocument {
                 self.linking = None;
             }
         }
-        // Notes: yellow cards, dragged like boxes, double-clicked to edit.
-        let note_palette = Palette::of(ui.ctx());
-        for (i, note) in self.notes.iter().enumerate() {
-            let r = self.canvas.rect_to_screen(
-                origin,
-                Rect::from_min_size(pos2(note.x, note.y), vec2(180.0, 70.0)),
-            );
-            if !r.intersects(rect) {
-                continue;
+        // Notes: yellow cards, dragged like boxes, double-clicked (or Enter) to edit. Notes out
+        // of view are not drawn but stay reachable, like the boxes.
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        for (i, note) in self.view.notes.iter().enumerate() {
+            let r = self.canvas.rect_to_screen(origin, note_rect(note));
+            if r.intersects(rect) {
+                painter.rect(
+                    r,
+                    CornerRadius::same(4),
+                    p.note_fill,
+                    Stroke::new(1.0, p.note_stroke),
+                    egui::StrokeKind::Inside,
+                );
+                // The text stays on its card: a long note is cut at the card's edge.
+                painter.with_clip_rect(r.intersect(rect)).text(
+                    r.left_top() + vec2(6.0, 6.0) * zoom,
+                    Align2::LEFT_TOP,
+                    &note.text,
+                    FontId::proportional(12.0 * zoom),
+                    p.note_text,
+                );
             }
-            painter.rect(
-                r,
-                CornerRadius::same(4),
-                note_palette.note_fill,
-                Stroke::new(1.0, note_palette.note_stroke),
-                egui::StrokeKind::Inside,
-            );
-            // The text stays on its card: a long note is cut at the card's edge.
-            painter.with_clip_rect(r.intersect(rect)).text(
-                r.left_top() + vec2(6.0, 6.0) * zoom,
-                Align2::LEFT_TOP,
-                &note.text,
-                FontId::proportional(12.0 * zoom),
-                note_palette.note_text,
-            );
             let response = ui.interact(
                 r,
                 Id::unique(("er_note", self.id, i)),
                 Sense::click_and_drag(),
             );
             response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Label, true, note.text.clone())
+                egui::WidgetInfo::labeled(egui::Role::Button, true, note.text.clone())
             });
             if response.drag_started() {
                 self.moving_note = Some(i);
             }
-            if response.double_clicked() {
+            if response.double_clicked() || (response.has_focus() && enter) {
                 self.editing_note = Some(i);
             }
         }
         if let Some(i) = self.moving_note {
             let delta = ui.input(|i| i.pointer.delta()) / zoom;
-            if let Some(n) = self.notes.get_mut(i) {
+            if let Some(n) = self.view.notes.get_mut(i) {
                 n.x += delta.x;
                 n.y += delta.y;
             }
@@ -2061,10 +2418,168 @@ impl ErDiagramDocument {
             );
         }
     }
+
+    /// Takes a finished read: the pending changes are diffed against it, the boxes already on
+    /// the diagram keep their place (new ones are placed below them), and the selection follows
+    /// its table, not its index.
+    fn take_read(&mut self, definitions: Vec<TableDefinition>, left_out: usize) {
+        let selected_key = self
+            .selected
+            .and_then(|i| self.tables.get(i))
+            .map(ErTable::key);
+        self.originals = definitions.clone();
+        self.rebase_pending();
+        let rules = self.session.dialect().identifier_rules();
+        let previous: HashMap<String, Pos2> =
+            self.tables.iter().map(|t| (t.key(), t.position)).collect();
+        self.tables = definitions
+            .into_iter()
+            .map(|definition| ErTable {
+                definition,
+                position: Pos2::ZERO,
+                rules,
+            })
+            .collect();
+        let known: Vec<bool> = self
+            .tables
+            .iter_mut()
+            .map(|table| match previous.get(&table.key()) {
+                Some(at) => {
+                    table.position = *at;
+                    true
+                }
+                None => false,
+            })
+            .collect();
+        if known.iter().any(|k| !k) {
+            place_new(&mut self.tables, &known);
+            self.fit_pending = previous.is_empty() || !known.iter().any(|k| *k);
+        }
+        // Pending changes stay drawn across a refresh.
+        self.apply_keys_only();
+        self.left_out = left_out;
+        self.selected = selected_key.and_then(|k| self.tables.iter().position(|t| t.key() == k));
+        self.column_form = None;
+    }
+
+    /// Formats the toolbar's counts and zoom when they changed.
+    fn refresh_toolbar_text(&mut self) {
+        let key = (
+            self.tables.len(),
+            self.relations.len(),
+            self.left_out,
+            (self.canvas.zoom * 100.0).round() as i32,
+        );
+        if self.toolbar_text.key == key && !self.toolbar_text.summary.is_empty() {
+            return;
+        }
+        self.toolbar_text = ToolbarText {
+            key,
+            summary: tf("Er_Summary", &[&key.0, &key.1]),
+            left_out: tf("Er_LeftOut", &[&key.2]),
+            zoom: format!("{}%", key.3),
+        };
+    }
+
+    /// Sets (or, with `None`, resets) the header colour of the table with `key`.
+    /// Applies a pick of the colour menu: a colour at once, or the picker opened on the
+    /// table's colour (shown by [`Self::show_color_picker`]).
+    fn color_pick(&mut self, pick: ColorPick) {
+        match pick {
+            ColorPick::Set(key, color) => self.set_color(key, color),
+            ColorPick::Custom(key) => {
+                let start = self
+                    .view
+                    .colors
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(crate::theme::ER_HEADER_SWATCHES[0]);
+                self.color_picker = Some((key, ColorPicker::new(start)));
+            }
+        }
+    }
+
+    /// The colour picker opened from the menu, in a modal; OK colours the table.
+    fn show_color_picker(&mut self, ctx: &egui::Context, state: &mut AppState) {
+        let Some((key, picker)) = self.color_picker.take() else {
+            return;
+        };
+        let mut slot = Some(picker);
+        let picked = crate::color_picker::modal(ctx, "er_color_picker", state, &mut slot, &[]);
+        if let Some(c) = picked {
+            self.set_color(key, Some(c));
+        } else if let Some(picker) = slot {
+            self.color_picker = Some((key, picker));
+        }
+    }
+
+    fn set_color(&mut self, key: String, color: Option<[u8; 3]>) {
+        match color {
+            Some(c) => {
+                self.view.colors.insert(key, c);
+            }
+            None => {
+                self.view.colors.remove(&key);
+            }
+        }
+    }
+
+    /// Proposes the foreign key from `from` to `to`; a refusal is reported by the next frame.
+    fn link_or_report(&mut self, from: usize, to: usize) {
+        if let Err(reason) = self.link(from, to) {
+            self.link_refused = Some(reason);
+        }
+    }
+}
+
+/// The header colour choices: one named swatch a colour, then the default. Returns the change
+/// picked (the table's `key`, the colour or `None` for the default). Shared by the box's context
+/// menu and the toolbar's menu for the selected table (the keyboard's way in).
+fn color_menu(ui: &mut Ui, key: &str) -> Option<ColorPick> {
+    let mut change = None;
+    ui.label(RichText::new(t("Er_Color")).size(12.0));
+    ui.horizontal(|ui| {
+        for (c, name) in crate::theme::ER_HEADER_SWATCHES
+            .into_iter()
+            .zip(SWATCH_KEYS)
+        {
+            let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t(name)));
+            ui.painter()
+                .rect_filled(r, CornerRadius::same(4), crate::theme::rgb(c));
+            if resp.has_focus() {
+                ui.painter().rect_stroke(
+                    r.expand(2.0),
+                    CornerRadius::same(5),
+                    ui.visuals().selection.stroke,
+                    egui::StrokeKind::Outside,
+                );
+            }
+            if resp.clicked() {
+                change = Some(ColorPick::Set(key.to_string(), Some(c)));
+                ui.close();
+            }
+        }
+    });
+    if ui.button(t("ColorPicker_Custom")).clicked() {
+        change = Some(ColorPick::Custom(key.to_string()));
+        ui.close();
+    }
+    if ui.button(t("Er_ColorReset")).clicked() {
+        change = Some(ColorPick::Set(key.to_string(), None));
+        ui.close();
+    }
+    change
+}
+
+/// What the header colour menu asked for: a colour (or the default) for a table, or the
+/// colour picker for it.
+enum ColorPick {
+    Set(String, Option<[u8; 3]>),
+    Custom(String),
 }
 
 /// The document action sent back once the pending script ran clean.
-const APPLIED: &str = "er-applied";
 /// The document action sent back when the script stopped partway after changing the server:
 /// the diagram is read again and the pending changes diffed against it.
 const REREAD: &str = "er-reread";
@@ -2078,15 +2593,31 @@ impl Document for ErDiagramDocument {
         !self.pending.is_empty() || self.marks_changed()
     }
 
+    /// Save in the close question applies the pending changes and asks where to save the
+    /// layout, for whichever of them changed.
+    fn save_work(&mut self, state: &mut AppState) -> bool {
+        self.apply_pending(state);
+        if self.marks_changed() && self.layout_dialog.is_none() {
+            let ctx = state.ctx.clone();
+            self.ask_layout_file(&ctx);
+        }
+        true
+    }
+
+    /// The Apply dialog is open or running, or the layout is being saved.
+    fn is_saving(&self) -> bool {
+        self.apply_run.is_some() || self.layout_dialog.is_some() || !self.layout_writes.is_empty()
+    }
+
+    fn poll_save(&mut self, state: &mut AppState) {
+        self.poll_apply(state);
+        self.poll_files(state);
+    }
+
     /// Save (Ctrl+S, [`crate::gestures::ER_APPLY_PENDING`]) applies the pending changes.
     fn on_action(&mut self, action: &str, state: &mut AppState) {
         match action {
             "save" => self.apply_pending(state),
-            APPLIED => {
-                self.pending.clear();
-                self.session.invalidate(None);
-                self.load(state);
-            }
             REREAD => {
                 self.session.invalidate(None);
                 self.load(state);
@@ -2136,46 +2667,11 @@ impl Document for ErDiagramDocument {
     }
 
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
+        self.show_color_picker(ui.ctx(), state);
         let p = Palette::of(ui.ctx());
         if let Some(result) = take_finished(&mut self.loading) {
             match result {
-                Ok((definitions, left_out)) => {
-                    self.originals = definitions.clone();
-                    self.rebase_pending();
-                    let definitions: Vec<TableDefinition> = if self.keys_only {
-                        definitions.iter().map(keys_only).collect()
-                    } else {
-                        definitions
-                    };
-                    let rules = self.session.dialect().identifier_rules();
-                    // A reload (after applying changes, Refresh) keeps the boxes where they were.
-                    let previous: HashMap<String, Pos2> =
-                        self.tables.iter().map(|t| (t.key(), t.position)).collect();
-                    self.tables = definitions
-                        .into_iter()
-                        .map(|definition| ErTable {
-                            definition,
-                            position: Pos2::ZERO,
-                            rules,
-                        })
-                        .collect();
-                    let mut placed = !previous.is_empty();
-                    for table in &mut self.tables {
-                        match previous.get(&table.key()) {
-                            Some(at) => table.position = *at,
-                            None => placed = false,
-                        }
-                    }
-                    if !placed {
-                        auto_layout(&mut self.tables);
-                        self.fit_pending = true;
-                    }
-                    // Pending changes stay drawn across a refresh.
-                    self.apply_keys_only();
-                    self.left_out = left_out;
-                    self.selected = self.selected.filter(|i| *i < self.tables.len());
-                    self.column_form = None;
-                }
+                Ok((definitions, left_out)) => self.take_read(definitions, left_out),
                 Err(error) if !error.is_cancelled() => {
                     state.report(&error, "Error_MetadataLoadFailed");
                 }
@@ -2186,38 +2682,50 @@ impl Document for ErDiagramDocument {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         self.poll_export(ui, state);
+        self.poll_apply(state);
         self.poll_files(state);
         let stem = self.file_stem();
         if let Some(panel) = &mut self.print_panel {
-            let show_schema = !matches!(self.scope, ErScope::Schema(Some(_)));
-            if !panel.show(
-                ui.ctx(),
-                state,
-                &self.tables,
-                &self.relations,
-                show_schema,
-                &stem,
-            ) {
+            let picture = ErPicture {
+                tables: &self.tables,
+                relations: &self.relations,
+                view: &self.view,
+                show_schema: !matches!(self.scope, ErScope::Schema(Some(_))),
+            };
+            if !panel.show(ui.ctx(), state, &picture, self.version, &stem) {
                 self.print_panel = None;
             }
+        }
+        if std::mem::take(&mut self.png_cropped) {
+            state.notify_simple(
+                NotificationSeverity::Warning,
+                "Er_PngCroppedTitle",
+                Some("Er_PngCropped"),
+                &[],
+            );
         }
         if self.text_dialog.is_some() || self.layout_dialog.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
+        self.refresh_toolbar_text();
 
         let mut refresh = false;
-        let mut reload = false;
+        let answer = self.depth_answer.lock().take();
+        let reload = if let Some(depth) = answer.and_then(|a| a.parse::<usize>().ok()) {
+            self.depth = depth.min(MAX_DEPTH);
+            true
+        } else {
+            false
+        };
+        let mut ask_depth = false;
         widgets::toolbar(ui, |ui| {
             ui.label(
-                RichText::new(tf(
-                    "Er_Summary",
-                    &[&self.tables.len(), &self.relations.len()],
-                ))
-                .color(p.muted)
-                .size(12.0),
+                RichText::new(self.toolbar_text.summary.as_str())
+                    .color(p.muted)
+                    .size(12.0),
             );
             if self.left_out > 0 {
-                widgets::soft_badge(ui, &tf("Er_LeftOut", &[&self.left_out]), p.warning);
+                widgets::soft_badge(ui, &self.toolbar_text.left_out, p.warning);
             }
             if self.loading.is_some() {
                 widgets::indeterminate_bar(ui, 80.0, 4.0);
@@ -2238,7 +2746,7 @@ impl Document for ErDiagramDocument {
                 self.canvas.zoom_at(self.canvas_rect.min, center, 1.0 / 1.2);
             }
             ui.label(
-                RichText::new(format!("{:.0}%", self.canvas.zoom * 100.0))
+                RichText::new(self.toolbar_text.zoom.as_str())
                     .size(12.0)
                     .color(p.muted),
             );
@@ -2261,7 +2769,11 @@ impl Document for ErDiagramDocument {
             }
             if widgets::button_enabled(
                 ui,
-                !self.tables.is_empty() && self.export_path.is_none(),
+                // The print window would be in the picture: one at a time.
+                !self.tables.is_empty()
+                    && self.export_path.is_none()
+                    && self.export_dialog.is_none()
+                    && self.print_panel.is_none(),
                 Some(icons::EXPORT),
                 t("Er_ExportPng"),
             )
@@ -2281,7 +2793,7 @@ impl Document for ErDiagramDocument {
             }
             if widgets::button_enabled(
                 ui,
-                !self.tables.is_empty() && self.print_panel.is_none(),
+                !self.tables.is_empty() && self.print_panel.is_none() && self.export_path.is_none(),
                 Some(egui_phosphor::regular::FILE_PDF),
                 t("Er_ExportPdf"),
             )
@@ -2294,7 +2806,7 @@ impl Document for ErDiagramDocument {
             }
             if widgets::button_enabled(
                 ui,
-                !self.tables.is_empty() && self.print_panel.is_none(),
+                !self.tables.is_empty() && self.print_panel.is_none() && self.export_path.is_none(),
                 Some(egui_phosphor::regular::PRINTER),
                 t("Er_Print"),
             )
@@ -2340,7 +2852,7 @@ impl Document for ErDiagramDocument {
             });
             ui.menu_button(format!("{}  {}", icons::VIEW, t("Er_View")), |ui| {
                 for n in [Notation::Simple, Notation::CrowsFoot, Notation::Idef1x] {
-                    ui.radio_value(&mut self.notation, n, t(n.key()));
+                    ui.radio_value(&mut self.view.notation, n, t(n.key()));
                 }
                 ui.separator();
                 if ui.checkbox(&mut self.keys_only, t("Er_KeysOnly")).changed() {
@@ -2348,20 +2860,13 @@ impl Document for ErDiagramDocument {
                 }
                 if matches!(self.scope, ErScope::Tables(_)) {
                     ui.separator();
-                    ui.horizontal(|ui| {
-                        let label = ui.label(t("Er_Depth"));
-                        let response = ui
-                            .add(egui::DragValue::new(&mut self.depth).range(0..=MAX_DEPTH))
-                            .labelled_by(label.id);
-                        // The catalogue did not change: the diagram is read again once the
-                        // value settles (released, typed, or stepped), never per drag step.
-                        if response.drag_stopped()
-                            || response.lost_focus()
-                            || (response.changed() && !response.dragged() && !response.has_focus())
-                        {
-                            reload = true;
-                        }
-                    });
+                    if ui
+                        .button(tf("Er_DepthItem", &[&self.depth.to_string()]))
+                        .clicked()
+                    {
+                        ui.close();
+                        ask_depth = true;
+                    }
                 }
             });
             ui.menu_button(format!("{}  {}", icons::SAVE, t("Er_Layout")), |ui| {
@@ -2369,16 +2874,7 @@ impl Document for ErDiagramDocument {
                     .add_enabled(!busy_files, egui::Button::new(t("Er_SaveLayout")))
                     .clicked()
                 {
-                    self.layout_dialog = Some((
-                        file_dialogs::save_file(
-                            ui.ctx(),
-                            DialogPurpose::Other("er-layout".into()),
-                            t("Er_SaveLayout").to_string(),
-                            format!("{}.ggser", self.file_stem()),
-                            vec![("GoGoSql ER".into(), vec!["ggser".into()])],
-                        ),
-                        false,
-                    ));
+                    self.ask_layout_file(ui.ctx());
                     ui.close();
                 }
                 if ui
@@ -2404,15 +2900,31 @@ impl Document for ErDiagramDocument {
                     } else {
                         Pos2::ZERO
                     };
-                    self.notes.push(crate::admin::er_export::ErNote {
+                    self.view.notes.push(crate::admin::er_export::ErNote {
                         x: at.x,
                         y: at.y,
                         text: t("Er_NewNote").to_string(),
                     });
-                    self.editing_note = Some(self.notes.len() - 1);
+                    self.editing_note = Some(self.view.notes.len() - 1);
+                    self.version += 1;
                     ui.close();
                 }
             });
+            // The selected table's header colour, the keyboard's way to what the box's
+            // context menu offers.
+            if let Some(key) = self
+                .selected
+                .and_then(|i| self.boxes.get(i))
+                .map(|b| b.key.clone())
+            {
+                let mut change = None;
+                ui.menu_button(format!("{}  {}", icons::PALETTE, t("Er_Color")), |ui| {
+                    change = color_menu(ui, &key);
+                });
+                if let Some(pick) = change {
+                    self.color_pick(pick);
+                }
+            }
             widgets::toolbar_separator(ui);
             let edit_label = if self.edit_mode {
                 t("Er_EditModeOn")
@@ -2456,7 +2968,7 @@ impl Document for ErDiagramDocument {
                     state.send(crate::commands::AppCommand::OpenTableDesigner {
                         session: self.session.clone(),
                         node,
-                        tab: crate::documents::table_designer::DesignerTab::Structure,
+                        tab: crate::documents::table_designer::DesignerTab::Columns,
                     });
                 }
                 if widgets::button_enabled(
@@ -2470,6 +2982,29 @@ impl Document for ErDiagramDocument {
                     && let Some(i) = self.selected
                 {
                     self.open_column_form(i);
+                }
+                // Linking without a drag: the selected table gets a foreign key to the one
+                // picked here.
+                if let Some(from) = self.selected {
+                    let mut target = None;
+                    ui.add_enabled_ui(self.tables.len() > 1, |ui| {
+                        ui.menu_button(format!("{}  {}", icons::LINK, t("Er_LinkTo")), |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(320.0)
+                                .show(ui, |ui| {
+                                    for (i, table) in self.tables.iter().enumerate() {
+                                        if i != from && ui.button(&table.definition.name).clicked()
+                                        {
+                                            target = Some(i);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                    if let Some(to) = target {
+                        self.link_or_report(from, to);
+                    }
                 }
                 let shortcut = crate::gestures::text(&crate::gestures::effective(
                     &crate::gestures::ER_APPLY_PENDING,
@@ -2497,16 +3032,34 @@ impl Document for ErDiagramDocument {
                 }
             }
         });
+        if ask_depth {
+            state.send(
+                NamePrompt::answering(
+                    t("Er_Depth"),
+                    t("Er_Depth"),
+                    self.depth.to_string(),
+                    &self.depth_answer,
+                )
+                .check(|text| {
+                    (!text.trim().parse::<usize>().is_ok_and(|d| d <= MAX_DEPTH))
+                        .then_some("Er_DepthInvalid")
+                })
+                .command(),
+            );
+        }
         if let Some(i) = self.editing_note {
-            let mut close = false;
+            // Escape closes the editor, as OK does.
+            let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
             let mut delete = false;
+            let mut edited = false;
             widgets::toolbar(ui, |ui| {
                 ui.label(RichText::new(t("Er_Note")).size(12.0).color(p.muted));
-                if let Some(note) = self.notes.get_mut(i) {
-                    widgets::name_field(
+                if let Some(note) = self.view.notes.get_mut(i) {
+                    edited = widgets::name_field(
                         ui.add(egui::TextEdit::singleline(&mut note.text).desired_width(360.0)),
                         t("Er_Note"),
-                    );
+                    )
+                    .changed();
                 }
                 if ui
                     .add(IconButton::new(icons::DELETE, t("Er_DeleteNote")))
@@ -2521,9 +3074,14 @@ impl Document for ErDiagramDocument {
                     close = true;
                 }
             });
-            if delete && i < self.notes.len() {
-                self.notes.remove(i);
+            if delete && i < self.view.notes.len() {
+                self.view.notes.remove(i);
                 close = true;
+                edited = true;
+            }
+            if edited {
+                // The print dialog's fonts must cover the new text.
+                self.version += 1;
             }
             if close {
                 self.editing_note = None;
@@ -2592,6 +3150,123 @@ mod tests {
         }
     }
 
+    fn picture<'a>(
+        tables: &'a [ErTable],
+        relations: &'a [Relation],
+        view: &'a ErView,
+    ) -> ErPicture<'a> {
+        ErPicture {
+            tables,
+            relations,
+            view,
+            show_schema: false,
+        }
+    }
+
+    #[test]
+    fn the_svg_draws_the_views_notation_colours_and_notes() {
+        let mut tables = vec![table("orders", &["customers"]), table("customers", &[])];
+        auto_layout(&mut tables);
+        let found = relations(&tables);
+        let simple = to_svg(&picture(&tables, &found, &ErView::default()));
+        assert!(!simple.contains("<line"), "simple lines have no end marks");
+        let swatch = crate::theme::ER_HEADER_SWATCHES[1];
+        let view = ErView {
+            notation: Notation::CrowsFoot,
+            colors: HashMap::from([(tables[1].key(), swatch)]),
+            notes: vec![ErNote {
+                x: 5000.0,
+                y: 5000.0,
+                text: "remember & check".into(),
+            }],
+        };
+        let svg = to_svg(&picture(&tables, &found, &view));
+        assert!(svg.matches("<line").count() >= 5, "crow's foot marks");
+        assert!(
+            svg.contains(&css(crate::theme::rgb(swatch))),
+            "header colour"
+        );
+        assert!(svg.contains("remember &amp; check"), "the note");
+        assert!(svg.contains(&css(P.note_fill)));
+        // The canvas grows to hold the far note.
+        let width: f32 = svg
+            .split("width=\"")
+            .nth(1)
+            .and_then(|w| w.split('"').next())
+            .and_then(|w| w.parse().ok())
+            .unwrap();
+        assert!(width > 5000.0, "{width}");
+        let idef = ErView {
+            notation: Notation::Idef1x,
+            ..Default::default()
+        };
+        assert!(to_svg(&picture(&tables, &found, &idef)).contains("<circle"));
+    }
+
+    #[test]
+    fn the_export_bounds_hold_every_curve() {
+        // Two boxes one above the other, far apart: the loop on their right side reaches past
+        // the fixed margin the boxes alone would get.
+        let mut tables = vec![table("a", &["b"]), table("b", &[])];
+        tables[1].position = pos2(0.0, 3000.0);
+        let found = relations(&tables);
+        let view = ErView::default();
+        let pic = picture(&tables, &found, &view);
+        let bounds = pic.bounds();
+        pic.curves(|points, _| {
+            for p in points {
+                assert!(bounds.contains(p), "{p:?} outside {bounds:?}");
+            }
+        });
+        assert!(bounds.right() > WIDTH + 64.0);
+    }
+
+    #[test]
+    fn new_tables_are_placed_without_moving_the_known_ones() {
+        let mut tables = vec![table("a", &[]), table("b", &[]), table("c", &["b"])];
+        tables[0].position = pos2(700.0, 40.0);
+        tables[1].position = pos2(-300.0, 900.0);
+        place_new(&mut tables, &[true, true, false]);
+        assert_eq!(tables[0].position, pos2(700.0, 40.0));
+        assert_eq!(tables[1].position, pos2(-300.0, 900.0));
+        let placed = tables[0].rect().union(tables[1].rect());
+        assert!(tables[2].position.y >= placed.bottom(), "below the others");
+        assert!(!tables[2].rect().intersects(tables[0].rect()));
+        assert!(!tables[2].rect().intersects(tables[1].rect()));
+        // Nothing known: everything is laid out.
+        let mut fresh = vec![table("a", &[]), table("b", &[])];
+        place_new(&mut fresh, &[false, false]);
+        assert_ne!(fresh[0].position, fresh[1].position);
+    }
+
+    #[test]
+    fn columns_are_matched_by_the_engines_rules() {
+        let mut t = table("t", &[]);
+        t.rules = IdentifierRules::EXACT;
+        t.definition.columns = vec![
+            ColumnDefinition::new("Id", "int"),
+            ColumnDefinition::new("id", "int"),
+        ];
+        t.definition.foreign_keys = table("t", &["u"]).definition.foreign_keys;
+        t.definition.foreign_keys[0].columns = vec!["id".into()];
+        assert_eq!(t.column_index("id"), Some(1));
+        assert_eq!(t.column_index("Id"), Some(0));
+        assert!(t.is_fk_column("id") && !t.is_fk_column("Id"));
+        let keys = keys_only(&t.definition, t.rules);
+        assert_eq!(keys.columns.len(), 1);
+        assert_eq!(keys.columns[0].name, "id");
+        // Case-insensitive engines still match either spelling.
+        t.rules = IdentifierRules::CASE_INSENSITIVE;
+        assert!(t.is_fk_column("ID"));
+    }
+
+    #[test]
+    fn relations_find_their_rows_once() {
+        let tables = vec![table("a", &["b"]), table("b", &[])];
+        let found = relations(&tables);
+        assert_eq!(found[0].rows, vec![(Some(1), Some(0))]);
+    }
+
     #[test]
     fn only_keys_between_tables_on_the_diagram_are_drawn() {
         let tables = vec![
@@ -2656,7 +3331,13 @@ mod tests {
         let mut tables = vec![table("a<b", &["c"]), table("c", &[])];
         auto_layout(&mut tables);
         let found = relations(&tables);
-        let svg = to_svg(&tables, &found, false);
+        let view = ErView::default();
+        let svg = to_svg(&ErPicture {
+            tables: &tables,
+            relations: &found,
+            view: &view,
+            show_schema: false,
+        });
         assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
         assert!(svg.contains("a&lt;b") && !svg.contains("a<b"));
         assert_eq!(svg.matches("<title>").count(), 1);

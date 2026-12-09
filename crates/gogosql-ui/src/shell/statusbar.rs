@@ -36,6 +36,7 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, status: &DocumentStat
     bar.spacing_mut().item_spacing.x = 8.0;
     let small = |text: String| RichText::new(text).size(12.0);
     crate::workspace::menus::status_session(&mut bar, state);
+    parked_connections(&mut bar, state);
 
     // The connection the user is working against: the document's only. A document without one
     // says so, rather than showing an unrelated session it would not run against.
@@ -138,6 +139,38 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, status: &DocumentStat
             ui.label(small(tf("StatusBar_Caret", &[&line, &col])).color(p.muted));
         }
     });
+}
+
+/// The connections other work sessions keep open (parked while they are not in front): an
+/// icon and their count, the sessions and connections in the tooltip; a click shows the work
+/// sessions page, where the user switches.
+fn parked_connections(ui: &mut Ui, state: &mut AppState) {
+    let view = crate::workspace::sessions_view::get(&state.ctx);
+    let count = view.parked_count();
+    if count == 0 {
+        return;
+    }
+    let p = Palette::of(ui.ctx());
+    let name = tf("StatusBar_ParkedConnections", &[&count]);
+    let r = indicator(ui, &name, |ui| {
+        ui.label(RichText::new(icons::CONNECT).size(13.0).color(p.muted));
+        ui.label(RichText::new(count.to_string()).size(12.0));
+    })
+    .on_hover_ui(|ui| {
+        ui.label(RichText::new(&name).strong());
+        for parked in &view.parked {
+            ui.label(format!(
+                "{} \u{2192} {}",
+                parked.session,
+                parked.connections.join(", ")
+            ));
+        }
+    });
+    if r.clicked() {
+        state.send(crate::workspace::wb(
+            crate::workspace::WorkbenchCommand::ShowWorkSessions,
+        ));
+    }
 }
 
 /// An indicator is a button without a button's chrome: it reads as part of the status bar.

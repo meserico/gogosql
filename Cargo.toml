@@ -11,6 +11,7 @@ members = [
     "crates/gogosql-persistence",
     "crates/gogosql-localization",
     "crates/gogosql-plugins",
+    "crates/gogosql-update",
     "crates/gogosql-ui",
     "crates/gogosql-app",
     "crates/gogosql-it",
@@ -35,6 +36,7 @@ gogosql-persistence = { path = "crates/gogosql-persistence" }
 gogosql-localization = { path = "crates/gogosql-localization" }
 gogosql-ui = { path = "crates/gogosql-ui" }
 gogosql-plugins = { path = "crates/gogosql-plugins" }
+gogosql-update = { path = "crates/gogosql-update" }
 
 gogosql-provider-sqlite = { path = "crates/providers/sqlite" }
 gogosql-provider-postgresql = { path = "crates/providers/postgresql" }

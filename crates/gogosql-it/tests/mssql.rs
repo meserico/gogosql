@@ -1580,3 +1580,16 @@ fn explain_analyze_of_a_large_result() {
     assert!(!plan.roots.is_empty(), "{plan:?}");
     assert!(plan.roots[0].children[0].actual_rows.is_some(), "{plan:?}");
 }
+
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn table_designer_column_collation() {
+    let s = session();
+    table(&s, "collated");
+    designer_column_collation(
+        &s,
+        &node(&s, "collated"),
+        "Latin1_General_BIN2",
+        "Latin1_General_CS_AS",
+    );
+}

@@ -196,6 +196,7 @@ VENDOR_ENGINES: Dict[str, List[str]] = {
 # server (editor helpers, formatting, test support). `scripts/test_it_areas.py` fails on any other
 # unmapped file of those crates, so a new source file cannot silently fall out of the selection.
 SERVER_NEUTRAL: List[str] = [
+    "crates/gogosql-data/src/connection_import.rs",
     "crates/gogosql-data/src/completion.rs",
     "crates/gogosql-data/src/testing.rs",
     "crates/gogosql-data/src/messages.rs",

@@ -45,6 +45,8 @@ pub const INFO: &str = ph::INFO;
 pub const MINIMIZE: &str = ph::MINUS;
 pub const MAXIMIZE: &str = ph::SQUARE;
 pub const RESTORE: &str = ph::COPY_SIMPLE;
+/// Docks a minimized tool panel back.
+pub const DOCK_PANEL: &str = ph::ARROW_SQUARE_IN;
 pub const UNDO: &str = ph::ARROW_COUNTER_CLOCKWISE;
 pub const EXPORT: &str = ph::EXPORT;
 pub const HISTORY: &str = ph::CLOCK_COUNTER_CLOCKWISE;
@@ -113,3 +115,5 @@ pub const SESSION_OPTIONS: &str = ph::SLIDERS_HORIZONTAL;
 pub const JOB: &str = ph::CALENDAR_CHECK;
 /// The server's log.
 pub const LOG: &str = ph::SCROLL;
+pub const LAYOUT: &str = ph::LAYOUT;
+pub const RESET_LAYOUT: &str = ph::ARROWS_COUNTER_CLOCKWISE;

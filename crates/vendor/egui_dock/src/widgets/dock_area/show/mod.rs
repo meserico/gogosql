@@ -2,7 +2,11 @@ use duplicate::duplicate;
 use egui::{Context, Pos2, Rect, Sense, StrokeKind, Ui, Vec2};
 use paste::paste;
 
-use super::{drag_and_drop::TreeComponent, state::State, tab_removal::TabRemoval};
+use super::{
+    drag_and_drop::{DragData, TreeComponent},
+    state::State,
+    tab_removal::TabRemoval,
+};
 use crate::NodePath;
 use crate::dock_area::tab_removal::ForcedRemoval;
 use crate::tab_viewer::OnCloseResponse;
@@ -40,11 +44,42 @@ impl<Tab> DockArea<'_, Tab> {
             )
         });
 
+        // GoGoSql patch: a tab moved from a menu ("Move") drags without a held button. It is
+        // the drag source every frame; a primary press drops it, Escape or a vanished tab
+        // cancels.
+        let moving = self.dock_state.tab_move().filter(|src| {
+            self.dock_state
+                .leaf(src.node_path())
+                .is_ok_and(|leaf| src.tab.0 < leaf.tabs.len())
+        });
+        let (drag_data, move_drop) = match moving {
+            Some(src) if !ui.input(|i| i.key_pressed(egui::Key::Escape)) => {
+                if let Some(pointer) = ui.input(|i| i.pointer.hover_pos()) {
+                    state.drag_start.get_or_insert(pointer);
+                }
+                let rect = self.dock_state[src.node_path()]
+                    .rect()
+                    .unwrap_or(Rect::NOTHING);
+                let drag = DragData {
+                    src: TreeComponent::Tab(src),
+                    rect,
+                };
+                (Some(drag), ui.input(|i| i.pointer.primary_pressed()))
+            }
+            _ => {
+                if self.dock_state.tab_move().is_some() {
+                    self.dock_state.end_tab_move();
+                    state.reset_drag();
+                }
+                (drag_data, false)
+            }
+        };
+
         if let (Some(source), Some(hover)) = (drag_data, hover_data) {
             let style = self.style.as_ref().unwrap();
             state.set_drag_and_drop(source, hover, ui.ctx(), style);
             let tab_dst = self.show_drag_drop_overlay(ui, &mut state, tab_viewer);
-            if ui.input(|i| i.pointer.primary_released())
+            if (ui.input(|i| i.pointer.primary_released()) || move_drop)
                 && let Some(destination) = tab_dst
             {
                 let source = {
@@ -68,7 +103,11 @@ impl<Tab> DockArea<'_, Tab> {
             }
         }
 
-        if ui.input(|i| i.pointer.primary_released()) {
+        if move_drop {
+            self.dock_state.end_tab_move();
+            state.reset_drag();
+        } else if ui.input(|i| i.pointer.primary_released()) && self.dock_state.tab_move().is_none()
+        {
             state.reset_drag();
         }
 

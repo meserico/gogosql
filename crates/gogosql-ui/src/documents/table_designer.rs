@@ -1,28 +1,37 @@
 //! The table designer: the
 //! columns of a table with their types, nullability, primary key (and its order), numbering,
-//! computed expressions, defaults and comments; its indexes and its foreign keys. The script is
-//! the engine's own, from `dialect.ddl()`: a CREATE TABLE for a new table, the ALTERs for an
-//! existing one, with what the engine cannot express listed beside it. Nothing is ever run from
-//! here: "Open in editor" puts the script in a SQL editor, where the user reads it and runs it.
+//! computed expressions, defaults and comments; its indexes, foreign keys, CHECK and UNIQUE
+//! constraints, comment and options. The script is the engine's own, from `dialect.ddl()`: a
+//! CREATE TABLE for a new table, the ALTERs for an existing one, with what the engine cannot
+//! express listed beside it. Apply runs it through the Apply dialog; Script puts it in a SQL
+//! editor. The screen itself is in [`view`].
 //!
 //! Renaming or removing a column follows through to the indexes, the foreign keys and the key
-//! order, so none is left naming a column that no longer exists.
+//! order, so none is left naming a column that no longer exists. An item the table has is not
+//! removed at once: it is marked ([`ColumnRow::deleted`]) and left out of the script, so the
+//! removal can be undone until the changes are applied.
+
+mod view;
+
+pub use view::{DesignerContext, DesignerView, Outcome, ReferencedTable};
 
 use super::{Document, DocumentId};
+use crate::admin::apply_sql::{ApplySql, RunSignal, RunState};
 use crate::commands::{AppCommand, EditorRequest};
 use crate::i18n::{t, tf};
 use crate::icons;
 use crate::state::AppState;
 use crate::tasks::{Pending, take_finished};
-use crate::theme::{self, Palette};
-use crate::widgets::{self, AccentButton, IconButton};
-use egui::{Margin, RichText, Ui};
+
+use crate::widgets;
+use egui::Ui;
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, ColumnDefinition, ForeignKeyAction,
     ForeignKeyDeferral, ForeignKeyDefinition, ForeignKeyMatch, IndexColumn, IndexDefinition,
     IndexKind, InferredColumnType, MetadataNode, TableDefinition, TableStorage,
 };
 use gogosql_data::Session;
+use gogosql_sql::identifiers::IdentifierRules;
 use gogosql_sql::{DdlGenerator, Dialect};
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,6 +67,13 @@ pub struct ColumnRow {
     pub computed_expression: String,
     pub is_computed_stored: bool,
     pub comment: String,
+    /// The column's own collation, as typed (empty: the table's or database's default).
+    pub collation: String,
+    /// The first value and the step of the numbering, as typed (empty: the engine's default).
+    pub identity_seed: String,
+    pub identity_step: String,
+    /// Marked for dropping: kept, struck through, until the changes are applied or it is undone.
+    pub deleted: bool,
 }
 
 impl ColumnRow {
@@ -79,6 +95,10 @@ impl ColumnRow {
             computed_expression: definition.computed_expression.clone().unwrap_or_default(),
             is_computed_stored: definition.is_computed_stored,
             comment: definition.comment.clone().unwrap_or_default(),
+            collation: definition.collation.clone().unwrap_or_default(),
+            identity_seed: number_text(definition.identity.as_ref().and_then(|i| i.seed)),
+            identity_step: number_text(definition.identity.as_ref().and_then(|i| i.increment)),
+            deleted: false,
             original: definition,
         }
     }
@@ -104,12 +124,16 @@ impl ColumnRow {
             engine_attributes: strip_auto_increment(self.original.engine_attributes.as_deref()),
             // A column numbered by the engine keeps how it was numbered: the start and the step
             // are the table's, not this designer's to invent.
-            identity: self
-                .is_auto_increment
-                .then(|| self.original.identity.clone().unwrap_or_default()),
+            identity: self.is_auto_increment.then(|| {
+                let mut identity = self.original.identity.clone().unwrap_or_default();
+                identity.seed = self.identity_seed.trim().parse().ok();
+                identity.increment = self.identity_step.trim().parse().ok();
+                identity
+            }),
             computed_expression: trimmed(&self.computed_expression),
             is_computed_stored: self.is_computed_stored
                 && !self.computed_expression.trim().is_empty(),
+            collation: trimmed(&self.collation),
         }
     }
 
@@ -131,6 +155,11 @@ impl ColumnRow {
             _ => None,
         }
     }
+}
+
+/// A number of the identity as the form shows it ("" for none).
+fn number_text(value: Option<i128>) -> String {
+    value.map(|v| v.to_string()).unwrap_or_default()
 }
 
 fn strip_auto_increment(attributes: Option<&str>) -> Option<String> {
@@ -171,6 +200,8 @@ pub struct IndexRow {
     /// Why the index cannot be written back (a part the driver does not describe): it is shown
     /// read-only with this reason and left as it is.
     pub read_only_reason: Option<String>,
+    /// Marked for dropping (see [`ColumnRow::deleted`]).
+    pub deleted: bool,
 }
 
 /// One part of an index row: a column (or an expression kept as read) and how it is keyed.
@@ -207,6 +238,8 @@ pub struct ForeignKeyRow {
     pub match_kind: ForeignKeyMatch,
     /// (column of this table, referenced column)
     pub pairs: Vec<(ColumnRef, String)>,
+    /// Marked for dropping (see [`ColumnRow::deleted`]).
+    pub deleted: bool,
 }
 
 /// A CHECK or UNIQUE constraint of the design: read from the table (it remembers its name
@@ -218,6 +251,8 @@ pub struct ConstraintRow {
     pub is_unique: bool,
     /// The CHECK expression, or the UNIQUE columns separated by commas.
     pub body: String,
+    /// Marked for dropping (see [`ColumnRow::deleted`]).
+    pub deleted: bool,
 }
 
 impl ConstraintRow {
@@ -232,6 +267,7 @@ impl ConstraintRow {
             } else {
                 c.expression.clone()
             },
+            deleted: false,
         }
     }
 
@@ -264,12 +300,36 @@ impl ConstraintRow {
 }
 
 /// Which part of the design is shown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DesignerTab {
     #[default]
-    Structure,
+    Columns,
+    /// The primary key and the indexes.
+    Keys,
+    ForeignKeys,
+    /// CHECK and UNIQUE constraints.
     Constraints,
+    /// The table's comment, storage and options.
     Options,
+}
+
+/// One item of a list of the design, for deleting and undoing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesignItem {
+    Column(usize),
+    Index(usize),
+    ForeignKey(usize),
+    Constraint(usize),
+}
+
+/// How an item of the design differs from the table as read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mark {
+    #[default]
+    Unchanged,
+    New,
+    Modified,
+    Deleted,
 }
 
 /// The whole design and its rules.
@@ -306,6 +366,342 @@ pub struct TableDesign {
     /// Raised every time the script is written again, so its highlighting is laid out once
     /// per script rather than hashed every frame.
     pub revision: u64,
+    /// The column choices and accessible names of the index and foreign-key cards, built once
+    /// per `revision` rather than every frame.
+    labels: DesignLabels,
+}
+
+/// The catalogue node of the table `name` in `schema`: the one place the designer names a table.
+fn table_node(dialect: &dyn Dialect, schema: Option<&str>, name: &str) -> MetadataNode {
+    let mut node = MetadataNode::new(
+        name.to_string(),
+        name.to_string(),
+        gogosql_abstractions::MetadataNodeKind::Table,
+    );
+    node.schema_name = schema.map(str::to_string);
+    node.qualified_name = Some(dialect.qualified_name(schema, name));
+    node
+}
+
+/// One list of the designer as shown: per item, its mark, the text of its row and its
+/// accessible name (the text and its mark).
+#[derive(Debug, Clone, Default)]
+struct ListLabels {
+    marks: Vec<Mark>,
+    text: Vec<String>,
+    names: Vec<String>,
+}
+
+impl ListLabels {
+    fn push(&mut self, mark: Mark, text: String) {
+        let name = match mark {
+            Mark::Unchanged => text.clone(),
+            Mark::New => tf("Designer_RowNew", &[&text]),
+            Mark::Modified => tf("Designer_RowModified", &[&text]),
+            Mark::Deleted => tf("Designer_RowDeleted", &[&text]),
+        };
+        self.marks.push(mark);
+        self.text.push(text);
+        self.names.push(name);
+    }
+
+    fn mark(&self, i: usize) -> Mark {
+        self.marks.get(i).copied().unwrap_or_default()
+    }
+
+    fn text(&self, i: usize) -> &str {
+        self.text.get(i).map_or("", String::as_str)
+    }
+
+    fn name(&self, i: usize) -> &str {
+        self.names.get(i).map_or("", String::as_str)
+    }
+}
+
+/// What the designer shows that is derived from the design: the columns to choose from, their
+/// names, an accessible name per index part and key pair ("Column, part 2 of ix_t_1"), and the
+/// rows of every list with their change marks, the title and the count of changes. Built once
+/// per [`TableDesign::revision`] rather than every frame.
+#[derive(Debug, Clone, Default)]
+struct DesignLabels {
+    revision: Option<u64>,
+    choices: Vec<ColumnRef>,
+    names: Arc<Vec<(ColumnId, String)>>,
+    /// Per index, per part: the names of the column choice and of the order choice.
+    index_parts: Vec<Vec<[String; 2]>>,
+    /// Per foreign key, per pair: the names of the column choice and of the referenced column.
+    key_pairs: Vec<Vec<[String; 2]>>,
+    columns: ListLabels,
+    /// The primary key first, then the indexes.
+    keys: ListLabels,
+    foreign_keys: ListLabels,
+    constraints: ListLabels,
+    /// Per index: its INCLUDE columns, joined ("" for none).
+    includes: Vec<String>,
+    /// "schema.table", and the accessible name of the title ("Rename schema.table").
+    title: String,
+    rename: String,
+    /// How many items the changes touch, and the Apply and Changes captions saying it.
+    changes: usize,
+    apply: String,
+    changes_caption: String,
+}
+
+impl DesignLabels {
+    fn build(design: &TableDesign) -> Self {
+        let part = |field: &str, n: usize, of: &str| {
+            tf("Designer_PartField", &[&t(field), &n, &of.trim()])
+        };
+        let mut labels = Self {
+            revision: Some(design.revision),
+            choices: design.column_choices(),
+            names: Arc::new(
+                design
+                    .columns
+                    .iter()
+                    .map(|c| (c.id, c.name.trim().to_string()))
+                    .collect(),
+            ),
+            index_parts: design
+                .indexes
+                .iter()
+                .map(|i| {
+                    (1..=i.columns.len())
+                        .map(|n| {
+                            [
+                                part("Detail_Column", n, &i.name),
+                                part("Designer_SortOrder", n, &i.name),
+                            ]
+                        })
+                        .collect()
+                })
+                .collect(),
+            key_pairs: design
+                .foreign_keys
+                .iter()
+                .map(|f| {
+                    (1..=f.pairs.len())
+                        .map(|n| {
+                            [
+                                part("Detail_Column", n, &f.name),
+                                part("Designer_ReferencedColumn", n, &f.name),
+                            ]
+                        })
+                        .collect()
+                })
+                .collect(),
+            includes: design
+                .indexes
+                .iter()
+                .map(|i| i.included_columns.join(", "))
+                .collect(),
+            ..Default::default()
+        };
+        let existing = design.original.as_ref();
+        // A new table is all new: its rows carry no marks.
+        let mark = |deleted: bool, new: bool, modified: bool| match existing {
+            None => Mark::Unchanged,
+            Some(_) if deleted => Mark::Deleted,
+            Some(_) if new => Mark::New,
+            Some(_) if modified => Mark::Modified,
+            Some(_) => Mark::Unchanged,
+        };
+        for c in &design.columns {
+            let read = ColumnRow {
+                id: c.id,
+                deleted: c.deleted,
+                ..ColumnRow::from_definition(c.original.clone())
+            };
+            let new = c.original.original_name.is_none();
+            labels.columns.push(
+                mark(c.deleted, new, read != *c),
+                format!("{} {}", c.name.trim(), c.type_name.trim()),
+            );
+        }
+        let key: Vec<&str> = design
+            .key_order
+            .iter()
+            .map(|id| design.column_name(*id))
+            .collect();
+        let read_key: Vec<String> = existing
+            .map(|o| {
+                o.primary_key_columns()
+                    .into_iter()
+                    .map(|c| c.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let key_changed = key.len() != read_key.len()
+            || design.key_order.iter().zip(&read_key).any(|(id, name)| {
+                design
+                    .columns
+                    .iter()
+                    .find(|c| c.id == *id)
+                    .is_none_or(|c| c.original.original_name.as_deref() != Some(name))
+            });
+        labels.keys.push(
+            mark(false, read_key.is_empty() && !key.is_empty(), key_changed),
+            format!("{} ({})", t("Designer_PrimaryKey"), key.join(", ")),
+        );
+        for i in &design.indexes {
+            let written = design.index_definition(i);
+            let modified = existing
+                .and_then(|o| {
+                    o.indexes
+                        .iter()
+                        .find(|r| Some(&r.name) == i.original_name.as_ref())
+                })
+                .is_some_and(|read| {
+                    let mut written = written.clone();
+                    written.original_name = read.original_name.clone();
+                    written != *read
+                });
+            let kind = match i.kind {
+                IndexKind::Plain if i.is_unique => "UNIQUE ",
+                IndexKind::Plain => "",
+                _ => i.kind.keyword(),
+            };
+            let parts: Vec<String> = written
+                .columns
+                .iter()
+                .map(|c| {
+                    if c.is_descending {
+                        format!("{} DESC", c.name)
+                    } else {
+                        c.name.clone()
+                    }
+                })
+                .collect();
+            let space = if matches!(i.kind, IndexKind::Plain) {
+                ""
+            } else {
+                " "
+            };
+            labels.keys.push(
+                mark(i.deleted, i.original_name.is_none(), modified),
+                format!("{} · {kind}{space}({})", i.name.trim(), parts.join(", ")),
+            );
+        }
+        for f in &design.foreign_keys {
+            let written = design.foreign_key_definition(f);
+            let modified = existing
+                .and_then(|o| {
+                    o.foreign_keys
+                        .iter()
+                        .find(|r| Some(&r.name) == f.original_name.as_ref())
+                })
+                .is_some_and(|read| {
+                    let mut written = written.clone();
+                    written.original_name = read.original_name.clone();
+                    written != *read
+                });
+            let target = match &written.referenced_schema {
+                Some(schema) => format!("{schema}.{}", written.referenced_table),
+                None => written.referenced_table.clone(),
+            };
+            labels.foreign_keys.push(
+                mark(f.deleted, f.original_name.is_none(), modified),
+                tf(
+                    "Designer_ForeignKeySentence",
+                    &[
+                        &written.name,
+                        &written.columns.join(", "),
+                        &target,
+                        &written.referenced_columns.join(", "),
+                        &t(f.on_delete.key()),
+                    ],
+                ),
+            );
+        }
+        for c in &design.constraints {
+            let modified = existing
+                .and_then(|o| {
+                    o.constraints
+                        .iter()
+                        .find(|r| Some(&r.name) == c.original_name.as_ref())
+                })
+                .is_some_and(|read| {
+                    let read = ConstraintRow::from_definition(read);
+                    read.name.trim() != c.name.trim()
+                        || read.body.trim() != c.body.trim()
+                        || read.is_unique != c.is_unique
+                });
+            let kind = if c.is_unique { "UNIQUE" } else { "CHECK" };
+            labels.constraints.push(
+                mark(c.deleted, c.original_name.is_none(), modified),
+                format!("{} · {kind} ({})", c.name.trim(), c.body.trim()),
+            );
+        }
+        let schema = design.schema_name.trim();
+        labels.title = match (schema.is_empty(), design.table_name.trim()) {
+            (_, "") => t("Designer_NewTable").to_string(),
+            (true, name) => name.to_string(),
+            (false, name) => format!("{schema}.{name}"),
+        };
+        labels.rename = tf("Designer_RenameTable", &[&labels.title]);
+        labels.changes = match existing {
+            None => {
+                design.columns.len()
+                    + design.indexes.len()
+                    + design.foreign_keys.len()
+                    + design.constraints.len()
+            }
+            Some(original) => {
+                let marked = [
+                    &labels.columns,
+                    &labels.keys,
+                    &labels.foreign_keys,
+                    &labels.constraints,
+                ]
+                .iter()
+                .map(|l| l.marks.iter().filter(|m| **m != Mark::Unchanged).count())
+                .sum::<usize>();
+                marked
+                    + usize::from(design.table_name.trim() != original.name)
+                    + usize::from(design.comment.trim() != design.original_comment.trim())
+                    + usize::from(design.storage != original.storage)
+                    + design
+                        .options
+                        .iter()
+                        .filter(|(_, v)| !v.trim().is_empty())
+                        .count()
+            }
+        };
+        labels.apply = match labels.changes {
+            0 => t("Designer_Apply").to_string(),
+            1 => t("Designer_ApplyOne").to_string(),
+            n => tf("Designer_ApplyMany", &[&n]),
+        };
+        labels.changes_caption = tf("Designer_Changes", &[&labels.changes]);
+        labels
+    }
+
+    /// The name of field `field` of part `part` of item `item`, or `fallback` for a part added
+    /// this frame (the names are built again once the design is refreshed).
+    fn part<'a>(
+        parts: &'a [Vec<[String; 2]>],
+        item: usize,
+        part: usize,
+        field: usize,
+        fallback: &'a str,
+    ) -> &'a str {
+        parts
+            .get(item)
+            .and_then(|c| c.get(part))
+            .map_or(fallback, |p| p[field].as_str())
+    }
+
+    /// The text of a column choice in the combo boxes.
+    fn label(names: &[(ColumnId, String)], column: &ColumnRef) -> String {
+        match column {
+            ColumnRef::Column(id) => names
+                .iter()
+                .find(|(i, _)| i == id)
+                .map(|(_, n)| n.clone())
+                .unwrap_or_default(),
+            ColumnRef::Other(name) => name.clone(),
+        }
+    }
 }
 
 impl TableDesign {
@@ -361,6 +757,7 @@ impl TableDesign {
                     kind: i.kind,
                     parser: i.parser.clone(),
                     read_only_reason: i.read_only_reason.clone(),
+                    deleted: false,
                 })
                 .collect();
             design.foreign_keys = original
@@ -386,6 +783,7 @@ impl TableDesign {
                             )
                         })
                         .collect(),
+                    deleted: false,
                 })
                 .collect();
             design.constraints = original
@@ -397,6 +795,20 @@ impl TableDesign {
         }
         design.original = original;
         design
+    }
+
+    /// Takes the card labels out of the design (built again first when the design changed
+    /// since), so the cards can borrow the design mutably while reading them; give them back
+    /// with [`Self::put_labels`].
+    fn take_labels(&mut self) -> DesignLabels {
+        if self.labels.revision != Some(self.revision) {
+            self.labels = DesignLabels::build(self);
+        }
+        std::mem::take(&mut self.labels)
+    }
+
+    fn put_labels(&mut self, labels: DesignLabels) {
+        self.labels = labels;
     }
 
     pub fn is_existing(&self) -> bool {
@@ -438,11 +850,12 @@ impl TableDesign {
             .map_or("", |c| c.name.trim())
     }
 
-    /// The rows an index or a foreign key can choose from: every column with a name.
+    /// The rows an index or a foreign key can choose from: every column with a name that is
+    /// not being dropped.
     pub fn column_choices(&self) -> Vec<ColumnRef> {
         self.columns
             .iter()
-            .filter(|c| !c.name.trim().is_empty())
+            .filter(|c| !c.deleted && !c.name.trim().is_empty())
             .map(|c| ColumnRef::Column(c.id))
             .collect()
     }
@@ -511,6 +924,7 @@ impl TableDesign {
             kind: IndexKind::Plain,
             parser: None,
             read_only_reason: None,
+            deleted: false,
         });
     }
 
@@ -532,6 +946,7 @@ impl TableDesign {
             deferral: ForeignKeyDeferral::NotDeferrable,
             match_kind: ForeignKeyMatch::Simple,
             pairs: vec![(first, String::new())],
+            deleted: false,
         });
     }
 
@@ -554,6 +969,60 @@ impl TableDesign {
             f.pairs.retain(|(c, _)| *c != gone);
             before == 0 || !f.pairs.is_empty()
         });
+    }
+
+    /// Removes `item`: one the table does not have yet goes at once (a column with what names
+    /// it); one it has is marked, struck through, and dropped when the changes are applied.
+    pub fn delete(&mut self, item: DesignItem) {
+        match item {
+            DesignItem::Column(i) => match self.columns.get_mut(i) {
+                Some(c) if c.original.original_name.is_some() => c.deleted = true,
+                Some(_) => self.remove_column(i),
+                None => {}
+            },
+            DesignItem::Index(i) => match self.indexes.get_mut(i) {
+                Some(x) if x.original_name.is_some() => x.deleted = true,
+                Some(_) => {
+                    self.indexes.remove(i);
+                }
+                None => {}
+            },
+            DesignItem::ForeignKey(i) => match self.foreign_keys.get_mut(i) {
+                Some(f) if f.original_name.is_some() => f.deleted = true,
+                Some(_) => {
+                    self.foreign_keys.remove(i);
+                }
+                None => {}
+            },
+            DesignItem::Constraint(i) => match self.constraints.get_mut(i) {
+                Some(c) if c.original_name.is_some() => c.deleted = true,
+                Some(_) => {
+                    self.constraints.remove(i);
+                }
+                None => {}
+            },
+        }
+    }
+
+    /// Takes back the removal of `item` (see [`Self::delete`]).
+    pub fn undo_delete(&mut self, item: DesignItem) {
+        let flag = match item {
+            DesignItem::Column(i) => self.columns.get_mut(i).map(|c| &mut c.deleted),
+            DesignItem::Index(i) => self.indexes.get_mut(i).map(|x| &mut x.deleted),
+            DesignItem::ForeignKey(i) => self.foreign_keys.get_mut(i).map(|f| &mut f.deleted),
+            DesignItem::Constraint(i) => self.constraints.get_mut(i).map(|c| &mut c.deleted),
+        };
+        if let Some(flag) = flag {
+            *flag = false;
+        }
+    }
+
+    /// Moves the column at `from` to position `to` (drag and drop in the list).
+    pub fn move_column_to(&mut self, from: usize, to: usize) {
+        if from < self.columns.len() && to < self.columns.len() && from != to {
+            let row = self.columns.remove(from);
+            self.columns.insert(to, row);
+        }
     }
 
     pub fn move_column(&mut self, index: usize, up: bool) {
@@ -592,7 +1061,69 @@ impl TableDesign {
         }
     }
 
+    /// Whether `column` names a row being dropped: parts and pairs over it are left out.
+    fn is_dropped(&self, column: &ColumnRef) -> bool {
+        match column {
+            ColumnRef::Column(id) => self.columns.iter().any(|c| c.id == *id && c.deleted),
+            ColumnRef::Other(_) => false,
+        }
+    }
+
+    /// The index `row` writes, without the parts over dropped columns.
+    fn index_definition(&self, i: &IndexRow) -> IndexDefinition {
+        IndexDefinition {
+            included_columns: i.included_columns.clone(),
+            owner: i.owner.clone(),
+            name: i.name.trim().to_string(),
+            original_name: i.original_name.clone(),
+            is_unique: i.is_unique,
+            columns: i
+                .columns
+                .iter()
+                .filter(|part| part.expression.is_some() || !self.is_dropped(&part.column))
+                .map(|part| IndexColumn {
+                    name: match &part.expression {
+                        Some(expression) => expression.clone(),
+                        None => self.ref_name(&part.column).to_string(),
+                    },
+                    is_descending: part.descending,
+                    prefix_length: part.prefix_length,
+                    expression: part.expression.clone(),
+                })
+                .collect(),
+            kind: i.kind,
+            parser: i.parser.clone(),
+            read_only_reason: i.read_only_reason.clone(),
+        }
+    }
+
+    /// The foreign key `f` writes, without the pairs over dropped columns.
+    fn foreign_key_definition(&self, f: &ForeignKeyRow) -> ForeignKeyDefinition {
+        let pairs = || f.pairs.iter().filter(|(c, _)| !self.is_dropped(c));
+        ForeignKeyDefinition {
+            deferral: f.deferral,
+            match_kind: f.match_kind,
+            name: f.name.trim().to_string(),
+            original_name: f.original_name.clone(),
+            columns: pairs().map(|(c, _)| self.ref_name(c).to_string()).collect(),
+            referenced_schema: (!f.referenced_schema.trim().is_empty())
+                .then(|| f.referenced_schema.trim().to_string()),
+            referenced_table: f.referenced_table.trim().to_string(),
+            referenced_columns: pairs().map(|(_, r)| r.trim().to_string()).collect(),
+            on_delete: f.on_delete,
+            on_update: f.on_update,
+        }
+    }
+
+    /// The table the design describes. Rows marked for dropping are left out, and so are the
+    /// parts and pairs over dropped columns; an index or a foreign key left with none goes too.
     pub fn to_definition(&self) -> TableDefinition {
+        let key: Vec<ColumnId> = self
+            .key_order
+            .iter()
+            .copied()
+            .filter(|k| self.columns.iter().any(|c| c.id == *k && !c.deleted))
+            .collect();
         TableDefinition {
             storage: self.storage,
             triggers: Vec::new(),
@@ -603,96 +1134,58 @@ impl TableDesign {
             columns: self
                 .columns
                 .iter()
+                .filter(|c| !c.deleted)
                 .map(|c| {
-                    let ordinal = self
-                        .key_order
-                        .iter()
-                        .position(|k| *k == c.id)
-                        .map(|p| p as u32 + 1);
+                    let ordinal = key.iter().position(|k| *k == c.id).map(|p| p as u32 + 1);
                     c.to_definition(ordinal)
                 })
                 .collect(),
             indexes: self
                 .indexes
                 .iter()
-                .map(|i| IndexDefinition {
-                    included_columns: i.included_columns.clone(),
-                    owner: i.owner.clone(),
-                    name: i.name.trim().to_string(),
-                    original_name: i.original_name.clone(),
-                    is_unique: i.is_unique,
-                    columns: i
-                        .columns
-                        .iter()
-                        .map(|part| IndexColumn {
-                            name: match &part.expression {
-                                Some(expression) => expression.clone(),
-                                None => self.ref_name(&part.column).to_string(),
-                            },
-                            is_descending: part.descending,
-                            prefix_length: part.prefix_length,
-                            expression: part.expression.clone(),
-                        })
-                        .collect(),
-                    kind: i.kind,
-                    parser: i.parser.clone(),
-                    read_only_reason: i.read_only_reason.clone(),
-                })
+                .filter(|i| !i.deleted)
+                .map(|i| self.index_definition(i))
+                .filter(|d| !d.columns.is_empty())
                 .collect(),
             foreign_keys: self
                 .foreign_keys
                 .iter()
-                .map(|f| ForeignKeyDefinition {
-                    deferral: f.deferral,
-                    match_kind: f.match_kind,
-                    name: f.name.trim().to_string(),
-                    original_name: f.original_name.clone(),
-                    columns: f
-                        .pairs
-                        .iter()
-                        .map(|(c, _)| self.ref_name(c).to_string())
-                        .collect(),
-                    referenced_schema: (!f.referenced_schema.trim().is_empty())
-                        .then(|| f.referenced_schema.trim().to_string()),
-                    referenced_table: f.referenced_table.trim().to_string(),
-                    referenced_columns: f.pairs.iter().map(|(_, r)| r.trim().to_string()).collect(),
-                    on_delete: f.on_delete,
-                    on_update: f.on_update,
-                })
+                .filter(|f| !f.deleted)
+                .map(|f| self.foreign_key_definition(f))
+                .filter(|d| !d.columns.is_empty())
                 .collect(),
             constraints: self
                 .constraints
                 .iter()
-                .filter(|c| !c.name.trim().is_empty() || !c.body.trim().is_empty())
+                .filter(|c| !c.deleted && (!c.name.trim().is_empty() || !c.body.trim().is_empty()))
                 .map(ConstraintRow::to_definition)
                 .collect(),
         }
     }
 
     /// Names missing or used twice: the engine would refuse the script, so none is written.
-    pub fn name_problems(&self) -> Vec<String> {
+    /// Two names are the same under the engine's identifier `rules` (the rule [`Self::rebase`]
+    /// matches by), so quoted names differing only in case are two names where the engine keeps
+    /// case.
+    pub fn name_problems(&self, rules: IdentifierRules) -> Vec<String> {
         let mut problems = Vec::new();
         let mut check = |names: Vec<String>, missing: &str, duplicate: &str| {
             if names.iter().any(|n| n.is_empty()) {
                 problems.push(t(missing).to_string());
             }
-            let mut seen: Vec<String> = Vec::new();
-            let mut reported: Vec<String> = Vec::new();
-            for n in names.iter().filter(|n| !n.is_empty()) {
-                let lower = n.to_lowercase();
-                if seen.contains(&lower) {
-                    if !reported.contains(&lower) {
-                        problems.push(tf(duplicate, &[n]));
-                        reported.push(lower);
-                    }
-                } else {
-                    seen.push(lower);
+            let named: Vec<&String> = names.iter().filter(|n| !n.is_empty()).collect();
+            for (i, n) in named.iter().enumerate() {
+                let earlier = |m: &&String| rules.same(m, n);
+                // Reported once, at its second occurrence.
+                if named[..i].iter().filter(|m| earlier(m)).count() == 1 {
+                    problems.push(tf(duplicate, &[n]));
                 }
             }
         };
         check(
             self.columns
                 .iter()
+                .filter(|c| !c.deleted)
                 .map(|c| c.name.trim().to_string())
                 .collect(),
             "Designer_ColumnNameMissing",
@@ -701,6 +1194,7 @@ impl TableDesign {
         check(
             self.indexes
                 .iter()
+                .filter(|i| !i.deleted)
                 .map(|i| i.name.trim().to_string())
                 .collect(),
             "Designer_IndexNameMissing",
@@ -709,6 +1203,7 @@ impl TableDesign {
         check(
             self.foreign_keys
                 .iter()
+                .filter(|f| !f.deleted)
                 .map(|f| f.name.trim().to_string())
                 .collect(),
             "Designer_ForeignKeyNameMissing",
@@ -717,7 +1212,7 @@ impl TableDesign {
         check(
             self.constraints
                 .iter()
-                .filter(|c| !c.body.trim().is_empty() || !c.name.trim().is_empty())
+                .filter(|c| !c.deleted && (!c.body.trim().is_empty() || !c.name.trim().is_empty()))
                 .map(|c| c.name.trim().to_string())
                 .collect(),
             "Designer_ConstraintNameMissing",
@@ -730,7 +1225,7 @@ impl TableDesign {
     pub fn refresh(&mut self, dialect: &dyn Dialect) {
         self.revision = self.revision.wrapping_add(1);
         self.sync_key_order();
-        let problems = self.name_problems();
+        let problems = self.name_problems(dialect.identifier_rules());
         if !problems.is_empty() {
             self.script.clear();
             self.script_atomic = false;
@@ -765,16 +1260,21 @@ impl TableDesign {
     /// it stays right after a rename or after the table is created.
     pub fn target_node(&self, dialect: &dyn Dialect) -> MetadataNode {
         let schema = self.schema_name.trim();
-        let schema = (!schema.is_empty()).then_some(schema);
-        let name = self.table_name.trim();
-        let mut node = MetadataNode::new(
-            name.to_string(),
-            name.to_string(),
-            gogosql_abstractions::MetadataNodeKind::Table,
-        );
-        node.schema_name = schema.map(str::to_string);
-        node.qualified_name = Some(dialect.qualified_name(schema, name));
-        node
+        table_node(
+            dialect,
+            (!schema.is_empty()).then_some(schema),
+            self.table_name.trim(),
+        )
+    }
+
+    /// The catalogue node of the table as it was last read (none for a table not created yet).
+    pub fn read_node(&self, dialect: &dyn Dialect) -> Option<MetadataNode> {
+        let original = self.original.as_ref()?;
+        Some(table_node(
+            dialect,
+            original.schema_name.as_deref(),
+            &original.name,
+        ))
     }
 
     /// The statements of the comment and the Options tab, through the engine's administration
@@ -807,7 +1307,7 @@ impl TableDesign {
         for (kind, value) in &self.options {
             if !value.trim().is_empty() {
                 push(
-                    admin.set_table_option(dialect, &node, *kind, value),
+                    admin.set_table_option(dialect, &node, *kind, value.trim()),
                     crate::i18n::t(kind.label_key()),
                 );
             }
@@ -866,6 +1366,15 @@ impl TableDesign {
         for c in &mut self.constraints {
             relink(&mut c.original_name, &c.name, &names);
         }
+        // What was marked for dropping and is gone from the server now is done with.
+        self.columns
+            .retain(|c| !(c.deleted && c.original.original_name.is_none()));
+        self.indexes
+            .retain(|i| !(i.deleted && i.original_name.is_none()));
+        self.foreign_keys
+            .retain(|f| !(f.deleted && f.original_name.is_none()));
+        self.constraints
+            .retain(|c| !(c.deleted && c.original_name.is_none()));
         self.original = Some(table);
         self.refresh(dialect);
     }
@@ -878,47 +1387,6 @@ impl TableDesign {
     }
 }
 
-/// The grid header captions each field of a column row is named after.
-const FIELD_KEYS: [&str; 9] = [
-    "Query_Grid_Column",
-    "Designer_Type",
-    "Designer_Nullable",
-    "Designer_PrimaryKey",
-    "Designer_AutoIncrement",
-    "Designer_Default",
-    "Designer_Computed",
-    "Designer_Stored",
-    "Designer_Comment",
-];
-
-/// The accessible names of every field of the column grid ("Type of id"…), built when a
-/// column's name (or the language) changes rather than for every field of every frame.
-#[derive(Debug, Default)]
-pub struct FieldNames {
-    /// Per row: the column name the names were built for, and one name per [`FIELD_KEYS`].
-    rows: Vec<(String, [String; FIELD_KEYS.len()])>,
-}
-
-impl FieldNames {
-    /// Brings row `index` up to date with `name`.
-    fn sync(&mut self, index: usize, name: &str) {
-        if self.rows.len() <= index {
-            self.rows.resize_with(index + 1, Default::default);
-        }
-        let row = &mut self.rows[index];
-        if row.0 != name || row.1[0].is_empty() {
-            row.0 = name.to_string();
-            row.1 = FIELD_KEYS.map(|key| tf("Designer_ColumnField", &[&t(key), &name]));
-        }
-    }
-
-    /// The name of field `key` of row `index` (synced first).
-    fn get(&self, index: usize, key: &str) -> &str {
-        let at = FIELD_KEYS.iter().position(|k| *k == key).unwrap_or(0);
-        self.rows.get(index).map_or("", |r| r.1[at].as_str())
-    }
-}
-
 /// The designer document.
 pub struct TableDesignerDocument {
     id: DocumentId,
@@ -928,24 +1396,32 @@ pub struct TableDesignerDocument {
     loading: Option<Pending<Option<TableDefinition>>>,
     cannot_read: bool,
     message: Option<String>,
-    selected_column: Option<usize>,
     started: bool,
-    /// The engine's column types, read once: the dialect does not change under a document.
-    types: Vec<String>,
-    /// The highlighted script, laid out once per script revision, theme and wrap width.
-    script_galley: Option<((u64, bool, u32), Arc<egui::Galley>)>,
-    /// The column grid's accessible names.
-    field_names: FieldNames,
-    /// The type a new column starts with, and the table options the engine has: both fixed
-    /// for the session, read once.
-    text_type: String,
-    option_kinds: Vec<gogosql_data::admin::TableOptionKind>,
-    /// Raised by the Apply dialog once the script ran; the designer then reads the table again.
-    applied: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// The user's design while the table is read again after an apply that stopped partway:
-    /// once read, the design is diffed against what the server has now ([`TableDesign::rebase`]).
-    rebasing: Option<TableDesign>,
-    tab: DesignerTab,
+    /// What the engine offers the designer, read once: it does not change under a document.
+    context: DesignerContext,
+    /// The tabs, selections and forms of the screen.
+    view: DesignerView,
+    /// The Apply dialog still open for this design: how it ended, and the design revision whose
+    /// script it holds. While it is open Apply is disabled, so one script is never run twice.
+    apply_run: Option<(RunSignal, u64)>,
+    /// The user's design while the table is read again, and why: once read, the design is
+    /// diffed against what the server has now ([`TableDesign::rebase`]).
+    rebasing: Option<(TableDesign, Reread)>,
+    /// The columns of a table a foreign key points at, being read in the background.
+    referenced: Option<(ReferencedTable, Pending<Vec<String>>)>,
+    /// The engine's collations for the Collation field, being read in the background (once:
+    /// the session keeps them).
+    collations: Option<Pending<Arc<Vec<String>>>>,
+    collations_asked: bool,
+}
+
+/// Why the table is read again under a design that is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reread {
+    /// The script stopped partway and what ran stayed.
+    Partial,
+    /// The script ran, but the design was edited while the dialog was open: the edits are kept.
+    EditedDuringApply,
 }
 
 /// The document action the Apply dialog sends back when the script stopped on an error after
@@ -960,27 +1436,22 @@ impl TableDesignerDocument {
         node: MetadataNode,
         tab: DesignerTab,
     ) -> Self {
-        let types = Self::column_types(&session);
-        let text_type = Self::text_type(&session);
-        let option_kinds = session.provider().admin().table_option_kinds();
         Self {
             id,
+            context: DesignerContext::of(&session),
             session,
             node: Some(node),
             design: None,
             loading: None,
             cannot_read: false,
             message: None,
-            selected_column: None,
             started: false,
-            types,
-            script_galley: None,
-            field_names: FieldNames::default(),
-            text_type,
-            option_kinds,
-            applied: Default::default(),
+            view: DesignerView::new(id, tab),
+            apply_run: None,
             rebasing: None,
-            tab,
+            referenced: None,
+            collations: None,
+            collations_asked: false,
         }
     }
 
@@ -997,50 +1468,28 @@ impl TableDesignerDocument {
         design.columns[first].is_primary_key = true;
         design.columns[first].is_nullable = false;
         design.refresh(dialect.as_ref());
-        let types = Self::column_types(&session);
-        let text_type = Self::text_type(&session);
-        let option_kinds = session.provider().admin().table_option_kinds();
         Self {
             id,
+            context: DesignerContext::of(&session),
             session,
             node: None,
             design: Some(design),
             loading: None,
             cannot_read: false,
             message: None,
-            selected_column: Some(0),
             started: true,
-            types,
-            script_galley: None,
-            field_names: FieldNames::default(),
-            text_type,
-            option_kinds,
-            applied: Default::default(),
+            view: DesignerView::new(id, DesignerTab::Columns),
+            apply_run: None,
             rebasing: None,
-            tab: DesignerTab::Structure,
+            referenced: None,
+            collations: None,
+            collations_asked: false,
         }
     }
 
     /// The script the design writes now (empty while the table is read).
     pub fn script(&self) -> &str {
         self.design.as_ref().map_or("", |d| d.script.as_str())
-    }
-
-    fn text_type(session: &Session) -> String {
-        let dialect = session.dialect();
-        dialect
-            .ddl()
-            .suggest_type_name(dialect.as_ref(), InferredColumnType::Text)
-    }
-
-    fn column_types(session: &Session) -> Vec<String> {
-        session
-            .dialect()
-            .ddl()
-            .column_types()
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
     }
 
     fn start(&mut self, state: &AppState) {
@@ -1071,45 +1520,141 @@ impl TableDesignerDocument {
         }));
     }
 
-    /// The script stopped partway and what ran stayed: the table is read again (under the
-    /// name the design gives it, or the one it had if the rename did not run) and the design
-    /// kept, diffed against it, so the next Apply runs only what is left.
-    fn reread_after_partial_apply(&mut self, state: &mut AppState) {
+    /// Reads, in the background, the columns of the table a foreign key points at, so its
+    /// referenced-column choices list them; a read of another table still running is cancelled.
+    fn read_referenced(&mut self, state: &AppState, table: ReferencedTable) {
+        if let Some((previous, pending)) = self.referenced.take() {
+            pending.cancel();
+            self.view.forget_referenced(&previous);
+        }
+        let session = self.session.clone();
+        let dialect = session.dialect();
+        let node = table_node(
+            dialect.as_ref(),
+            (!table.0.is_empty()).then_some(table.0.as_str()),
+            &table.1,
+        );
+        let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
+            .category(BackgroundTaskCategory::Metadata)
+            .owner(session.id().to_string());
+        let pending = state.spawn(descriptor, move |_, cancel| {
+            cancel.check()?;
+            Ok(session
+                .table_definition(&node)?
+                .map(|d| d.columns.into_iter().map(|c| c.name).collect())
+                .unwrap_or_default())
+        });
+        self.referenced = Some((table, pending));
+    }
+
+    /// Reads the engine's collations for the Collation field, where the engine has one.
+    fn read_collations(&mut self, state: &AppState) {
+        if !self.session.dialect().ddl().supports_column_collation() {
+            return;
+        }
+        let session = self.session.clone();
+        let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
+            .category(BackgroundTaskCategory::Metadata)
+            .owner(session.id().to_string());
+        self.collations =
+            Some(state.spawn(descriptor, move |_, cancel| session.collations(cancel)));
+    }
+
+    fn poll_collations(&mut self) {
+        // An unreadable list offers no choices: a collation is still typed by hand.
+        if let Some(Ok(collations)) = take_finished(&mut self.collations) {
+            self.view.set_collations(collations);
+        }
+    }
+
+    fn poll_referenced(&mut self, state: &AppState) {
+        if let Some(table) = self.view.take_wanted_referenced() {
+            self.read_referenced(state, table);
+        }
+        let Some(result) = self.referenced.as_ref().and_then(|(_, p)| p.poll()) else {
+            return;
+        };
+        let Some((table, _)) = self.referenced.take() else {
+            return;
+        };
+        match result {
+            Ok(columns) => self.view.set_referenced_columns(table, columns),
+            // An unreadable table offers no choices: the column is still typed by hand.
+            Err(_) => self.view.set_referenced_columns(table, Vec::new()),
+        }
+    }
+
+    /// The table is read again and the design kept, diffed against it ([`Reread`]): under the
+    /// name the design gives it, or the one it had if a rename did not run, or the node shown.
+    /// The node moves only once the table is read, to the one that was found.
+    fn reread_keeping(&mut self, state: &mut AppState, why: Reread) {
         let Some(design) = self.design.take() else {
             return;
         };
         self.session.invalidate(None);
         let dialect = self.session.dialect();
         let mut nodes = vec![design.target_node(dialect.as_ref())];
-        if let Some(original) = &design.original {
-            let schema = original.schema_name.as_deref();
-            let mut node = MetadataNode::new(
-                original.name.clone(),
-                original.name.clone(),
-                gogosql_abstractions::MetadataNodeKind::Table,
-            );
-            node.schema_name = schema.map(str::to_string);
-            node.qualified_name = Some(dialect.qualified_name(schema, &original.name));
-            nodes.push(node);
-        }
+        nodes.extend(design.read_node(dialect.as_ref()));
         nodes.extend(self.node.clone());
-        self.node = nodes.first().cloned();
-        self.rebasing = Some(design);
+        self.rebasing = Some((design, why));
         self.read(state, nodes);
+    }
+
+    /// Follows the Apply dialog: once its script ran, the table is read again under the name
+    /// the design now gives it (a rename or a new table), so the designer shows what the server
+    /// has and further edits diff against it. Edits made while the dialog was open are kept and
+    /// diffed against the table read. A partial run arrives as [`REREAD`] instead.
+    fn poll_apply(&mut self, state: &mut AppState) {
+        let Some((signal, revision)) = &self.apply_run else {
+            return;
+        };
+        let revision = *revision;
+        match signal.get() {
+            RunState::Pending => return,
+            RunState::Succeeded => {}
+            RunState::NotRun | RunState::Failed => {
+                self.apply_run = None;
+                return;
+            }
+        }
+        self.apply_run = None;
+        match &self.design {
+            Some(design) if design.revision != revision => {
+                self.reread_keeping(state, Reread::EditedDuringApply);
+            }
+            Some(design) => {
+                self.node = Some(design.target_node(self.session.dialect().as_ref()));
+                self.design = None;
+                self.cannot_read = false;
+                self.start(state);
+            }
+            None => {}
+        }
+    }
+
+    /// Whether an Apply dialog of this design is still open.
+    fn applying(&self) -> bool {
+        self.apply_run
+            .as_ref()
+            .is_some_and(|(s, _)| s.get() == RunState::Pending)
+    }
+
+    fn script_title(design: &TableDesign) -> String {
+        let name = if design.table_name.trim().is_empty() {
+            t("Designer_NewTable").to_string()
+        } else {
+            design.table_name.trim().to_string()
+        };
+        tf("Editor_ScriptTitle", &[&name])
     }
 
     fn open_script(&mut self, state: &mut AppState) {
         let Some(design) = &self.design else { return };
         if !design.script.trim().is_empty() {
-            let name = if design.table_name.trim().is_empty() {
-                t("Designer_NewTable").to_string()
-            } else {
-                design.table_name.trim().to_string()
-            };
             state.send(AppCommand::NewQuery(EditorRequest {
                 session: Some(self.session.clone()),
                 sql: Some(design.script.clone()),
-                title: Some(tf("Editor_ScriptTitle", &[&name])),
+                title: Some(Self::script_title(design)),
                 run: false,
                 path: None,
             }));
@@ -1126,651 +1671,78 @@ impl TableDesignerDocument {
         });
     }
 
-    /// The column grid. A rename needs no follow-up: the key, the indexes and the foreign keys
-    /// hold row ids, so they show and write the new name at once.
-    pub fn columns_ui(
-        design: &mut TableDesign,
-        ui: &mut Ui,
-        types: &[String],
-        ddl: &dyn DdlGenerator,
-        selected: &mut Option<usize>,
-        names: &mut FieldNames,
-    ) -> bool {
-        let p = Palette::of(ui.ctx());
-        let mut changed = false;
-        let mut remove = None;
-        let mut moved = None;
-        egui::Grid::new("designer_columns")
-            // Eight captions and the buttons' cell (Stored sits inside the Computed cell).
-            .num_columns(9)
-            .striped(true)
-            .spacing([8.0, 4.0])
-            .show(ui, |ui| {
-                let header = |ui: &mut Ui, text: String| {
-                    ui.label(RichText::new(text).size(12.0).color(p.muted));
-                };
-                header(ui, t("Query_Grid_Column").to_string());
-                header(ui, t("Designer_Type").to_string());
-                header(ui, t("Designer_Nullable").to_string());
-                header(ui, t("Designer_PrimaryKey").to_string());
-                header(ui, t("Designer_AutoIncrement").to_string());
-                header(ui, t("Designer_Default").to_string());
-                header(ui, t("Designer_Computed").to_string());
-                header(ui, t("Designer_Comment").to_string());
-                header(ui, String::new());
-                ui.end_row();
-                let count = design.columns.len();
-                for (index, column) in design.columns.iter_mut().enumerate() {
-                    // The captions are the grid header, so each field is named after its
-                    // header and the column's name for a screen reader.
-                    names.sync(index, &column.name);
-                    let r = widgets::name_field(
-                        ui.add_sized([140.0, 24.0], egui::TextEdit::singleline(&mut column.name)),
-                        names.get(index, "Query_Grid_Column"),
-                    );
-                    if r.gained_focus() {
-                        *selected = Some(index);
-                    }
-                    changed |= r.changed();
-                    changed |= widgets::editable_combo(
-                        ui,
-                        ("designer_type", index),
-                        names.get(index, "Designer_Type"),
-                        &mut column.type_name,
-                        types,
-                        150.0,
-                    );
-                    ui.add_enabled_ui(!column.is_primary_key, |ui| {
-                        changed |= widgets::name_checkbox(
-                            ui,
-                            &mut column.is_nullable,
-                            names.get(index, "Designer_Nullable"),
-                        )
-                        .changed();
-                    });
-                    changed |= widgets::name_checkbox(
-                        ui,
-                        &mut column.is_primary_key,
-                        names.get(index, "Designer_PrimaryKey"),
-                    )
-                    .changed();
-                    ui.horizontal(|ui| {
-                        changed |= widgets::name_checkbox(
-                            ui,
-                            &mut column.is_auto_increment,
-                            names.get(index, "Designer_AutoIncrement"),
-                        )
-                        .changed();
-                        if let Some(problem) = column.auto_increment_problem(ddl) {
-                            ui.label(RichText::new(icons::WARNING).color(p.warning))
-                                .on_hover_text(problem);
-                        }
-                    });
-                    changed |= widgets::name_field(
-                        ui.add_sized(
-                            [100.0, 24.0],
-                            egui::TextEdit::singleline(&mut column.default_expression)
-                                .code_editor(),
-                        ),
-                        names.get(index, "Designer_Default"),
-                    )
-                    .changed();
-                    ui.horizontal(|ui| {
-                        changed |= widgets::name_field(
-                            ui.add_sized(
-                                [110.0, 24.0],
-                                egui::TextEdit::singleline(&mut column.computed_expression)
-                                    .code_editor()
-                                    .hint_text(t("Designer_ComputedHint")),
-                            ),
-                            names.get(index, "Designer_Computed"),
-                        )
-                        .changed();
-                        ui.add_enabled_ui(!column.computed_expression.trim().is_empty(), |ui| {
-                            changed |= widgets::name_checkbox(
-                                ui,
-                                &mut column.is_computed_stored,
-                                names.get(index, "Designer_Stored"),
-                            )
-                            .on_hover_text(t("Designer_Stored"))
-                            .changed();
-                        });
-                    });
-                    changed |= widgets::name_field(
-                        ui.add_sized(
-                            [140.0, 24.0],
-                            egui::TextEdit::singleline(&mut column.comment),
-                        ),
-                        names.get(index, "Designer_Comment"),
-                    )
-                    .changed();
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                IconButton::new(icons::ARROW_UP, t("Designer_MoveUp"))
-                                    .enabled(index > 0),
-                            )
-                            .clicked()
-                        {
-                            moved = Some((index, true));
-                        }
-                        if ui
-                            .add(
-                                IconButton::new(icons::ARROW_DOWN, t("Designer_MoveDown"))
-                                    .enabled(index + 1 < count),
-                            )
-                            .clicked()
-                        {
-                            moved = Some((index, false));
-                        }
-                        if ui
-                            .add(
-                                IconButton::new(icons::DELETE, t("Designer_RemoveThisColumn"))
-                                    .danger(),
-                            )
-                            .clicked()
-                        {
-                            remove = Some(index);
-                        }
-                    });
-                    ui.end_row();
-                }
-            });
-        if let Some((index, up)) = moved {
-            design.move_column(index, up);
-            changed = true;
+    /// Queues the Apply dialog over the design's script (it asks before running on a
+    /// production connection, and rolls back where the script is atomic).
+    fn apply(&mut self, state: &mut AppState) {
+        if self.applying() {
+            return;
         }
-        if let Some(index) = remove {
-            design.remove_column(index);
-            changed = true;
-        }
-        changed
-    }
-
-    /// The Constraints tab. `unread_reason`: why the table's existing CHECK constraints are not
-    /// listed (the engine's catalogue cannot report them), shown under the hint for a table
-    /// that exists.
-    pub fn constraints_ui(
-        design: &mut TableDesign,
-        ui: &mut Ui,
-        unread_reason: Option<&str>,
-    ) -> bool {
-        let p = Palette::of(ui.ctx());
-        let mut changed = false;
-        widgets::hint(ui, t("Designer_Constraints_Hint"));
-        if let Some(reason) = unread_reason.filter(|_| design.is_existing()) {
-            ui.label(RichText::new(t(reason)).size(12.0).color(p.warning));
-        }
-        ui.horizontal(|ui| {
-            if widgets::button(ui, Some(icons::PLUS), t("Designer_AddCheck")).clicked() {
-                design.add_constraint(false);
-                changed = true;
-            }
-            if widgets::button(ui, Some(icons::PLUS), t("Designer_AddUnique")).clicked() {
-                design.add_constraint(true);
-                changed = true;
-            }
-        });
-        ui.add_space(6.0);
-        let mut removed = None;
-        egui::Grid::new("designer_constraints")
-            .num_columns(4)
-            .spacing([8.0, 6.0])
-            .striped(true)
-            .show(ui, |ui| {
-                ui.label(RichText::new(t("Designer_Constraint_Kind")).color(p.muted));
-                ui.label(RichText::new(t("Designer_Constraint_Name")).color(p.muted));
-                ui.label(RichText::new(t("Designer_Constraint_Body")).color(p.muted));
-                ui.label("");
-                ui.end_row();
-                for (index, row) in design.constraints.iter_mut().enumerate() {
-                    let kind = if row.is_unique { "UNIQUE" } else { "CHECK" };
-                    ui.label(RichText::new(kind).monospace());
-                    changed |= widgets::name_field(
-                        ui.add(egui::TextEdit::singleline(&mut row.name).desired_width(180.0)),
-                        t("Designer_Constraint_Name"),
-                    )
-                    .changed();
-                    let hint = if row.is_unique {
-                        t("Designer_UniqueColumnsHint")
-                    } else {
-                        t("Designer_CheckHint")
-                    };
-                    changed |= widgets::name_field(
-                        ui.add(
-                            egui::TextEdit::singleline(&mut row.body)
-                                .hint_text(hint)
-                                .desired_width(360.0),
-                        ),
-                        t("Designer_Constraint_Body"),
-                    )
-                    .changed();
-                    if ui
-                        .add(IconButton::new(icons::CLOSE, t("Query_RemoveRow")).color(p.muted))
-                        .clicked()
-                    {
-                        removed = Some(index);
-                    }
-                    ui.end_row();
-                }
-            });
-        if let Some(index) = removed {
-            design.constraints.remove(index);
-            changed = true;
-        }
-        changed
-    }
-
-    pub fn options_ui(
-        design: &mut TableDesign,
-        ui: &mut Ui,
-        kinds: &[gogosql_data::admin::TableOptionKind],
-        ddl: &dyn DdlGenerator,
-    ) -> bool {
-        let mut changed = false;
-        // Storage: offered where the engine has it, shown disabled with the reason elsewhere.
-        let unsupported = ddl.table_storage_unsupported();
-        ui.add_enabled_ui(unsupported.is_none(), |ui| {
-            ui.horizontal(|ui| {
-                changed |= ui
-                    .checkbox(
-                        &mut design.storage.without_rowid,
-                        t("Designer_WithoutRowid"),
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut design.storage.strict, t("Designer_Strict"))
-                    .changed();
-            });
-        });
-        if let Some(reason) = unsupported {
-            widgets::hint(ui, t(reason));
-        }
-        widgets::field(ui, t("Designer_TableComment"), None, |ui| {
-            changed |= widgets::name_field(
-                ui.add(
-                    egui::TextEdit::multiline(&mut design.comment)
-                        .desired_rows(2)
-                        .desired_width(480.0),
-                ),
-                t("Designer_TableComment"),
+        let Some(design) = &self.design else { return };
+        let signal = RunSignal::default();
+        self.apply_run = Some((signal.clone(), design.revision));
+        state.send(
+            ApplySql::new(
+                self.session.clone(),
+                Self::script_title(design),
+                design.script.clone(),
             )
-            .changed();
-        });
-        if kinds.is_empty() {
-            widgets::hint(ui, t("Designer_NoTableOptions"));
-        }
-        for kind in kinds {
-            if !design.options.iter().any(|(k, _)| k == kind) {
-                design.options.push((*kind, String::new()));
+            .rollback_on_error(design.script_atomic)
+            .report_to(signal)
+            .on_partial(vec![AppCommand::DocumentAction {
+                id: self.id,
+                action: REREAD,
+            }])
+            .boxed(),
+        );
+    }
+
+    /// Takes the table read in the background, when it arrived.
+    fn take_read(&mut self, state: &mut AppState) {
+        let Some(result) = take_finished(&mut self.loading) else {
+            return;
+        };
+        match result {
+            Ok(Some(definition)) if self.rebasing.is_some() => {
+                if let Some((mut design, why)) = self.rebasing.take() {
+                    let dialect = self.session.dialect();
+                    design.rebase(definition, dialect.as_ref());
+                    // The tab names the table that was found, renamed or not.
+                    self.node = design.read_node(dialect.as_ref()).or(self.node.take());
+                    self.message =
+                        (why == Reread::Partial).then(|| t("Designer_PartlyApplied").to_string());
+                    self.design = Some(design);
+                }
             }
-            if let Some((_, value)) = design.options.iter_mut().find(|(k, _)| k == kind) {
-                widgets::field(ui, t(kind.label_key()), None, |ui| {
-                    changed |= widgets::name_field(
-                        ui.add(
-                            egui::TextEdit::singleline(value)
-                                .hint_text(t("Designer_OptionUnchanged"))
-                                .desired_width(240.0),
-                        ),
-                        t(kind.label_key()),
-                    )
-                    .changed();
-                });
+            Ok(Some(definition)) => {
+                let dialect = self.session.dialect();
+                let mut design = TableDesign::new(Some(definition), None);
+                design.engine = Some(gogosql_data::admin::Engine::of(
+                    &self.session.provider().id(),
+                ));
+                design.refresh(dialect.as_ref());
+                self.design = Some(design);
+            }
+            // The table could not be read again: the design stays as it was, and says that
+            // its script may repeat what already ran.
+            Err(error) if self.rebasing.is_some() => {
+                if !error.is_cancelled() {
+                    state.report(&error, "Error_MetadataLoadFailed");
+                }
+                self.design = self.rebasing.take().map(|(d, _)| d);
+                self.message = Some(t("Designer_RereadFailed").to_string());
+            }
+            Ok(None) if self.rebasing.is_some() => {
+                self.design = self.rebasing.take().map(|(d, _)| d);
+                self.message = Some(t("Designer_RereadFailed").to_string());
+            }
+            Ok(None) => self.cannot_read = true,
+            Err(error) => {
+                self.cannot_read = true;
+                if !error.is_cancelled() {
+                    state.report(&error, "Error_MetadataLoadFailed");
+                }
             }
         }
-        changed
-    }
-
-    fn key_order_ui(design: &mut TableDesign, ui: &mut Ui) -> bool {
-        let p = Palette::of(ui.ctx());
-        if design.key_order.len() < 2 {
-            return false;
-        }
-        let mut moved = None;
-        ui.label(RichText::new(t("Designer_KeyOrder")).family(theme::semibold_family()));
-        widgets::hint(ui, t("Designer_KeyOrderHint"));
-        let count = design.key_order.len();
-        for (index, id) in design.key_order.iter().enumerate() {
-            let name = design.column_name(*id);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{}.", index + 1)).color(p.muted));
-                ui.label(format!("{}  {name}", icons::KEY));
-                if ui
-                    .add(IconButton::new(icons::ARROW_UP, t("Designer_MoveUp")).enabled(index > 0))
-                    .clicked()
-                {
-                    moved = Some((index, true));
-                }
-                if ui
-                    .add(
-                        IconButton::new(icons::ARROW_DOWN, t("Designer_MoveDown"))
-                            .enabled(index + 1 < count),
-                    )
-                    .clicked()
-                {
-                    moved = Some((index, false));
-                }
-            });
-        }
-        if let Some((index, up)) = moved {
-            design.move_key(index, up);
-            return true;
-        }
-        false
-    }
-
-    pub fn indexes_ui(design: &mut TableDesign, ui: &mut Ui) -> bool {
-        let p = Palette::of(ui.ctx());
-        let choices = design.column_choices();
-        let first = design.first_column();
-        // The rows' current names, for the combo boxes (an index cannot borrow the design).
-        let label = column_labels(design);
-        let mut changed = false;
-        let mut remove = None;
-        if design.indexes.is_empty() {
-            ui.label(RichText::new(t("Designer_NoIndexes")).color(p.muted));
-        }
-        for (index, row) in design.indexes.iter_mut().enumerate() {
-            widgets::card_frame(p).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                // An index that cannot be written back is shown as read, with the reason; only
-                // removing it stays possible.
-                if let Some(reason) = &row.read_only_reason {
-                    ui.label(RichText::new(tf(reason, &[&row.name])).color(p.muted));
-                }
-                let locked = row.read_only_reason.is_some();
-                ui.horizontal(|ui| {
-                    ui.label(t("Designer_IndexName"));
-                    changed |= widgets::name_field(
-                        ui.add_enabled(
-                            !locked,
-                            egui::TextEdit::singleline(&mut row.name).desired_width(200.0),
-                        ),
-                        t("Designer_IndexName"),
-                    )
-                    .changed();
-                    if row.kind == IndexKind::Plain {
-                        changed |= ui
-                            .add_enabled(
-                                !locked,
-                                egui::Checkbox::new(&mut row.is_unique, t("Designer_Unique")),
-                            )
-                            .changed();
-                    } else {
-                        // FULLTEXT / SPATIAL: SQL keywords, kept as read.
-                        ui.label(RichText::new(row.kind.keyword()).strong());
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(IconButton::new(icons::DELETE, t("Designer_RemoveIndex")).danger())
-                            .clicked()
-                        {
-                            remove = Some(index);
-                        }
-                    });
-                });
-                let mut remove_column = None;
-                let mut moved = None;
-                let count = row.columns.len();
-                for (ci, part) in row.columns.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.add_enabled_ui(!locked, |ui| {
-                            ui.add_space(16.0);
-                            match &part.expression {
-                                Some(expression) => {
-                                    ui.label(RichText::new(format!("({expression})")).monospace());
-                                }
-                                None => {
-                                    changed |= widgets::combo(
-                                        ui,
-                                        ("ix_col", index, ci),
-                                        t("Detail_Column"),
-                                        &mut part.column,
-                                        &choices,
-                                        180.0,
-                                        &label,
-                                    );
-                                }
-                            }
-                            if let Some(length) = part.prefix_length {
-                                ui.label(format!("({length})"));
-                            }
-                            changed |= ui
-                                .checkbox(&mut part.descending, t("Designer_Descending"))
-                                .changed();
-                            if ui
-                                .add(
-                                    IconButton::new(icons::ARROW_UP, t("Designer_MoveUp"))
-                                        .enabled(ci > 0),
-                                )
-                                .clicked()
-                            {
-                                moved = Some((ci, ci - 1));
-                            }
-                            if ui
-                                .add(
-                                    IconButton::new(icons::ARROW_DOWN, t("Designer_MoveDown"))
-                                        .enabled(ci + 1 < count),
-                                )
-                                .clicked()
-                            {
-                                moved = Some((ci, ci + 1));
-                            }
-                            if ui
-                                .add(IconButton::new(icons::CLOSE, t("Designer_RemoveColumn")))
-                                .clicked()
-                            {
-                                remove_column = Some(ci);
-                            }
-                        });
-                    });
-                }
-                // The order of an index is part of it: (a, b) and (b, a) serve different queries.
-                if let Some((a, b)) = moved {
-                    row.columns.swap(a, b);
-                    changed = true;
-                }
-                if let Some(ci) = remove_column {
-                    row.columns.remove(ci);
-                    changed = true;
-                }
-                if !locked
-                    && ui
-                        .small_button(format!("{}  {}", icons::PLUS, t("Designer_AddIndexColumn")))
-                        .clicked()
-                {
-                    row.columns.push(IndexPart::column(first.clone()));
-                    changed = true;
-                }
-            });
-            ui.add_space(4.0);
-        }
-        if let Some(index) = remove {
-            design.indexes.remove(index);
-            changed = true;
-        }
-        changed
-    }
-
-    pub fn foreign_keys_ui(design: &mut TableDesign, ui: &mut Ui, ddl: &dyn DdlGenerator) -> bool {
-        let deferral_unsupported = ddl.foreign_key_deferral_unsupported();
-        let matches = ddl.foreign_key_matches();
-        // An engine with a single kind has no MATCH clause: the combo is disabled with the reason.
-        let match_unsupported = (matches.len() <= 1).then_some("Designer_MatchUnsupported");
-        let p = Palette::of(ui.ctx());
-        let choices = design.column_choices();
-        let first = design.first_column();
-        let label = column_labels(design);
-        let mut changed = false;
-        let mut remove = None;
-        if design.foreign_keys.is_empty() {
-            ui.label(RichText::new(t("Designer_NoForeignKeys")).color(p.muted));
-        }
-        for (index, key) in design.foreign_keys.iter_mut().enumerate() {
-            widgets::card_frame(p).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(t("Designer_ForeignKeyName"));
-                    changed |= widgets::name_field(
-                        ui.add(egui::TextEdit::singleline(&mut key.name).desired_width(180.0)),
-                        t("Designer_ForeignKeyName"),
-                    )
-                    .changed();
-                    ui.label(t("Designer_ReferencedTable"));
-                    changed |= widgets::name_field(
-                        ui.add(
-                            egui::TextEdit::singleline(&mut key.referenced_schema)
-                                .hint_text(t("Designer_Schema"))
-                                .desired_width(90.0),
-                        ),
-                        t("Designer_Schema"),
-                    )
-                    .changed();
-                    ui.label(".");
-                    changed |= widgets::name_field(
-                        ui.add(
-                            egui::TextEdit::singleline(&mut key.referenced_table)
-                                .desired_width(140.0),
-                        ),
-                        t("Designer_ReferencedTable"),
-                    )
-                    .changed();
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                IconButton::new(icons::DELETE, t("Designer_RemoveForeignKey"))
-                                    .danger(),
-                            )
-                            .clicked()
-                        {
-                            remove = Some(index);
-                        }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    ui.label(t("Designer_OnDelete"));
-                    changed |= widgets::combo(
-                        ui,
-                        ("fk_del", index),
-                        t("Designer_OnDelete"),
-                        &mut key.on_delete,
-                        &ForeignKeyAction::ALL,
-                        150.0,
-                        |a| t(a.key()).to_string(),
-                    );
-                    ui.label(t("Designer_OnUpdate"));
-                    changed |= widgets::combo(
-                        ui,
-                        ("fk_upd", index),
-                        t("Designer_OnUpdate"),
-                        &mut key.on_update,
-                        &ForeignKeyAction::ALL,
-                        150.0,
-                        |a| t(a.key()).to_string(),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(deferral_unsupported.is_none(), |ui| {
-                        ui.label(t("Designer_Deferral"));
-                        changed |= widgets::combo(
-                            ui,
-                            ("fk_defer", index),
-                            t("Designer_Deferral"),
-                            &mut key.deferral,
-                            &ForeignKeyDeferral::ALL,
-                            200.0,
-                            |d| t(d.key()).to_string(),
-                        );
-                    })
-                    .response
-                    .on_disabled_hover_text(deferral_unsupported.map(t).unwrap_or_default());
-                    ui.add_enabled_ui(match_unsupported.is_none(), |ui| {
-                        ui.label(t("Designer_Match"));
-                        changed |= widgets::combo(
-                            ui,
-                            ("fk_match", index),
-                            t("Designer_Match"),
-                            &mut key.match_kind,
-                            matches,
-                            120.0,
-                            |m| t(m.key()).to_string(),
-                        );
-                    })
-                    .response
-                    .on_disabled_hover_text(match_unsupported.map(t).unwrap_or_default());
-                });
-                let mut remove_pair = None;
-                for (pi, (column, referenced)) in key.pairs.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(16.0);
-                        changed |= widgets::combo(
-                            ui,
-                            ("fk_col", index, pi),
-                            t("Detail_Column"),
-                            column,
-                            &choices,
-                            160.0,
-                            &label,
-                        );
-                        ui.label("→");
-                        changed |= widgets::name_field(
-                            ui.add(
-                                egui::TextEdit::singleline(referenced)
-                                    .hint_text(t("Designer_ReferencedColumn"))
-                                    .desired_width(160.0),
-                            ),
-                            t("Designer_ReferencedColumn"),
-                        )
-                        .changed();
-                        if ui
-                            .add(IconButton::new(icons::CLOSE, t("Designer_RemoveColumn")))
-                            .clicked()
-                        {
-                            remove_pair = Some(pi);
-                        }
-                    });
-                }
-                if let Some(pi) = remove_pair {
-                    key.pairs.remove(pi);
-                    changed = true;
-                }
-                if ui
-                    .small_button(format!(
-                        "{}  {}",
-                        icons::PLUS,
-                        t("Designer_AddForeignKeyPair")
-                    ))
-                    .clicked()
-                {
-                    key.pairs.push((first.clone(), String::new()));
-                    changed = true;
-                }
-            });
-            ui.add_space(4.0);
-        }
-        if let Some(index) = remove {
-            design.foreign_keys.remove(index);
-            changed = true;
-        }
-        changed
-    }
-}
-
-/// The text of a column choice in the index and foreign-key combo boxes, from the rows' names
-/// taken once per frame (the boxes edit rows of the design they would otherwise borrow).
-fn column_labels(design: &TableDesign) -> impl Fn(&ColumnRef) -> String + use<> {
-    let names: Vec<(ColumnId, String)> = design
-        .columns
-        .iter()
-        .map(|c| (c.id, c.name.trim().to_string()))
-        .collect();
-    move |column| match column {
-        ColumnRef::Column(id) => names
-            .iter()
-            .find(|(i, _)| i == id)
-            .map(|(_, n)| n.clone())
-            .unwrap_or_default(),
-        ColumnRef::Other(name) => name.clone(),
     }
 }
 
@@ -1809,24 +1781,48 @@ impl Document for TableDesignerDocument {
         self.design.as_ref().is_some_and(|d| d.has_changes())
     }
 
+    /// Save in the close question applies the design's script (through the Apply dialog);
+    /// a design that cannot produce one says why and stays open.
+    fn save_work(&mut self, state: &mut AppState) -> bool {
+        if self
+            .design
+            .as_ref()
+            .is_none_or(|d| d.script.trim().is_empty())
+        {
+            self.open_script(state);
+            return false;
+        }
+        self.apply(state);
+        true
+    }
+
+    fn is_saving(&self) -> bool {
+        self.applying()
+    }
+
+    fn poll_save(&mut self, state: &mut AppState) {
+        self.poll_apply(state);
+    }
+
     fn session(&self) -> Option<Arc<Session>> {
         Some(self.session.clone())
     }
 
     fn relocalize(&mut self) {
-        // The limitations are sentences in the user's language, written with the script.
+        // The limitations and the list rows are sentences in the user's language, written with
+        // the script.
         let dialect = self.session.dialect();
         if let Some(d) = &mut self.design {
             d.refresh(dialect.as_ref());
         }
-        self.field_names = FieldNames::default();
+        self.view.relocalize();
     }
 
     /// Ctrl+S: the designer saves nothing itself, so it opens the script that would.
     fn on_action(&mut self, action: &str, state: &mut AppState) {
         match action {
             "save" => self.open_script(state),
-            REREAD => self.reread_after_partial_apply(state),
+            REREAD => self.reread_keeping(state, Reread::Partial),
             _ => {}
         }
     }
@@ -1835,59 +1831,24 @@ impl Document for TableDesignerDocument {
         if let Some(p) = self.loading.take() {
             p.cancel();
         }
+        if let Some((_, p)) = self.referenced.take() {
+            p.cancel();
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
-        let p = Palette::of(ui.ctx());
         if !std::mem::replace(&mut self.started, true) {
             self.start(state);
         }
+        if !std::mem::replace(&mut self.collations_asked, true) {
+            self.read_collations(state);
+        }
+        self.poll_collations();
         // The Apply dialog ran the script: the table is read again, under the name the design
         // now gives it (a rename or a new table), so the designer shows what the server has
         // and further edits diff against it instead of creating the table again.
-        if self
-            .applied
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-            && let Some(design) = self.design.take()
-        {
-            self.node = Some(design.target_node(self.session.dialect().as_ref()));
-            self.cannot_read = false;
-            self.selected_column = None;
-            self.start(state);
-        }
-        if let Some(result) = take_finished(&mut self.loading) {
-            match result {
-                Ok(Some(definition)) if self.rebasing.is_some() => {
-                    let dialect = self.session.dialect();
-                    let mut design = self.rebasing.take().unwrap_or_default();
-                    design.rebase(definition, dialect.as_ref());
-                    self.node = Some(design.target_node(dialect.as_ref()));
-                    self.message = Some(t("Designer_PartlyApplied").to_string());
-                    self.design = Some(design);
-                }
-                Ok(Some(definition)) => {
-                    let dialect = self.session.dialect();
-                    let mut design = TableDesign::new(Some(definition), None);
-                    design.engine = Some(gogosql_data::admin::Engine::of(
-                        &self.session.provider().id(),
-                    ));
-                    design.refresh(dialect.as_ref());
-                    self.design = Some(design);
-                }
-                // The table could not be read again: the design stays as it was.
-                Ok(None) | Err(_) if self.rebasing.is_some() => {
-                    self.design = self.rebasing.take();
-                    self.message = Some(t("Designer_PartlyApplied").to_string());
-                }
-                Ok(None) => self.cannot_read = true,
-                Err(error) => {
-                    self.cannot_read = true;
-                    if !error.is_cancelled() {
-                        state.report(&error, "Error_MetadataLoadFailed");
-                    }
-                }
-            }
-        }
+        self.poll_apply(state);
+        self.take_read(state);
         if self.loading.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
             widgets::placeholder(ui, t("Metadata_Loading"));
@@ -1897,264 +1858,25 @@ impl Document for TableDesignerDocument {
             widgets::placeholder(ui, t("Designer_CannotRead"));
             return;
         }
-        let dialect = self.session.dialect();
+        let applying = self.applying();
         let Some(design) = &mut self.design else {
             return;
         };
-        let mut changed = false;
-        let mut open_script = false;
-        let mut apply = false;
-
-        widgets::toolbar(ui, |ui| {
-            ui.label(
-                RichText::new(t("Designer_Schema"))
-                    .size(12.0)
-                    .color(p.muted),
-            );
-            changed |= widgets::name_field(
-                ui.add_enabled(
-                    !design.is_existing(),
-                    egui::TextEdit::singleline(&mut design.schema_name).desired_width(110.0),
-                ),
-                t("Designer_Schema"),
-            )
-            .changed();
-            ui.label(
-                RichText::new(t("Designer_TableName"))
-                    .size(12.0)
-                    .color(p.muted),
-            );
-            changed |= widgets::name_field(
-                ui.add(egui::TextEdit::singleline(&mut design.table_name).desired_width(200.0)),
-                t("Designer_TableName"),
-            )
-            .changed();
-            widgets::toolbar_separator(ui);
-            if widgets::button(ui, Some(icons::PLUS), t("Designer_AddColumn")).clicked() {
-                let index = design.add_column(self.text_type.clone());
-                self.selected_column = Some(index);
-                changed = true;
-            }
-            if widgets::button(ui, Some(icons::INDEX), t("Designer_AddIndex")).clicked() {
-                design.add_index();
-                changed = true;
-            }
-            if widgets::button(ui, Some(icons::LINK), t("Designer_AddForeignKey")).clicked() {
-                design.add_foreign_key();
-                changed = true;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Apply directly: the script is previewed, then run.
-                let can_apply = !design.script.trim().is_empty();
-                if ui
-                    .add(
-                        AccentButton::new(t("Designer_Apply"))
-                            .icon(icons::PLAY)
-                            .enabled(can_apply),
-                    )
-                    .clicked()
-                {
-                    apply = true;
-                }
-                if ui
-                    .add(egui::Button::new(format!(
-                        "{}  {}",
-                        icons::SQL_FILE,
-                        t("Designer_OpenScript")
-                    )))
-                    .clicked()
-                {
-                    open_script = true;
-                }
-            });
-        });
-
-        let available = ui.available_height();
-        egui::Panel::bottom(egui::Id::unique(("designer_script", self.id)))
-            .resizable(true)
-            .default_size(available * 0.32)
-            .frame(
-                egui::Frame::new()
-                    .fill(p.surface_alt)
-                    .inner_margin(Margin::same(10)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(t("Designer_Script")).family(theme::semibold_family()));
-                    if let Some(message) = &self.message {
-                        ui.label(RichText::new(message).color(p.warning));
-                    }
-                });
-                if !design.limitations.is_empty() {
-                    egui::Frame::new()
-                        .fill(p.warning.gamma_multiply(0.12))
-                        .corner_radius(6)
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}  {}",
-                                    icons::WARNING,
-                                    t("Designer_Limitations")
-                                ))
-                                .color(p.warning),
-                            );
-                            for limitation in &design.limitations {
-                                ui.add(egui::Label::new(format!("• {limitation}")).wrap());
-                            }
-                        });
-                }
-                egui::ScrollArea::both()
-                    .id_salt(("designer_script_scroll", self.id))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        // Read-only: the script is generated from the design, edits would be lost.
-                        let mut script: &str = &design.script;
-                        let script_galley = &mut self.script_galley;
-                        let revision = design.revision;
-                        let response = ui.add(
-                            egui::TextEdit::multiline(&mut script)
-                                .code_editor()
-                                .interactive(true)
-                                .desired_width(f32::INFINITY)
-                                .layouter(
-                                    &mut |ui: &Ui, text: &dyn egui::TextBuffer, wrap: f32| {
-                                        let key =
-                                            (revision, ui.visuals().dark_mode, wrap.to_bits());
-                                        match script_galley {
-                                            Some((k, galley)) if *k == key => galley.clone(),
-                                            _ => {
-                                                let keywords =
-                                                    crate::editor::highlight::Keywords::new(
-                                                        dialect.keywords().iter().copied(),
-                                                    );
-                                                let mut job = crate::editor::highlight::layout_job(
-                                                    text.as_str(),
-                                                    &keywords,
-                                                    None,
-                                                    Palette::of(ui.ctx()),
-                                                    egui::FontId::monospace(13.0),
-                                                    &[],
-                                                    None,
-                                                );
-                                                job.wrap.max_width = wrap;
-                                                let galley = ui.fonts_mut(|f| f.layout_job(job));
-                                                *script_galley = Some((key, galley.clone()));
-                                                galley
-                                            }
-                                        }
-                                    },
-                                ),
-                        );
-                        widgets::name_field(response, t("Designer_Script"));
-                    });
-            });
-
-        ui.horizontal(|ui| {
-            ui.add_space(10.0);
-            for (tab, key) in [
-                (DesignerTab::Structure, "Designer_Tab_Structure"),
-                (DesignerTab::Constraints, "Designer_Tab_Constraints"),
-                (DesignerTab::Options, "Designer_Tab_Options"),
-            ] {
-                if ui.selectable_label(self.tab == tab, t(key)).clicked() {
-                    self.tab = tab;
-                }
-            }
-        });
-        let tab = self.tab;
-        let unread_reason = self.session.dialect().ddl().unread_constraints_reason();
-        // Every grid, combo box and list below takes its id from this scope, so two designers
-        // docked side by side never share popups or scroll state.
-        let doc = self.id;
-        egui::ScrollArea::vertical()
-            .id_salt(("designer_body", doc))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.push_id(doc, |ui| {
-                    egui::Frame::new()
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            if tab == DesignerTab::Constraints {
-                                changed |= Self::constraints_ui(design, ui, unread_reason);
-                                return;
-                            }
-                            if tab == DesignerTab::Options {
-                                changed |=
-                                    Self::options_ui(design, ui, &self.option_kinds, dialect.ddl());
-                                return;
-                            }
-                            if Self::columns_ui(
-                                design,
-                                ui,
-                                &self.types,
-                                dialect.ddl(),
-                                &mut self.selected_column,
-                                &mut self.field_names,
-                            ) {
-                                // The key list follows the key boxes; it only needs rebuilding when they move.
-                                design.sync_key_order();
-                                changed = true;
-                            }
-                            ui.add_space(8.0);
-                            changed |= Self::key_order_ui(design, ui);
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}  {}",
-                                    icons::INDEX,
-                                    t("Designer_Indexes")
-                                ))
-                                .family(theme::semibold_family())
-                                .size(14.0),
-                            );
-                            changed |= Self::indexes_ui(design, ui);
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}  {}",
-                                    icons::LINK,
-                                    t("Designer_ForeignKeys")
-                                ))
-                                .family(theme::semibold_family())
-                                .size(14.0),
-                            );
-                            changed |= Self::foreign_keys_ui(design, ui, dialect.ddl());
-                        })
-                });
-            });
-
-        if changed {
-            design.edited = true;
-            design.refresh(dialect.as_ref());
-            if !design.script.is_empty() {
-                self.message = None;
-            }
+        let outcome = self
+            .view
+            .show(design, &self.context, ui, applying, self.message.as_deref());
+        if outcome.changed && !design.script.is_empty() {
+            self.message = None;
         }
-        if open_script {
+        self.poll_referenced(state);
+        if self.referenced.is_some() || self.collations.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        if outcome.open_script {
             self.open_script(state);
         }
-        if apply && let Some(design) = &self.design {
-            let name = if design.table_name.trim().is_empty() {
-                t("Designer_NewTable").to_string()
-            } else {
-                design.table_name.trim().to_string()
-            };
-            state.send(
-                crate::admin::apply_sql::ApplySql::new(
-                    self.session.clone(),
-                    tf("Editor_ScriptTitle", &[&name]),
-                    design.script.clone(),
-                )
-                .rollback_on_error(design.script_atomic)
-                .signal(self.applied.clone())
-                .on_partial(vec![AppCommand::DocumentAction {
-                    id: self.id,
-                    action: REREAD,
-                }])
-                .boxed(),
-            );
+        if outcome.apply {
+            self.apply(state);
         }
     }
 }
@@ -2166,6 +1888,31 @@ mod tests {
 
     fn dialect() -> Arc<dyn Dialect> {
         gogosql_providers::all()[1].dialect()
+    }
+
+    #[test]
+    fn duplicate_names_follow_the_engines_identifier_rules() {
+        let mut design = TableDesign::new(None, None);
+        design.add_column("int".into());
+        design.add_column("int".into());
+        design.columns[0].name = "ID".into();
+        design.columns[1].name = "id".into();
+        assert!(design.name_problems(IdentifierRules::EXACT).is_empty());
+        assert_eq!(
+            design
+                .name_problems(IdentifierRules::CASE_INSENSITIVE)
+                .len(),
+            1
+        );
+        design.add_column("int".into());
+        design.columns[2].name = "Id".into();
+        assert_eq!(
+            design
+                .name_problems(IdentifierRules::CASE_INSENSITIVE)
+                .len(),
+            1,
+            "a name used three times is reported once"
+        );
     }
 
     #[test]
@@ -2458,7 +2205,9 @@ mod tests {
     fn missing_and_duplicate_names_stop_the_script() {
         let dialect = dialect();
         let mut design = TableDesign::new(Some(original()), None);
-        design.columns[2].name = "ID".into();
+        // The same name as column 0 under the engine's rule (a case variant is another
+        // name where quoted names keep their case).
+        design.columns[2].name = "id".into();
         design.add_index();
         design.indexes[1].name = String::new();
         design.refresh(dialect.as_ref());

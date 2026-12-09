@@ -205,7 +205,7 @@ pub fn object_menu(
                     out.push(AppCommand::OpenTableDesigner {
                         session: session.clone(),
                         node: node.clone(),
-                        tab: crate::documents::table_designer::DesignerTab::Structure,
+                        tab: crate::documents::table_designer::DesignerTab::Columns,
                     });
                 }
             },

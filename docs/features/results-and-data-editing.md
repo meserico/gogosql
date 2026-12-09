@@ -17,7 +17,9 @@ columns.
   - Column header menu: Sort ascending, Sort descending, Original order, Size columns to content.
     The sort orders NULL first, then booleans, numbers, dates and times, intervals, text (ignoring
     case) and binary values, so a column mixing kinds (SQLite) or holding NaN sorts consistently.
-    Sorting, from the header or its menu, clears the selection (it would cover other rows).
+    Sorting, from the header or its menu, clears the selection (it would cover other rows). A view of
+more than 50,000 rows is sorted in the background: the rows stay as they were until the sorted
+order is ready.
   - The header shows a pencil (editable) or a lock (read-only) and the column's type.
   - "First N rows only" warns when the result was cut at the row limit.
   - PostgreSQL `money` is shown with the number of decimals of the session's `lc_monetary`
@@ -89,6 +91,10 @@ Copy cells, rows or the selection in the format the destination needs.
   - "Advanced copy…": Separator, quote values (When needed, Always, Text only, Never), column
     names first, row numbers, text for NULL. An empty separator quotes only values holding the
     quote or a line break.
+  - Ctrl+C, Copy selection and Copy as format a selection of up to 50,000 cells at once; a
+    larger one is formatted in the background and lands on the clipboard when ready. A copy
+    larger than 64 MB is refused with "The copy is larger than 64 MB and was not placed on the
+    clipboard: export the rows to a file instead." (`GGS-TRF-0043`).
 - "Export…" in the grid opens the export wizard on the result's query (any export format).
 
 ## Record view
@@ -351,6 +357,9 @@ A table's rows a page at a time.
 - **Notes:** apply or discard pending changes before loading other rows. While changes are
   being written, the page buttons, Refresh, Apply and "Use the grid's filter" are disabled
   ("Waiting for the changes being written"), so edits being written are never kept for the page
-  and written a second time.
+  and written a second time. Edits of a table whose rows the engine cannot find by key keep the
+  page where it is ("Apply or discard the pending changes before loading other rows."): the
+  column filter is then not moved into the WHERE either, so the bar never shows a WHERE that
+  was not read.
 
 ![The data editor](../screenshots/10-data-editor.png)

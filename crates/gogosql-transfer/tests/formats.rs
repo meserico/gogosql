@@ -925,21 +925,51 @@ fn rows_are_copied_as_text_for_the_clipboard() {
         vec![Value::Int(1), Value::Text("it's".into())],
         vec![Value::Int(2), Value::Null],
     ];
-    let tsv = copy_rows_as("tsv", &columns, &rows, &TransferContext::none()).unwrap();
+    let tsv = copy_rows_as("tsv", &columns, &rows, &TransferContext::none(), None).unwrap();
     assert!(tsv.starts_with("id\tname\r\n1\tit's\r\n"), "{tsv}");
-    let csv = copy_rows_as("csv", &columns, &rows, &TransferContext::none()).unwrap();
+    let csv = copy_rows_as("csv", &columns, &rows, &TransferContext::none(), None).unwrap();
     assert!(csv.starts_with("id,name\r\n"));
-    let json = copy_rows_as("json", &columns, &rows, &TransferContext::none()).unwrap();
+    let json = copy_rows_as("json", &columns, &rows, &TransferContext::none(), None).unwrap();
     assert!(json.contains("\"name\": null"));
-    let markdown = copy_rows_as("markdown", &columns, &rows, &TransferContext::none()).unwrap();
+    let markdown =
+        copy_rows_as("markdown", &columns, &rows, &TransferContext::none(), None).unwrap();
     assert!(markdown.starts_with("| id | name |"));
     let mut context = context();
     context.source_name = Some("people".into());
-    let sql = copy_rows_as("sql", &columns, &rows, &context).unwrap();
+    let sql = copy_rows_as("sql", &columns, &rows, &context, None).unwrap();
     assert!(sql.contains("INSERT INTO \"people\""), "{sql}");
     assert!(sql.contains("'it''s'"));
-    assert!(copy_rows_as("sql", &columns, &rows, &TransferContext::none()).is_err());
-    assert!(copy_rows_as("pdf", &columns, &rows, &TransferContext::none()).is_err());
+    assert!(copy_rows_as("sql", &columns, &rows, &TransferContext::none(), None).is_err());
+    assert!(copy_rows_as("pdf", &columns, &rows, &TransferContext::none(), None).is_err());
+    // A text past the limit is refused with its own code, ragged rows are padded.
+    let ragged = [vec![Value::Int(1)]];
+    let padded = copy_rows_as("tsv", &columns, &ragged, &TransferContext::none(), None).unwrap();
+    assert!(padded.contains("1\t\r\n"), "{padded:?}");
+    let big: Vec<Vec<Value>> = (0..5000)
+        .map(|i| vec![Value::Int(i), Value::Text("x".repeat(40))])
+        .collect();
+    let too_large = copy_rows_as(
+        "csv",
+        &columns,
+        &big,
+        &TransferContext::none(),
+        Some(10_000),
+    )
+    .unwrap_err();
+    assert!(
+        gogosql_transfer::is_copy_too_large(&too_large),
+        "{too_large}"
+    );
+    assert!(
+        copy_rows_as(
+            "csv",
+            &columns,
+            &big,
+            &TransferContext::none(),
+            Some(1 << 20)
+        )
+        .is_ok()
+    );
 }
 
 /// A large export arrives in many batches; the streaming sinks (Parquet row groups from a spool,

@@ -67,7 +67,7 @@ pub const PASSWORD_COMMAND: &str = "Session.PasswordCommand";
 // ---- presentation ----------------------------------------------------------------------------
 /// `#RRGGBB`, empty for none.
 pub const COLOR: &str = "Ui.Color";
-/// Folder path with `/` between levels, empty at the top.
+/// Folder path with `/` between levels, empty at the top (see [`connection_folder`]).
 pub const FOLDER: &str = "Ui.Folder";
 
 // ---- safety overrides (empty = the environment's default) -----------------------------------
@@ -417,17 +417,69 @@ pub fn parse_hex_color(text: &str) -> Option<[u8; 3]> {
     Some([byte(0)?, byte(2)?, byte(4)?])
 }
 
+// ---- folders ---------------------------------------------------------------------------------
+//
+// A folder is a path of names, outermost first; the empty path is the top level. In memory a
+// connection keeps its path in the [`FOLDER`] parameter with `/` between the names (a name never
+// holds `/`: see [`folder_name_problem`]); the connections file stores the names as a list.
+
 /// The folder of a saved connection, as its levels.
 pub fn connection_folder(descriptor: &ConnectionDescriptor) -> Vec<String> {
     split_folder(&descriptor.parameter(FOLDER, ""))
 }
 
+/// Puts a connection in folder `path` (the top level when empty).
+pub fn set_connection_folder(descriptor: &mut ConnectionDescriptor, path: &[String]) {
+    if path.is_empty() {
+        descriptor.parameters.remove(FOLDER);
+    } else {
+        descriptor
+            .parameters
+            .insert(FOLDER.to_string(), join_folder(path));
+    }
+}
+
+/// A `/`-separated path to its levels (empty levels dropped).
 pub fn split_folder(path: &str) -> Vec<String> {
     path.split('/')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// The levels of a path, `/`-separated.
+pub fn join_folder(path: &[String]) -> String {
+    path.join("/")
+}
+
+/// Two folder names are the same name when they match with case folded.
+pub fn same_folder_name(a: &str, b: &str) -> bool {
+    a == b || a.to_lowercase() == b.to_lowercase()
+}
+
+/// Whether `path` is `ancestor` or a folder below it.
+pub fn folder_within(path: &[String], ancestor: &[String]) -> bool {
+    path.len() >= ancestor.len() && path[..ancestor.len()] == *ancestor
+}
+
+/// Where `path` goes when folder `from` becomes `to`: the folder itself and everything below it
+/// move (`from/x` → `to/x`); `None` for a path outside `from`. The one rule for renames, moves
+/// and "move the contents to the top level" (`to` empty), for connections and folders alike.
+pub fn rebased_folder(path: &[String], from: &[String], to: &[String]) -> Option<Vec<String>> {
+    folder_within(path, from).then(|| to.iter().chain(&path[from.len()..]).cloned().collect())
+}
+
+/// Why `name` cannot name a folder, as a localization key: empty, or holding `/`.
+pub fn folder_name_problem(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    if name.is_empty() {
+        Some("Prompt_NameRequired")
+    } else if name.contains('/') {
+        Some("Folders_NoSlash")
+    } else {
+        None
+    }
 }
 
 // ---- safety ----------------------------------------------------------------------------------
@@ -596,6 +648,32 @@ impl EnvironmentRules {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    fn path(text: &str) -> Vec<String> {
+        split_folder(text)
+    }
+
+    #[test]
+    fn a_rebase_moves_the_folder_and_what_is_below_it_only() {
+        let (a, b) = (path("a"), path("b/c"));
+        assert_eq!(rebased_folder(&path("a"), &a, &b), Some(path("b/c")));
+        assert_eq!(
+            rebased_folder(&path("a/x/y"), &a, &b),
+            Some(path("b/c/x/y"))
+        );
+        assert_eq!(rebased_folder(&path("a/x"), &a, &[]), Some(path("x")));
+        assert_eq!(rebased_folder(&path("ab"), &a, &b), None);
+        assert_eq!(rebased_folder(&path("other"), &a, &b), None);
+    }
+
+    #[test]
+    fn folder_names_compare_with_case_folded_and_refuse_slashes() {
+        assert!(same_folder_name("Prod", "PROD"));
+        assert!(!same_folder_name("Prod", "Test"));
+        assert_eq!(folder_name_problem("  "), Some("Prompt_NameRequired"));
+        assert_eq!(folder_name_problem("a/b"), Some("Folders_NoSlash"));
+        assert_eq!(folder_name_problem("Clients"), None);
+    }
 
     fn descriptor(params: &[(&str, &str)]) -> ConnectionDescriptor {
         ConnectionDescriptor {

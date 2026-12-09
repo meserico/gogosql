@@ -107,6 +107,10 @@ impl AppSecrets {
 /// The application's stores.
 pub struct Stores {
     persistence: Persistence,
+    /// The saved connections of the work session in front: each session has its own file
+    /// (see `WorkSessions::connections_file`), swapped by [`Self::use_connections_file`].
+    connections: std::sync::Mutex<Arc<gogosql_persistence::ConnectionStore>>,
+    paths: AppPaths,
     /// Work sessions (tabs, connections, layout).
     pub work: Arc<gogosql_persistence::WorkSessionStore>,
     pub bookmarks: Arc<gogosql_persistence::BookmarkStore>,
@@ -179,6 +183,11 @@ impl ConnectionSaver {
     /// The saved connections as the file holds them now.
     pub fn load(&self) -> GgsResult<Vec<ConnectionDescriptor>> {
         self.store.load()
+    }
+
+    /// The connections file this saver writes (the session it was made for).
+    pub fn file(&self) -> &std::path::Path {
+        self.store.path()
     }
 }
 
@@ -256,6 +265,19 @@ impl WriterTargets {
     }
 }
 
+/// The store over `file`: the opened one for the top-level file, a sibling sharing its secret
+/// store and settings for a session's own.
+fn connection_store_at(
+    persistence: &Persistence,
+    file: std::path::PathBuf,
+) -> Arc<gogosql_persistence::ConnectionStore> {
+    if persistence.connections.path() == file {
+        persistence.connections.clone()
+    } else {
+        Arc::new(persistence.connections.with_file(file))
+    }
+}
+
 impl Stores {
     /// Opens the stores; the password parameters of each engine come from its connection form,
     /// so the files never hold a secret whatever engine is added later.
@@ -287,8 +309,15 @@ impl Stores {
         paths: &AppPaths,
         registry: Arc<ProviderRegistry>,
     ) -> Self {
+        let work = Arc::new(gogosql_persistence::WorkSessionStore::new(paths));
+        // Headless modes (the MCP server over stdio) read the connections of the session the
+        // interface last had in front; the interface sets its own at startup.
+        let file = work.load().active_connections_file(paths);
+        let connections = std::sync::Mutex::new(connection_store_at(&persistence, file));
         Self {
-            work: Arc::new(gogosql_persistence::WorkSessionStore::new(paths)),
+            work,
+            connections,
+            paths: paths.clone(),
             bookmarks: Arc::new(gogosql_persistence::BookmarkStore::new(paths)),
             local_history: Arc::new(gogosql_persistence::LocalHistoryStore::new(paths)),
             persistence,
@@ -418,7 +447,43 @@ impl Stores {
     }
 
     pub fn load_connections(&self) -> GgsResult<Vec<ConnectionDescriptor>> {
-        self.persistence.connections.load()
+        self.current_connections().load()
+    }
+
+    /// The paths the stores were opened over.
+    pub fn paths(&self) -> &AppPaths {
+        &self.paths
+    }
+
+    /// The connections file of the session in front.
+    pub fn connections_file(&self) -> std::path::PathBuf {
+        self.current_connections().path().to_path_buf()
+    }
+
+    /// The store of the session in front.
+    fn current_connections(&self) -> Arc<gogosql_persistence::ConnectionStore> {
+        match self.connections.lock() {
+            Ok(store) => store.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Makes `file` the saved connections of the session in front (a session switch). A save
+    /// already handed to a background task keeps the file it was started for.
+    pub fn use_connections_file(&self, file: std::path::PathBuf) {
+        let store = connection_store_at(&self.persistence, file);
+        match self.connections.lock() {
+            Ok(mut current) => *current = store,
+            Err(poisoned) => *poisoned.into_inner() = store,
+        }
+    }
+
+    /// The connections store over `file` (another session's), for copying or deleting them.
+    pub fn connection_store_at(
+        &self,
+        file: std::path::PathBuf,
+    ) -> Arc<gogosql_persistence::ConnectionStore> {
+        connection_store_at(&self.persistence, file)
     }
 
     /// A handle that saves and forgets connections from a background task: the store keeps the
@@ -427,7 +492,7 @@ impl Stores {
     /// its own thread (see `app::saved_connections`).
     pub fn connection_saver(&self) -> ConnectionSaver {
         ConnectionSaver {
-            store: self.persistence.connections.clone(),
+            store: self.current_connections(),
             registry: self.registry.clone(),
         }
     }

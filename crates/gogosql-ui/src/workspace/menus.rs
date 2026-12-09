@@ -77,9 +77,6 @@ pub fn view_menu(ui: &mut Ui, state: &mut AppState) {
     if item(ui, ph::BOOKMARK_SIMPLE, "Panel_Bookmarks", None, true) {
         state.send(AppCommand::ShowTool(ToolKind::Bookmarks));
     }
-    if item(ui, ph::BROADCAST, "PgListen_Title", None, true) {
-        state.send(AppCommand::ShowTool(ToolKind::PgListen));
-    }
     if item(
         ui,
         ph::BOOKMARK_SIMPLE,
@@ -193,7 +190,7 @@ pub fn session_switcher(ui: &mut Ui, state: &mut AppState) {
         String::new()
     };
     let (name, color) = match view.active() {
-        Some(s) => (s.name.as_str(), p.session(s.color)),
+        Some(s) => (s.name.as_str(), p.session_color(s.color)),
         None => (none.as_str(), p.muted),
     };
     ui.add_space(10.0);
@@ -237,7 +234,10 @@ pub fn session_switcher(ui: &mut Ui, state: &mut AppState) {
                 job.append(
                     "●",
                     8.0,
-                    egui::TextFormat::simple(egui::FontId::proportional(13.0), p.session(s.color)),
+                    egui::TextFormat::simple(
+                        egui::FontId::proportional(13.0),
+                        p.session_color(s.color),
+                    ),
                 );
                 job.append(
                     &s.name,
@@ -284,7 +284,7 @@ pub fn status_session(ui: &mut Ui, state: &mut AppState) {
         return;
     };
     let p = Palette::of(ui.ctx());
-    let color = p.session(active.color);
+    let color = p.session_color(active.color);
     let mut job = egui::text::LayoutJob::default();
     job.append(
         "●",

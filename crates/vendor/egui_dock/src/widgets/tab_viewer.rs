@@ -43,6 +43,15 @@ pub trait TabViewer {
         true
     }
 
+    /// GoGoSql patch: `true` when the tab's title button minimizes it (calling
+    /// [`Self::on_minimize`]) instead of closing it. By default, `false`.
+    fn is_minimizable(&self, _tab: &Self::Tab) -> bool {
+        false
+    }
+
+    /// GoGoSql patch: called when the minimize button of a minimizable tab is clicked.
+    fn on_minimize(&mut self, _tab: &mut Self::Tab) {}
+
     /// Returns `true` if the user of your app should be able to close a given `_tab`.
     ///
     /// By default, `true` is always returned.

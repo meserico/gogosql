@@ -125,19 +125,22 @@ pub struct OracleDialect {
 }
 
 static INSTANCE: LazyLock<Arc<OracleDialect>> =
-    LazyLock::new(|| Arc::new(OracleDialect::new(false)));
+    LazyLock::new(|| Arc::new(OracleDialect::new(false, false)));
 static INSTANCE_11G: LazyLock<Arc<OracleDialect>> =
-    LazyLock::new(|| Arc::new(OracleDialect::new(true)));
+    LazyLock::new(|| Arc::new(OracleDialect::new(true, true)));
+/// 12c and later without column collations (before 12.2, or `MAX_STRING_SIZE = STANDARD`).
+static INSTANCE_NO_COLLATION: LazyLock<Arc<OracleDialect>> =
+    LazyLock::new(|| Arc::new(OracleDialect::new(false, true)));
 
 impl OracleDialect {
-    fn new(pre_12c: bool) -> Self {
+    fn new(pre_12c: bool, collation_refused: bool) -> Self {
         Self {
             pre_12c,
             // A PL/SQL unit (an anonymous block, a procedure, a package, a trigger, a type) ends at
             // a line holding only a slash, the convention every Oracle script follows;
             // its own semicolons, the final END; included, are part of it.
             options: SplitterOptions::oracle(),
-            ddl: OracleDdlGenerator,
+            ddl: OracleDdlGenerator { collation_refused },
         }
     }
 
@@ -153,6 +156,23 @@ impl OracleDialect {
             _ => INSTANCE.clone(),
         }
     }
+
+    /// The dialect for a server of `version` whose columns take a collation of their own or
+    /// not (see [`collation_possible`]).
+    pub fn for_server(version: &str, column_collation: bool) -> Arc<OracleDialect> {
+        match RowLimitPlacement::for_oracle_version(version) {
+            RowLimitPlacement::WrappingRownum => INSTANCE_11G.clone(),
+            _ if column_collation => INSTANCE.clone(),
+            _ => INSTANCE_NO_COLLATION.clone(),
+        }
+    }
+}
+
+/// Whether a server of `version` (12.2 brought column collations) whose `MAX_STRING_SIZE` is
+/// `max_string_size` takes a collation on a column: only with `EXTENDED` (ORA-43929).
+pub fn collation_possible(version: Option<(u32, u32, u32)>, max_string_size: &str) -> bool {
+    version.is_some_and(|(major, minor, _)| (major, minor) >= (12, 2))
+        && max_string_size.trim().eq_ignore_ascii_case("EXTENDED")
 }
 
 impl Dialect for OracleDialect {

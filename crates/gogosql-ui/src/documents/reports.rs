@@ -322,6 +322,8 @@ pub fn health_reports(engine: Engine) -> Vec<Report> {
 /// `None` for a new report and for a copy of a built-in one, which then has nothing to delete.
 struct Editing {
     report: Report,
+    /// The report as the editor opened it: it holds unsaved work while `report` differs.
+    baseline: Report,
     original: Option<String>,
     /// Why the last Save was refused.
     error: Option<String>,
@@ -697,6 +699,7 @@ impl ReportsDocument {
             ),
         };
         self.editing = Some(Editing {
+            baseline: report.clone(),
             report,
             original,
             error: None,
@@ -744,7 +747,7 @@ impl ReportsDocument {
                             let label = ui.label(t("Reports_Chart"));
                             ui.add(
                                 egui::TextEdit::singleline(&mut report.chart)
-                                    .hint_text("bar x=month y=total"),
+                                    .hint_text(t("Reports_ChartHint")),
                             )
                             .labelled_by(label.id);
                             ui.end_row();
@@ -783,6 +786,12 @@ impl ReportsDocument {
             }
             return;
         }
+        self.finish_editing(editing, save);
+    }
+
+    /// Applies the editor's Save (`save`) or Delete to the user's reports; a refused save keeps
+    /// the editor open with its reason.
+    fn finish_editing(&mut self, mut editing: Editing, save: bool) {
         let report = &editing.report;
         let saved = save.then(|| prefs::UserReport {
             name: report.name.trim().to_string(),
@@ -832,6 +841,29 @@ impl Document for ReportsDocument {
 
     fn hash_title(&self, _h: &mut dyn std::hash::Hasher) {
         // A fixed localized caption: only the language changes it.
+    }
+
+    fn has_unsaved_work(&self) -> bool {
+        self.editing
+            .as_ref()
+            .is_some_and(|e| e.report != e.baseline)
+    }
+
+    /// Save in the close question saves the report being edited (at once: the reports live
+    /// in the preferences); a refused name keeps the editor, and the tab, open.
+    fn save_work(&mut self, _state: &mut AppState) -> bool {
+        match self.editing.take() {
+            // A report needs a name: the editor stays open for it, as its own Save does.
+            Some(editing) if editing.report.name.trim().is_empty() => {
+                self.editing = Some(editing);
+                false
+            }
+            Some(editing) => {
+                self.finish_editing(editing, true);
+                true
+            }
+            None => true,
+        }
     }
 
     fn icon(&self) -> &'static str {

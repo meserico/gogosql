@@ -43,6 +43,16 @@ impl DdlGenerator for PostgreSqlDdlGenerator {
         COLUMN_TYPES
     }
 
+    /// A collation is an identifier (`"C"`, `"en_US.utf8"`), quoted so its case and dots
+    /// survive; a name already quoted (a schema-qualified one) is written as typed.
+    fn collate_clause(&self, dialect: &dyn Dialect, collation: &str) -> String {
+        if collation.starts_with('"') {
+            format!(" COLLATE {collation}")
+        } else {
+            format!(" COLLATE {}", dialect.quote_identifier(collation))
+        }
+    }
+
     /// Read from pg_constraint (condeferrable, condeferred).
     fn foreign_key_deferral_unsupported(&self) -> Option<&'static str> {
         None
@@ -179,5 +189,37 @@ mod tests {
             vec!["COMMENT ON COLUMN \"person\".\"name\" IS NULL;".to_string()]
         );
         assert!(script.limitations.is_empty());
+    }
+
+    #[test]
+    fn a_collation_is_quoted_and_altered_with_the_type() {
+        let d = PostgreSqlDialect::instance();
+        let mut original = sample();
+        for c in &mut original.columns {
+            c.original_name = Some(c.name.clone());
+        }
+        original.columns[1].collation = Some("C".into());
+        let create = d.ddl().generate_create(d.as_ref(), &original);
+        assert!(
+            create.statements[0].contains("\"name\" text COLLATE \"C\" NOT NULL"),
+            "{:?}",
+            create.statements
+        );
+        let mut modified = original.clone();
+        modified.columns[1].collation = Some("en_US.utf8".into());
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert_eq!(
+            script.statements,
+            ["ALTER TABLE \"person\" ALTER COLUMN \"name\" TYPE text COLLATE \"en_US.utf8\";"]
+        );
+        modified.columns[1].collation = None;
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert!(script.statements[0].ends_with("TYPE text COLLATE \"default\";"));
+        let mut added = original.clone();
+        let mut note = ColumnDefinition::new("note", "text");
+        note.collation = Some("\"s\".\"mine\"".into());
+        added.columns.push(note);
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &added);
+        assert!(script.statements[0].contains("ADD COLUMN \"note\" text COLLATE \"s\".\"mine\""));
     }
 }

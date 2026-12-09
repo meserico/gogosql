@@ -13,6 +13,7 @@ pub mod catalog;
 pub mod ddl;
 pub mod dialect;
 pub mod driver;
+pub mod import;
 pub mod plan;
 pub mod provider;
 pub mod scripter;

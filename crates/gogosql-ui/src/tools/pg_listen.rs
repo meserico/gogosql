@@ -81,6 +81,36 @@ fn row_text(n: &PgNotification) -> String {
 }
 
 impl PgListenTool {
+    /// Opens the listening connection for `s`, closing the one of any other session; the
+    /// explorer's connection menu comes here too.
+    pub fn listen_on(&mut self, s: &Arc<Session>, ctx: &egui::Context, state: &AppState) {
+        if self.session == Some(s.id()) {
+            return;
+        }
+        self.session = Some(s.id());
+        self.listener = None;
+        self.error = None;
+        if let Some((_, old)) = self.connecting.take() {
+            old.cancel();
+        }
+        // On the task service: shown in the Task Center, cancellable there.
+        let session = s.clone();
+        let ctx = ctx.clone();
+        let task = BackgroundTaskDescriptor::new("PgListen_Opening")
+            .category(BackgroundTaskCategory::Connection)
+            .owner(s.id().to_string())
+            .args(&[&crate::workspace::connection_name(s.descriptor())]);
+        let pending = state.spawn(task, move |_, _| {
+            let wake = ctx.clone();
+            let listener = session
+                .effective_descriptor()
+                .and_then(|d| PgListener::start(&d, move || wake.request_repaint()));
+            ctx.request_repaint();
+            listener
+        });
+        self.connecting = Some((s.id(), pending));
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
         let p = Palette::of(ui.ctx());
         if self.pg_sessions_key != Some(state.sessions_key()) {
@@ -141,28 +171,7 @@ impl PgListenTool {
                             .clicked()
                             && self.session != Some(s.id())
                         {
-                            self.session = Some(s.id());
-                            self.listener = None;
-                            self.error = None;
-                            if let Some((_, old)) = self.connecting.take() {
-                                old.cancel();
-                            }
-                            // On the task service: shown in the Task Center, cancellable there.
-                            let session = s.clone();
-                            let ctx = ui.ctx().clone();
-                            let task = BackgroundTaskDescriptor::new("PgListen_Opening")
-                                .category(BackgroundTaskCategory::Connection)
-                                .owner(s.id().to_string())
-                                .args(&[&crate::workspace::connection_name(s.descriptor())]);
-                            let pending = state.spawn(task, move |_, _| {
-                                let wake = ctx.clone();
-                                let listener = session.effective_descriptor().and_then(|d| {
-                                    PgListener::start(&d, move || wake.request_repaint())
-                                });
-                                ctx.request_repaint();
-                                listener
-                            });
-                            self.connecting = Some((s.id(), pending));
+                            self.listen_on(s, ui.ctx(), state);
                         }
                     }
                 });

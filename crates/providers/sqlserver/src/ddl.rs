@@ -4,6 +4,7 @@
 //! a property of the column.
 
 use gogosql_abstractions::{ColumnDefinition, DdlLimitation, IndexDefinition, TableDefinition};
+use gogosql_sql::ddl::{ansi, collations_differ, column_collation};
 use gogosql_sql::{DdlGenerator, Dialect};
 
 /// Types offered by the designer's type box.
@@ -156,13 +157,14 @@ impl DdlGenerator for SqlServerDdlGenerator {
     ) {
         let name = dialect.quote_identifier(&after.name);
         let table_name = self.qualified_name(dialect, table);
+        let collation_changes = collations_differ(before, after);
         let type_changes = !before.type_name.eq_ignore_ascii_case(&after.type_name);
         // A type change is refused while a default constraint depends on the column, so the
         // default is dropped first and added back after it.
         if type_changes && !is_blank(before.default_expression.as_deref()) {
             statements.push(drop_default_statement(dialect, &table_name, &after.name));
         }
-        if type_changes || before.is_nullable != after.is_nullable {
+        if type_changes || collation_changes || before.is_nullable != after.is_nullable {
             // One statement carries both, because SQL Server resets the nullability of a column
             // whose type is altered without it being restated.
             let nullability = if after.is_nullable {
@@ -170,8 +172,15 @@ impl DdlGenerator for SqlServerDdlGenerator {
             } else {
                 "NOT NULL"
             };
+            // The collation is restated too: ALTER COLUMN without COLLATE resets it to the
+            // database's. A collation dropped goes back to it explicitly.
+            let collate = match column_collation(after) {
+                Some(c) => self.collate_clause(dialect, c),
+                None if collation_changes => " COLLATE DATABASE_DEFAULT".to_string(),
+                None => String::new(),
+            };
             statements.push(format!(
-                "ALTER TABLE {table_name} ALTER COLUMN {name} {} {nullability};",
+                "ALTER TABLE {table_name} ALTER COLUMN {name} {}{collate} {nullability};",
                 after.type_name
             ));
         }
@@ -292,6 +301,7 @@ impl DdlGenerator for SqlServerDdlGenerator {
             dialect.quote_identifier(&column.name),
             column.type_name
         );
+        clause.push_str(&ansi::collate_of(self, dialect, column));
         if let Some(identity) = &column.identity {
             clause.push_str(&format!(
                 " IDENTITY({}, {})",
@@ -617,5 +627,48 @@ mod tests {
         let created = d.ddl().generate_create(d.as_ref(), &commented);
         assert_eq!(created.statements.len(), 2);
         assert!(created.statements[1].contains("sp_addextendedproperty"));
+    }
+
+    #[test]
+    fn a_collation_is_written_and_altered_with_the_column() {
+        let d = SqlServerDialect::instance();
+        let mut original = sample();
+        original.columns[1].collation = Some("Latin1_General_CI_AS".into());
+        let create = d.ddl().generate_create(d.as_ref(), &original);
+        assert!(
+            create.statements[0]
+                .contains("[name] nvarchar(100) COLLATE Latin1_General_CI_AS NOT NULL"),
+            "{:?}",
+            create.statements
+        );
+        let mut modified = original.clone();
+        modified.columns[1].collation = Some("Latin1_General_BIN2".into());
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert_eq!(
+            script.statements,
+            [
+                "ALTER TABLE [person] ALTER COLUMN [name] nvarchar(100) COLLATE Latin1_General_BIN2 NOT NULL;"
+            ]
+        );
+        modified.columns[1].collation = None;
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert!(script.statements[0].contains("COLLATE DATABASE_DEFAULT NOT NULL"));
+        // Case alone is no change.
+        modified.columns[1].collation = Some("latin1_general_ci_as".into());
+        assert!(
+            d.ddl()
+                .generate_alter(d.as_ref(), &original, &modified)
+                .statements
+                .is_empty()
+        );
+        let mut added = original.clone();
+        let mut note = ColumnDefinition::new("note", "varchar(10)");
+        note.collation = Some("Latin1_General_BIN".into());
+        added.columns.push(note);
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &added);
+        assert!(
+            script.statements[0].contains("ADD [note] varchar(10) COLLATE Latin1_General_BIN NULL")
+        );
+        assert!(d.ddl().supports_column_collation());
     }
 }

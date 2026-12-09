@@ -99,8 +99,12 @@ And the conventions the code already keeps:
   `editable_combo` (which take a name) or `widgets::name_combo`;
   `crates/gogosql-ui/tests/combo_accessible_names.rs` checks it.
 - **Errors carry a code** (`GGS-xxx-nnnn`) and a localization key.
-- Engine-specific behaviour goes through the provider (catalogue, dialect, DDL); an engine that
-  cannot do something shows it disabled, with the reason.
+- Engine-specific behaviour goes through the provider (catalogue, dialect, DDL). A command that
+  belongs to some engines only (SQLCMD mode, LISTEN/NOTIFY…) does **not** go in the main menus:
+  it lives in the context menu (right click) of the connection or database in the object
+  explorer, and only for engines that support it (plus the editor's own toolbar/context menu when
+  it acts on the editor). A general command that is just unavailable right now (no editor, no
+  connection, busy) stays in the main menus, disabled, with the reason.
 - No `todo!()`, `unimplemented!()` or panic on user input; no `unsafe` unless a driver needs it.
   Keep clippy clean.
 
@@ -157,6 +161,10 @@ cargo test --workspace                       # unit and headless interface tests
 
 ## Interface notes
 
+- **Menus hold only commands.** Never put a text field, an inline editor or an "OK" button inside
+  a menu or context menu: "Rename…", "New folder…" and the like open a modal dialog. A submenu
+  that picks a target (e.g. "Move to folder") lists the existing choices as items, plus a
+  "New …" item that opens a modal.
 - Overlay dialogs are drawn at `egui::Order::Middle`, so the popups of their combo boxes
   (Foreground) stay on top of them.
 - Collapsible settings use the accordion in `crates/gogosql-ui/src/accordion.rs`: one section open
@@ -174,4 +182,9 @@ cargo test --workspace                       # unit and headless interface tests
 - The macOS signing secrets live in the `meserico` organization: `APPLE_CERTIFICATE_P12`
   (base64), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_GOGOSQL_PASSWORD`. The signing
   identity and the team id are read from the certificate, never stored as secrets.
+- Update signing: one minisign key signs the updates of every `meserico` app. The organization
+  secrets `UPDATE_SIGNING_KEY` (the encrypted private key file) and
+  `UPDATE_SIGNING_KEY_PASSWORD` are visible to all public repositories; the public key (id
+  `26F6B339156EB148`) is built into the app, which accepts an update only when
+  `SHA256SUMS.minisig` verifies.
 - Never commit secrets, and never put the user's personal data in a request to an outside service.

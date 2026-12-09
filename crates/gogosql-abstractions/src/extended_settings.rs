@@ -232,6 +232,8 @@ pub struct ExtendedSettings {
     /// The Welcome dialog (choosing the explorer layout) was shown once. Absent from settings
     /// saved before it existed, so existing profiles see it once too.
     pub welcome_shown: bool,
+    /// The colours last chosen in the colour picker, newest first (at most a row of them).
+    pub recent_colors: Vec<[u8; 3]>,
     // ---- editor
     pub tab_width: usize,
     pub insert_spaces: bool,
@@ -277,6 +279,33 @@ pub struct ExtendedSettings {
     pub mcp: McpSettings,
     // ---- extensions: external tools
     pub external_tools: Vec<ExternalTool>,
+    // ---- updates
+    pub updates: UpdateSettings,
+}
+
+/// Updates from the application's releases.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UpdateSettings {
+    /// Look for a newer release when the app starts.
+    pub check_on_start: bool,
+    /// A version the user chose to skip: the start-up check does not offer it.
+    pub skipped_version: String,
+    /// The version that ran last, so the first start of a new one says it was updated.
+    pub last_run_version: String,
+    /// A version whose update failed: the next start offers to retry it.
+    pub failed_version: String,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            check_on_start: true,
+            skipped_version: String::new(),
+            last_run_version: String::new(),
+            failed_version: String::new(),
+        }
+    }
 }
 
 impl Default for ExtendedSettings {
@@ -289,6 +318,7 @@ impl Default for ExtendedSettings {
             editor_font_file: String::new(),
             explorer_layout: ExplorerLayout::Default,
             welcome_shown: false,
+            recent_colors: Vec::new(),
             tab_width: 4,
             insert_spaces: true,
             word_wrap: false,
@@ -312,6 +342,7 @@ impl Default for ExtendedSettings {
             ai: AiSettings::default(),
             mcp: McpSettings::default(),
             external_tools: Vec::new(),
+            updates: UpdateSettings::default(),
         }
     }
 }

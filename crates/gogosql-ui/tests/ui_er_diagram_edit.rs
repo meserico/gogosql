@@ -236,6 +236,20 @@ fn a_column_added_on_the_diagram_is_applied_with_save() {
         s.document.as_mut().unwrap().on_action("save", app);
     }
     h.run_steps(3);
+    assert!(h.state().document.as_ref().unwrap().is_saving());
+    // A dismissed Apply dialog ends the save (through its signal, as for every document):
+    // nothing waits on it any more, and the changes stay pending.
+    h.state_mut().overlay = None;
+    h.run_steps(3);
+    let doc = h.state().document.as_ref().unwrap();
+    assert!(!doc.is_saving(), "a dismissed apply ends the wait");
+    assert!(doc.has_unsaved_work(), "the changes are still pending");
+    {
+        let s = h.state_mut();
+        let app = s.app.as_mut().unwrap();
+        s.document.as_mut().unwrap().on_action("save", app);
+    }
+    h.run_steps(3);
     assert!(h.state().overlay.is_some(), "Save opens the apply dialog");
     h.get_by_role_and_label(Role::Button, "Run")
         .click_accesskit();
@@ -257,4 +271,58 @@ fn a_column_added_on_the_diagram_is_applied_with_save() {
             .as_ref()
             .is_some_and(|d| !d.has_unsaved_work())
     });
+}
+
+#[test]
+fn the_keyboard_reaches_header_colours_links_and_notes() {
+    let mut h = harness();
+    loaded(&mut h);
+    // A table reached by the keyboard is selected; the toolbar offers its colour.
+    h.get_by_label_contains("Table orders").focus();
+    h.run_steps(2);
+    button(&h, "Header colour").click_accesskit();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Blue")
+        .click_accesskit();
+    h.run_steps(2);
+    assert!(
+        h.state().document.as_ref().unwrap().has_unsaved_work(),
+        "the colour is a change of the layout"
+    );
+
+    // In edit mode, "Link to" proposes the foreign key without a drag.
+    h.get_by_label(&format!("{}  Edit", gogosql_ui::icons::EDIT))
+        .click_accesskit();
+    h.run_steps(2);
+    h.get_by_label_contains("Table orders").focus();
+    h.run_steps(2);
+    button(&h, "Link to").click_accesskit();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "customers")
+        .click_accesskit();
+    h.run_steps(2);
+    assert!(
+        h.query_by_label_contains("Apply pending (1)").is_some(),
+        "the link waits as a pending change"
+    );
+
+    // A note opens for editing with Enter, and Escape closes the editor.
+    button(&h, "Layout").click_accesskit();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Add note")
+        .click_accesskit();
+    h.run_steps(2);
+    assert!(h.query_by_role_and_label(Role::TextInput, "Note").is_some());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(h.query_by_role_and_label(Role::TextInput, "Note").is_none());
+    h.get_by_role_and_label(Role::Button, "Note").focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert!(
+        h.query_by_role_and_label(Role::TextInput, "Note").is_some(),
+        "Enter opens the note"
+    );
+    h.check_accessibility();
 }

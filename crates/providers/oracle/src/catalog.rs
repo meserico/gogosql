@@ -459,13 +459,31 @@ pub fn read_design_column(row: &[Value]) -> ColumnDefinition {
     // The column's place in the key, which is not its place in the table.
     column.key_ordinal = int(row.get(8)).and_then(|k| u32::try_from(k).ok());
     column.comment = text(row.get(15)).filter(|c| !c.trim().is_empty());
+    column.collation = text(row.get(16)).filter(|c| !c.trim().is_empty());
     column
 }
 
-/// The designer's column query; without identity information for servers before 12c. Ordinals
-/// match [`read_design_column`]; 13 and 14 are data_length and char_used, 15 the comment.
-pub fn design_columns_sql(with_identity: bool) -> String {
-    let (identity_select, identity_join) = if with_identity {
+/// What the server's data dictionary can tell the designer about a column, newest first: the
+/// design query is tried at each level until the dictionary has what it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DictionaryLevel {
+    /// 12.2 and later: identity columns and column collations.
+    Collations,
+    /// 12.1: identity columns.
+    Identity,
+    /// Before 12c.
+    Plain,
+}
+
+impl DictionaryLevel {
+    pub const NEWEST_FIRST: [Self; 3] = [Self::Collations, Self::Identity, Self::Plain];
+}
+
+/// The designer's column query at a dictionary level. Ordinals match [`read_design_column`];
+/// 13 and 14 are data_length and char_used, 15 the comment, 16 the column's collation when it
+/// differs from its table's default.
+pub fn design_columns_sql(level: DictionaryLevel) -> String {
+    let (identity_select, identity_join) = if level != DictionaryLevel::Plain {
         (
             "c.identity_column, c.virtual_column, i.generation_type, i.identity_options",
             "LEFT JOIN all_tab_identity_cols i \
@@ -474,14 +492,22 @@ pub fn design_columns_sql(with_identity: bool) -> String {
     } else {
         ("'NO', c.virtual_column, NULL, NULL", "")
     };
+    let (collation_select, collation_join) = if level == DictionaryLevel::Collations {
+        (
+            "CASE WHEN c.collation <> t.default_collation THEN c.collation END",
+            "LEFT JOIN all_tables t ON t.owner = c.owner AND t.table_name = c.table_name ",
+        )
+    } else {
+        ("NULL", "")
+    };
     format!(
         "SELECT c.column_name, c.data_type, c.char_length, c.data_precision, c.data_scale, \
                 c.nullable, c.data_default, \
                 CASE WHEN k.column_name IS NULL THEN 0 ELSE 1 END, \
                 k.position, \
-                {identity_select}, c.data_length, c.char_used, cm.comments \
+                {identity_select}, c.data_length, c.char_used, cm.comments, {collation_select} \
          FROM all_tab_cols c \
-         {identity_join}\
+         {identity_join}{collation_join}\
          LEFT JOIN all_col_comments cm \
            ON cm.owner = c.owner AND cm.table_name = c.table_name AND cm.column_name = c.column_name \
          LEFT JOIN ( \
@@ -589,6 +615,34 @@ fn with_user_owners<T>(template: &str, mut run: impl FnMut(&str) -> GgsResult<T>
 }
 
 impl CatalogReader for OracleCatalog {
+    /// The collations a column can take (12.2+).
+    fn collations(
+        &self,
+        conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+    ) -> GgsResult<Vec<String>> {
+        // The linguistic sorts, each also case- and accent-insensitive (`_CI`, `_AI`), and the
+        // pseudo-collations; a server that hides the view still offers the latter.
+        let sorts = conn
+            .query_strings(
+                "SELECT value FROM v$nls_valid_values WHERE parameter = 'SORT' ORDER BY value",
+                &[],
+            )
+            .unwrap_or_default();
+        let mut names: Vec<String> = ["BINARY", "USING_NLS_COMP", "USING_NLS_SORT"]
+            .into_iter()
+            .map(str::to_string)
+            .chain(
+                std::iter::once("BINARY".to_string())
+                    .chain(sorts)
+                    .flat_map(|s| [format!("{s}_CI"), format!("{s}_AI")]),
+            )
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
     fn find_objects(
         &self,
         conn: &mut dyn DriverConnection,
@@ -854,15 +908,21 @@ impl CatalogReader for OracleCatalog {
                 .unwrap_or_default(),
         };
         let params = [p("p0", &owner), p("p1", &node.name)];
-        // Identity columns arrived in 12c; an older dictionary has neither identity_column nor
-        // all_tab_identity_cols (ORA-00904 / ORA-00942), and is read without them.
-        let rows = match conn.query(&design_columns_sql(true), &params) {
-            Ok((_, rows)) => rows,
-            Err(error) if is_missing_dictionary_object(&error) => {
-                conn.query(&design_columns_sql(false), &params)?.1
+        // Identity columns arrived in 12c and column collations in 12.2; an older dictionary
+        // lacks the columns or views (ORA-00904 / ORA-00942), and is read at the next level.
+        let mut rows = Vec::new();
+        for (i, level) in DictionaryLevel::NEWEST_FIRST.into_iter().enumerate() {
+            match conn.query(&design_columns_sql(level), &params) {
+                Ok((_, read)) => {
+                    rows = read;
+                    break;
+                }
+                Err(error)
+                    if is_missing_dictionary_object(&error)
+                        && i + 1 < DictionaryLevel::NEWEST_FIRST.len() => {}
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
-        };
+        }
         if rows.is_empty() {
             return Ok(None);
         }
@@ -984,9 +1044,12 @@ mod tests {
 
     #[test]
     fn the_11g_design_query_needs_no_identity_dictionary() {
-        let pre_12c = design_columns_sql(false);
+        let pre_12c = design_columns_sql(DictionaryLevel::Plain);
         assert!(!pre_12c.contains("identity_column") && !pre_12c.contains("all_tab_identity_cols"));
-        assert!(design_columns_sql(true).contains("all_tab_identity_cols"));
+        let identity = design_columns_sql(DictionaryLevel::Identity);
+        assert!(identity.contains("all_tab_identity_cols"));
+        assert!(!identity.contains("default_collation") && !pre_12c.contains("c.collation"));
+        assert!(design_columns_sql(DictionaryLevel::Collations).contains("t.default_collation"));
     }
 
     #[test]

@@ -24,6 +24,7 @@ use gogosql_abstractions::{
 use gogosql_data::Session;
 use gogosql_persistence::scheduler::{Recurrence, SavedExport, ScheduledTask, TaskAction, TaskRun};
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,20 @@ struct Running {
     missed: bool,
     pending: Pending<String>,
 }
+
+/// A due task whose connection is being read from the file of the session that owns it.
+struct Resolving {
+    task: ScheduledTask,
+    started: DateTime<Utc>,
+    missed: bool,
+    pending: Pending<ConnectionDescriptor>,
+}
+
+/// Each saved connection's owning work session and name, over every session's file.
+type OwnerIndex = HashMap<uuid::Uuid, (uuid::Uuid, String)>;
+
+/// What the index was read for: the sessions' files and the saved connections' revisions.
+type IndexKey = (u64, u64);
 
 /// A change asked of the tasks before they were read: applied once they arrive.
 enum Op {
@@ -55,6 +70,12 @@ struct Scheduler {
     /// The saved exports, read with the tasks and kept current by every change made here.
     saved: Vec<SavedExport>,
     running: Vec<Running>,
+    /// Due tasks waiting for their connection to be read.
+    resolving: Vec<Resolving>,
+    /// The cached index of which session owns each connection, and the key it was read for.
+    index: Option<(IndexKey, Arc<OwnerIndex>)>,
+    /// The index being read again (in the background) after a change.
+    indexing: Option<(IndexKey, Pending<OwnerIndex>)>,
     last_check: Option<Instant>,
     launched_at: Option<DateTime<Utc>>,
     /// Counts the changes to `tasks`, `saved` and `running`: the Task Center's rows are built
@@ -217,6 +238,9 @@ fn apply(s: &mut Scheduler, op: Op) {
             match s.tasks.iter_mut().find(|t| t.id == task.id) {
                 Some(existing) => {
                     task.runs = std::mem::take(&mut existing.runs);
+                    if task.session.is_none() {
+                        task.session = existing.session;
+                    }
                     *existing = task;
                 }
                 None => s.tasks.push(task),
@@ -240,9 +264,17 @@ fn apply(s: &mut Scheduler, op: Op) {
 }
 
 /// Applies a change now, or once the tasks have been read.
-fn change(state: &AppState, op: Op) {
+fn change(state: &AppState, mut op: Op) {
     let mut s = SCHEDULER.lock();
     ensure_loaded(&mut s, state);
+    // A task edited in the window names a connection of the session in front.
+    if let Op::Upsert(task) = &mut op
+        && task.session.is_none()
+        && connection_of(&task.action, &s.saved)
+            .is_some_and(|id| state.saved_connections.iter().any(|d| d.id == id))
+    {
+        task.session = Some(state.work_session);
+    }
     if s.loaded {
         apply(&mut s, op);
         save(state, &mut s);
@@ -266,7 +298,8 @@ pub fn run_now(state: &AppState, id: uuid::Uuid) {
 }
 
 pub fn is_running(id: uuid::Uuid) -> bool {
-    SCHEDULER.lock().running.iter().any(|r| r.task == id)
+    let s = SCHEDULER.lock();
+    s.running.iter().any(|r| r.task == id) || s.resolving.iter().any(|r| r.task.id == id)
 }
 
 /// Called once a frame: starts what is due and records what finished.
@@ -279,8 +312,28 @@ pub fn tick(state: &mut AppState) {
     }
 
     // Finished runs.
+    refresh_index(state, &mut s);
     let mut index = 0;
     let mut changed = false;
+    // Connections read from another session's file: the run starts (or fails) now.
+    let mut landed = Vec::new();
+    s.resolving.retain_mut(|r| match r.pending.poll() {
+        Some(outcome) => {
+            landed.push((r.task.clone(), r.started, r.missed, outcome));
+            false
+        }
+        None => true,
+    });
+    for (task, started, missed, outcome) in landed {
+        s.version += 1;
+        changed |= match outcome {
+            Ok(descriptor) => launch(state, &mut s, &task, descriptor, started, missed),
+            Err(error) => {
+                record_failure(state, &mut s, task.id, started, missed, &error);
+                true
+            }
+        };
+    }
     while index < s.running.len() {
         let Some(outcome) = s.running[index].pending.poll() else {
             index += 1;
@@ -332,6 +385,7 @@ pub fn tick(state: &mut AppState) {
         .iter()
         .filter(|t| t.is_due(now))
         .filter(|t| !s.running.iter().any(|r| r.task == t.id))
+        .filter(|t| !s.resolving.iter().any(|r| r.task.id == t.id))
         .cloned()
         .collect();
     for task in due {
@@ -341,37 +395,22 @@ pub fn tick(state: &mut AppState) {
             .is_some_and(|n| n < launched - chrono::Duration::seconds(30));
         // The saved exports are read from the scheduler already locked here: `start` never
         // takes the lock itself, so a due export cannot block the frame on its own lock.
-        let started = start(state, &s.saved, &task);
-        match started {
-            Ok(pending) => {
-                s.running.push(Running {
-                    task: task.id,
+        match resolve(state, &s, &task) {
+            Ok(Source::Ready(descriptor)) => {
+                changed |= launch(state, &mut s, &task, descriptor, now, missed);
+            }
+            Ok(Source::Read(pending)) => {
+                s.resolving.push(Resolving {
+                    task,
                     started: now,
                     missed,
                     pending,
                 });
                 s.version += 1;
             }
+            Ok(Source::Wait) => {}
             Err(error) => {
-                if let Some(t) = s.tasks.iter_mut().find(|t| t.id == task.id) {
-                    state.notify(
-                        Notification::new("Schedule_RunFailed", NotificationSeverity::Error)
-                            .message(
-                                "Schedule_RunFailedMessage",
-                                &[&t.name, &crate::results::file_io::error_text(&error)],
-                            ),
-                    );
-                    t.record(
-                        TaskRun {
-                            started: now,
-                            finished: Some(now),
-                            succeeded: false,
-                            was_missed: missed,
-                            log: crate::results::file_io::error_text(&error),
-                        },
-                        now,
-                    );
-                }
+                record_failure(state, &mut s, task.id, now, missed, &error);
                 changed = true;
             }
         }
@@ -386,7 +425,7 @@ pub fn tick(state: &mut AppState) {
 /// earliest next run otherwise (never before the next check is allowed, at most an hour away,
 /// so a clock change is noticed), and not at all with no enabled task.
 fn wake_up(state: &AppState, s: &Scheduler) {
-    if !s.running.is_empty() {
+    if !s.running.is_empty() || !s.resolving.is_empty() || s.indexing.is_some() {
         state.ctx.request_repaint_after(Duration::from_millis(500));
         return;
     }
@@ -454,13 +493,197 @@ fn unattended_gate(
     Ok(())
 }
 
-fn descriptor_of(state: &AppState, id: uuid::Uuid) -> GgsResult<ConnectionDescriptor> {
-    state
-        .saved_connections
+/// The saved connection a task runs against (a saved export's, for an export).
+fn connection_of(action: &TaskAction, saved: &[SavedExport]) -> Option<uuid::Uuid> {
+    match action {
+        TaskAction::Backup { connection_id, .. } | TaskAction::SqlScript { connection_id, .. } => {
+            Some(*connection_id)
+        }
+        TaskAction::Export { saved_export_id } => saved
+            .iter()
+            .find(|s| s.id == *saved_export_id)
+            .map(|s| s.entry.connection_id),
+    }
+}
+
+fn connection_gone() -> GgsError {
+    schedule_error("Schedule_ConnectionGone", "GGS-SCHED-0001")
+}
+
+/// Reads the index of owners again when the sessions' files or the saved connections changed
+/// (in the background, every session's file listed without touching a secret); a finished
+/// read replaces the cached one, and gives tasks saved before sessions owned connections
+/// their session, once.
+fn refresh_index(state: &AppState, s: &mut Scheduler) {
+    let key = (state.session_files_rev, state.saved_connections_rev);
+    if let Some((for_key, pending)) = &s.indexing
+        && let Some(done) = pending.poll()
+    {
+        let for_key = *for_key;
+        s.indexing = None;
+        if let Ok(index) = done {
+            s.index = Some((for_key, Arc::new(index)));
+            s.version += 1;
+            if migrate_owners(s) {
+                save(state, s);
+            }
+        }
+    }
+    let current = s.index.as_ref().map(|(k, _)| *k) == Some(key);
+    let reading = s.indexing.as_ref().map(|(k, _)| *k) == Some(key);
+    if current || reading || state.session_files.is_empty() {
+        return;
+    }
+    let stores: Vec<(uuid::Uuid, Arc<gogosql_persistence::ConnectionStore>)> = state
+        .session_files
         .iter()
-        .find(|d| d.id == id)
-        .cloned()
-        .ok_or_else(|| schedule_error("Schedule_ConnectionGone", "GGS-SCHED-0001"))
+        .map(|(id, file)| (*id, state.stores.connection_store_at(file.clone())))
+        .collect();
+    let task = BackgroundTaskDescriptor::new("Schedule_Title")
+        .category(BackgroundTaskCategory::General)
+        .not_cancellable();
+    let pending = state.spawn(task, move |_, _| Ok(owner_index(&stores)));
+    s.indexing = Some((key, pending));
+}
+
+/// Which session owns each connection, from each session's file.
+fn owner_index(stores: &[(uuid::Uuid, Arc<gogosql_persistence::ConnectionStore>)]) -> OwnerIndex {
+    let mut index = OwnerIndex::new();
+    for (session, store) in stores {
+        match store.listing() {
+            Ok(listing) => {
+                for (id, name) in listing {
+                    index.entry(id).or_insert((*session, name));
+                }
+            }
+            Err(error) => {
+                tracing::warn!(target: "gogosql_ui", "A work session's connections could not be read: {error}")
+            }
+        }
+    }
+    index
+}
+
+/// Gives every task without a session the one that owns its connection; `true` when one
+/// changed.
+fn migrate_owners(s: &mut Scheduler) -> bool {
+    let Some((_, index)) = &s.index else {
+        return false;
+    };
+    let mut changed = false;
+    for task in s.tasks.iter_mut().filter(|t| t.session.is_none()) {
+        if let Some((session, _)) =
+            connection_of(&task.action, &s.saved).and_then(|id| index.get(&id))
+        {
+            task.session = Some(*session);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Where a due task's connection comes from.
+enum Source {
+    /// The session in front holds it: its descriptor, passwords included.
+    Ready(ConnectionDescriptor),
+    /// Another session's file holds it: read in the background.
+    Read(Pending<ConnectionDescriptor>),
+    /// The index of owners is not read yet: tried again at the next check.
+    Wait,
+}
+
+/// Finds a due task's connection in the session that owns it.
+fn resolve(state: &AppState, s: &Scheduler, task: &ScheduledTask) -> GgsResult<Source> {
+    let id = connection_of(&task.action, &s.saved)
+        .ok_or_else(|| schedule_error("Schedule_ExportGone", "GGS-SCHED-0003"))?;
+    if let Some(d) = state.saved_connections.iter().find(|d| d.id == id) {
+        return Ok(Source::Ready(d.clone()));
+    }
+    let owner = match (task.session, &s.index) {
+        (Some(owner), _) => owner,
+        (None, Some((_, index))) => index
+            .get(&id)
+            .map(|(o, _)| *o)
+            .ok_or_else(connection_gone)?,
+        (None, None) => return Ok(Source::Wait),
+    };
+    if owner == state.work_session {
+        // The session in front no longer has it.
+        return Err(connection_gone());
+    }
+    let file = state
+        .session_files
+        .iter()
+        .find(|(session, _)| *session == owner)
+        .map(|(_, file)| file.clone())
+        .ok_or_else(connection_gone)?;
+    let store = state.stores.connection_store_at(file);
+    let read = BackgroundTaskDescriptor::new("Schedule_Running")
+        .category(BackgroundTaskCategory::General)
+        .args(&[&task.name]);
+    Ok(Source::Read(state.spawn(read, move |_, _| {
+        store
+            .load()?
+            .into_iter()
+            .find(|d| d.id == id)
+            .ok_or_else(connection_gone)
+    })))
+}
+
+/// Records a run that could not start.
+fn record_failure(
+    state: &AppState,
+    s: &mut Scheduler,
+    task: uuid::Uuid,
+    now: DateTime<Utc>,
+    missed: bool,
+    error: &GgsError,
+) {
+    let Some(t) = s.tasks.iter_mut().find(|t| t.id == task) else {
+        return;
+    };
+    let log = crate::results::file_io::error_text(error);
+    state.notify(
+        Notification::new("Schedule_RunFailed", NotificationSeverity::Error)
+            .message("Schedule_RunFailedMessage", &[&t.name, &log]),
+    );
+    t.record(
+        TaskRun {
+            started: now,
+            finished: Some(now),
+            succeeded: false,
+            was_missed: missed,
+            log,
+        },
+        now,
+    );
+}
+
+/// Starts a task once its connection is known (the safety gate applied to it first).
+fn launch(
+    state: &AppState,
+    s: &mut Scheduler,
+    task: &ScheduledTask,
+    descriptor: ConnectionDescriptor,
+    started: DateTime<Utc>,
+    missed: bool,
+) -> bool {
+    match start(state, &s.saved, task, descriptor) {
+        Ok(pending) => {
+            s.running.push(Running {
+                task: task.id,
+                started,
+                missed,
+                pending,
+            });
+            s.version += 1;
+            false
+        }
+        Err(error) => {
+            record_failure(state, s, task.id, started, missed, &error);
+            true
+        }
+    }
 }
 
 /// A private session for a run, closed when the run ends.
@@ -489,6 +712,7 @@ fn start(
     state: &AppState,
     saved_exports: &[SavedExport],
     task: &ScheduledTask,
+    descriptor: ConnectionDescriptor,
 ) -> GgsResult<Pending<String>> {
     let registry = state.registry.clone();
     let name = task.name.clone();
@@ -497,13 +721,12 @@ fn start(
         .args(&[&name]);
     match task.action.clone() {
         TaskAction::Backup {
-            connection_id,
+            connection_id: _,
             database,
             folder,
             compressed,
             schema_only,
         } => {
-            let descriptor = descriptor_of(state, connection_id)?;
             let ctx = state.ctx.clone();
             Ok(state.spawn(task_descriptor, move |_, cancel| {
                 let session = open(&registry, &descriptor, cancel)?;
@@ -562,7 +785,6 @@ fn start(
                 .find(|s| s.id == saved_export_id)
                 .cloned()
                 .ok_or_else(|| schedule_error("Schedule_ExportGone", "GGS-SCHED-0003"))?;
-            let descriptor = descriptor_of(state, saved.entry.connection_id)?;
             let transfer = state.transfer.clone();
             Ok(state.spawn(task_descriptor, move |ctx, cancel| {
                 let session = open(&registry, &descriptor, cancel)?;
@@ -576,11 +798,10 @@ fn start(
             }))
         }
         TaskAction::SqlScript {
-            connection_id,
+            connection_id: _,
             sql,
             path,
         } => {
-            let descriptor = descriptor_of(state, connection_id)?;
             unattended_gate(state, &descriptor, &sql, path.as_deref())?;
             Ok(state.spawn(task_descriptor, move |ctx, cancel| {
                 // A file is streamed a window at a time, never read whole.
@@ -661,13 +882,24 @@ fn when(at: DateTime<Utc>) -> String {
         .to_string()
 }
 
-fn describe(state: &AppState, saved: &[SavedExport], action: &TaskAction) -> String {
+fn describe(
+    state: &AppState,
+    saved: &[SavedExport],
+    index: Option<&OwnerIndex>,
+    action: &TaskAction,
+) -> String {
+    // The session in front names its own; another session's come from the index of owners.
     let connection = |id: uuid::Uuid| {
         state
             .saved_connections
             .iter()
             .find(|d| d.id == id)
             .map(crate::workspace::connection_name)
+            .or_else(|| {
+                index
+                    .and_then(|i| i.get(&id))
+                    .map(|(_, name)| crate::workspace::stored_connection_name(name, &id))
+            })
             .unwrap_or_else(|| "?".into())
     };
     match action {
@@ -718,6 +950,7 @@ fn task_rows(state: &AppState) -> Option<Arc<Vec<TaskRow>>> {
     {
         return Some(rows.clone());
     }
+    let index = s.index.as_ref().map(|(_, i)| i.clone());
     let rows: Vec<TaskRow> = s
         .tasks
         .iter()
@@ -732,7 +965,7 @@ fn task_rows(state: &AppState) -> Option<Arc<Vec<TaskRow>>> {
                 },
                 task.name
             ),
-            description: describe(state, &s.saved, &task.action),
+            description: describe(state, &s.saved, index.as_deref(), &task.action),
             schedule: format!(
                 "{} · {}",
                 t(&task.recurrence.key()),
@@ -740,7 +973,8 @@ fn task_rows(state: &AppState) -> Option<Arc<Vec<TaskRow>>> {
                     .map(|n| tf("Schedule_Next", &[&when(n)]))
                     .unwrap_or_else(|| t("Schedule_NoNext").to_string())
             ),
-            running: s.running.iter().any(|r| r.task == task.id),
+            running: s.running.iter().any(|r| r.task == task.id)
+                || s.resolving.iter().any(|r| r.task.id == task.id),
             runs: task
                 .runs
                 .iter()
@@ -1303,5 +1537,124 @@ mod tests {
             code(unattended_gate(&app, &dev, "", Some("/tmp/x.sql"))).as_deref(),
             Some("GGS-SCHED-0005")
         );
+    }
+
+    fn wait<T>(pending: &Pending<T>) -> GgsResult<T> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(done) = pending.poll() {
+                return done;
+            }
+            assert!(Instant::now() < deadline, "timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn settle_index(app: &AppState, s: &mut Scheduler) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let key = (app.session_files_rev, app.saved_connections_rev);
+        while s.index.as_ref().map(|(k, _)| *k) != Some(key) {
+            assert!(Instant::now() < deadline, "timed out");
+            refresh_index(app, s);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Session A in front (empty), session B owning `owned` in its own file.
+    fn two_sessions(dir: &std::path::Path, owned: &ConnectionDescriptor) -> (AppState, uuid::Uuid) {
+        let mut app = state(dir);
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        app.set_work_session(a);
+        let file_b = gogosql_persistence::session_dir(&app.paths, b).join("connections.json");
+        app.stores
+            .connection_store_at(file_b.clone())
+            .save(owned)
+            .unwrap();
+        app.session_files = Arc::new(vec![(a, app.stores.connections_file()), (b, file_b)]);
+        app.session_files_rev += 1;
+        (app, b)
+    }
+
+    fn script_task(connection_id: uuid::Uuid, sql: &str) -> ScheduledTask {
+        ScheduledTask::new(
+            "nightly".into(),
+            TaskAction::SqlScript {
+                connection_id,
+                sql: sql.into(),
+                path: None,
+            },
+            Recurrence::Once,
+            Utc::now(),
+        )
+    }
+
+    #[test]
+    fn a_task_finds_its_connection_in_the_session_that_owns_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut owned = descriptor(ConnectionEnvironment::Production);
+        owned.display_name = "billing".into();
+        let (app, b) = two_sessions(dir.path(), &owned);
+        let mut s = Scheduler {
+            loaded: true,
+            tasks: vec![script_task(owned.id, "DROP TABLE t")],
+            ..Default::default()
+        };
+        // A task saved before sessions owned connections is given its owner once.
+        settle_index(&app, &mut s);
+        assert_eq!(s.tasks[0].session, Some(b));
+        assert!(
+            describe(
+                &app,
+                &[],
+                s.index.as_ref().map(|(_, i)| &**i),
+                &s.tasks[0].action
+            )
+            .contains("billing")
+        );
+
+        // Read from B's file in the background, though A is in front.
+        let task = s.tasks[0].clone();
+        let Ok(Source::Read(pending)) = resolve(&app, &s, &task) else {
+            panic!("the connection is read from its session's file");
+        };
+        let found = wait(&pending).unwrap();
+        assert_eq!(found.display_name, "billing");
+
+        // The safety gate applies to the owner's descriptor: production asks first, so the
+        // unattended run is refused and recorded.
+        assert!(launch(&app, &mut s, &task, found, Utc::now(), false));
+        assert!(s.running.is_empty());
+        assert!(!s.tasks[0].runs[0].succeeded);
+        assert!(
+            s.tasks[0].runs[0].log.contains("GGS-SCHED-0006"),
+            "{}",
+            s.tasks[0].runs[0].log
+        );
+    }
+
+    #[test]
+    fn the_index_is_read_again_when_a_session_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = descriptor(ConnectionEnvironment::Development);
+        let (mut app, b) = two_sessions(dir.path(), &first);
+        let mut s = Scheduler {
+            loaded: true,
+            ..Default::default()
+        };
+        settle_index(&app, &mut s);
+        let later = descriptor(ConnectionEnvironment::Development);
+        let file_b = app.session_files[1].1.clone();
+        app.stores.connection_store_at(file_b).save(&later).unwrap();
+        app.session_files_rev += 1;
+        settle_index(&app, &mut s);
+        let index = &s.index.as_ref().unwrap().1;
+        assert_eq!(index.get(&later.id).map(|(o, _)| *o), Some(b));
+
+        // A connection no session owns any more is gone.
+        let orphan = script_task(uuid::Uuid::new_v4(), "SELECT 1");
+        let Err(error) = resolve(&app, &s, &orphan) else {
+            panic!("an unknown connection is refused");
+        };
+        assert_eq!(code(Err(error)).as_deref(), Some("GGS-SCHED-0001"));
     }
 }

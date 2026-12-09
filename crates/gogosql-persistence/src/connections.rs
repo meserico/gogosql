@@ -27,8 +27,20 @@ use crate::{PersistenceError, SecretStore, SettingsStore};
 /// empty list for a provider that is not installed.
 pub type SecretParameterResolver = Arc<dyn Fn(&ProviderId) -> Vec<String> + Send + Sync>;
 
-/// The file name, in the user data folder.
+/// The old and new id of each connection a copy made.
+pub type CopiedIds = Vec<(uuid::Uuid, uuid::Uuid)>;
+
+/// The file name, in the user data folder (the connections of the session that owned every
+/// connection before work sessions had their own) and in each session's folder.
 pub const FILE_NAME: &str = "connections.json";
+
+/// The folder of a work session's own files, `sessions/<id>` in the user data folder.
+pub fn session_dir(paths: &gogosql_core::AppPaths, session: uuid::Uuid) -> std::path::PathBuf {
+    paths
+        .user_data_dir()
+        .join("sessions")
+        .join(session.simple().to_string())
+}
 
 pub struct ConnectionStore {
     file: JsonFile,
@@ -52,6 +64,78 @@ impl ConnectionStore {
             secrets,
             settings,
         }
+    }
+
+    /// The same store (secrets, settings, parameter rules) over another connections file: the
+    /// list of one work session. Each store locks its own file.
+    pub fn with_file(&self, path: std::path::PathBuf) -> Self {
+        Self {
+            file: JsonFile::new(path),
+            gate: Mutex::new(()),
+            secret_parameters: self.secret_parameters.clone(),
+            secrets: self.secrets.clone(),
+            settings: self.settings.clone(),
+        }
+    }
+
+    /// The file this store reads and writes.
+    pub fn path(&self) -> &std::path::Path {
+        self.file.path()
+    }
+
+    /// The ids and names of the saved connections, read from the file alone: no secret is
+    /// touched, so it is cheap enough to list every session's connections.
+    pub fn listing(&self) -> GgsResult<Vec<(uuid::Uuid, String)>> {
+        let _gate = self.gate.lock();
+        Ok(self
+            .read_file()?
+            .into_iter()
+            .map(|entry| (entry.id, entry.display_name))
+            .collect())
+    }
+
+    /// Copies every connection into `target` under a new id, each password going through the
+    /// secret store (never a plain file). Returns the old and new id of each copy, and the
+    /// secret store's refusal when a password could not be copied (the connection still was).
+    pub fn copy_to(
+        &self,
+        target: &ConnectionStore,
+    ) -> GgsResult<(CopiedIds, Option<PersistenceError>)> {
+        let mut map = Vec::new();
+        let mut refused = None;
+        for mut descriptor in self.load()? {
+            let old = descriptor.id;
+            descriptor.id = uuid::Uuid::new_v4();
+            match target.save(&descriptor) {
+                Ok(()) => {}
+                Err(PersistenceError::Other(error)) => return Err(error),
+                Err(error) => {
+                    refused.get_or_insert(error);
+                }
+            }
+            map.push((old, descriptor.id));
+        }
+        Ok((map, refused))
+    }
+
+    /// Forgets every connection with its secrets and removes the file (a deleted work
+    /// session); returns how many there were.
+    pub fn delete_all(&self) -> GgsResult<usize> {
+        let ids: Vec<uuid::Uuid> = self.listing()?.into_iter().map(|(id, _)| id).collect();
+        for id in &ids {
+            self.delete(*id)?;
+        }
+        let _gate = self.gate.lock();
+        match std::fs::remove_file(self.file.path()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(crate::errors::file_failed(self.file.path(), error)),
+        }
+        if let Some(dir) = self.file.path().parent() {
+            // Only an empty session folder goes; anything else in it stays.
+            let _ = std::fs::remove_dir(dir);
+        }
+        Ok(ids.len())
     }
 
     /// Where secrets go, as a localization key.
@@ -335,6 +419,11 @@ struct StoredConnection {
     /// values live in the secret store.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     connection_string_secrets: Vec<String>,
+    /// The folder, as its names outermost first (empty at the top level). Files written before
+    /// folders nested kept a `/`-separated path in the `Ui.Folder` parameter instead: it is read
+    /// from there when this is empty, and written here (the parameter dropped) on the next save.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    folder: Vec<String>,
 }
 
 impl StoredConnection {
@@ -347,6 +436,8 @@ impl StoredConnection {
         connection_string_secrets: Vec<String>,
     ) -> Self {
         parameters.retain(|name, _| !secret_names.contains(name));
+        let folder = gogosql_abstractions::connection_options::connection_folder(descriptor);
+        parameters.remove(gogosql_abstractions::connection_options::FOLDER);
         Self {
             id: descriptor.id,
             display_name: descriptor.display_name.clone(),
@@ -356,18 +447,27 @@ impl StoredConnection {
             is_read_only: descriptor.is_read_only,
             secret_parameters: secret_names.to_vec(),
             connection_string_secrets,
+            folder,
         }
     }
 
     fn into_descriptor(self) -> ConnectionDescriptor {
-        ConnectionDescriptor {
+        let mut descriptor = ConnectionDescriptor {
             id: self.id,
             display_name: self.display_name,
             provider_id: ProviderId(self.provider_id),
             parameters: self.parameters,
             environment: self.environment,
             is_read_only: self.is_read_only,
+        };
+        // An earlier file's `Ui.Folder` parameter stands as it is (already a path).
+        if !self.folder.is_empty() {
+            gogosql_abstractions::connection_options::set_connection_folder(
+                &mut descriptor,
+                &self.folder,
+            );
         }
+        descriptor
     }
 }
 
@@ -670,6 +770,43 @@ mod tests {
     }
 
     #[test]
+    fn a_session_copy_gets_new_ids_and_its_own_passwords() {
+        let f = fixture();
+        let source = store(&f, f.secrets.clone());
+        let d = descriptor();
+        source.save(&d).unwrap();
+        let target = source.with_file(session_dir(&f.paths, uuid::Uuid::new_v4()).join(FILE_NAME));
+        let (map, refused) = source.copy_to(&target).unwrap();
+        assert!(refused.is_none());
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[0].0, d.id);
+        let copied = target.load().unwrap();
+        assert_eq!(copied[0].id, map[0].1);
+        assert_ne!(copied[0].id, d.id);
+        assert_eq!(copied[0].parameters.get("Password").unwrap(), "hunter2");
+        assert!(
+            !std::fs::read_to_string(target.path())
+                .unwrap()
+                .contains("hunter2")
+        );
+        // Deleting the copy's session leaves the source and its password alone.
+        assert_eq!(target.delete_all().unwrap(), 1);
+        assert!(!target.path().exists());
+        assert!(target.listing().unwrap().is_empty());
+        assert_eq!(
+            source.load().unwrap()[0]
+                .parameters
+                .get("Password")
+                .unwrap(),
+            "hunter2"
+        );
+        assert_eq!(
+            source.listing().unwrap(),
+            vec![(d.id, "staging".to_string())]
+        );
+    }
+
+    #[test]
     fn turning_off_remember_passwords_removes_the_one_already_stored() {
         let f = fixture();
         let store = store(&f, f.secrets.clone());
@@ -768,5 +905,40 @@ mod tests {
         assert_eq!(loaded[0].id, id);
         assert_eq!(loaded[0].environment, ConnectionEnvironment::Staging);
         assert_eq!(loaded[0].parameters["Server"], "db");
+    }
+
+    #[test]
+    fn a_single_folder_of_an_earlier_file_becomes_a_path_and_nested_ones_round_trip() {
+        use gogosql_abstractions::connection_options::{self as opts, connection_folder};
+        let f = fixture();
+        f.paths.ensure_created().unwrap();
+        let id = uuid::Uuid::new_v4();
+        let earlier_file = format!(
+            "[{{\"Id\": \"{id}\", \"DisplayName\": \"prod\", \"ProviderId\": \"sqlite\", \"Parameters\": {{ \"Ui.Folder\": \"Clients\" }}}}]"
+        );
+        std::fs::write(file(&f), earlier_file).unwrap();
+        let store = store(&f, f.secrets.clone());
+        let mut loaded = store.load().unwrap();
+        assert_eq!(connection_folder(&loaded[0]), ["Clients"]);
+        // Saved again: the path is written as its names, the parameter dropped.
+        opts::set_connection_folder(&mut loaded[0], &["Clients".into(), "ACME".into()]);
+        store.save(&loaded[0]).unwrap();
+        let text = std::fs::read_to_string(file(&f)).unwrap();
+        assert!(!text.contains("Ui.Folder"), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json[0]["Folder"], serde_json::json!(["Clients", "ACME"]));
+        assert_eq!(
+            connection_folder(&store.load().unwrap()[0]),
+            ["Clients", "ACME"]
+        );
+        // Back to the top level: no folder at all.
+        opts::set_connection_folder(&mut loaded[0], &[]);
+        store.save(&loaded[0]).unwrap();
+        assert!(connection_folder(&store.load().unwrap()[0]).is_empty());
+        assert!(
+            !std::fs::read_to_string(file(&f))
+                .unwrap()
+                .contains("Folder")
+        );
     }
 }

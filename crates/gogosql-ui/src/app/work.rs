@@ -31,6 +31,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod scope;
+
 /// A work session that is not in front: its live dock (connections stay open while the app
 /// runs), and the documents still waiting for their connection.
 struct Parked {
@@ -66,7 +68,7 @@ pub struct WorkState {
     last_activity: Instant,
     locked: bool,
     /// The quit confirmation, while it may be open.
-    quit_dialog: Option<u64>,
+    pub(super) quit_dialog: Option<u64>,
     idle_disconnected: bool,
     /// For each session with an open transaction: the last activity the idle time was measured
     /// from, and whether that idle stretch was warned about.
@@ -96,6 +98,8 @@ pub struct WorkState {
     /// change fades the main area in briefly.
     shown: Option<(bool, uuid::Uuid)>,
     shown_since: f64,
+    /// Each session's own saved connections: the lists of the others, copies and deletions.
+    scope: scope::Scope,
 }
 
 /// The inputs of the published sessions view: it is rebuilt only when one of them moves.
@@ -109,6 +113,8 @@ struct ViewKey {
     connections: usize,
     /// The saved connections' revision: a renamed connection shows its new name on the cards.
     saved: u64,
+    /// The open connections of every session (the status bar's parked indicator).
+    open: crate::state::SessionsKey,
 }
 
 impl Default for WorkState {
@@ -144,6 +150,7 @@ impl Default for WorkState {
             window_title: String::new(),
             shown: None,
             shown_since: 0.0,
+            scope: scope::Scope::default(),
         }
     }
 }
@@ -177,8 +184,21 @@ pub fn startup(app: &mut GoGoSqlApp) {
     for (position, record) in sessions.sessions.iter_mut().enumerate() {
         record.color = Some(sessions_view::color_of(record.color, position));
     }
+    // The connections saved before each session had its own stay with the session that held
+    // them then (the first, the default one), and so do the folders the explorer kept.
+    let owner = sessions.connections_owner();
+    sessions.connections_owner = owner;
+    if let Some(record) = sessions
+        .sessions
+        .iter_mut()
+        .find(|s| Some(s.id) == owner && s.folders.is_none())
+    {
+        record.folders = Some(crate::tools::explorer::legacy_folders(&app.state.paths));
+    }
     app.work.sessions = sessions;
     app.work.active = active;
+    scope::enter(app, active);
+    scope::load_listings(app);
     if !demo_skips_page(app) {
         // The start page, always: the user picks the session to open (the last one is
         // preselected, so Enter carries on where they left off).
@@ -205,7 +225,6 @@ pub fn startup(app: &mut GoGoSqlApp) {
         app.active_document = front;
         ask_reconnect(app, &record);
     }
-    restore_explorer_layout(app, active);
     app.work.last_saved = fingerprint(&mut app.work.sessions);
     publish(app);
 }
@@ -258,6 +277,22 @@ fn restore_explorer_layout(app: &mut GoGoSqlApp, id: uuid::Uuid) {
 /// Marks the published sessions view stale: the next frame rebuilds it.
 fn publish(app: &mut GoGoSqlApp) {
     app.work.revision = app.work.revision.wrapping_add(1);
+    let files: Vec<(uuid::Uuid, std::path::PathBuf)> = app
+        .work
+        .sessions
+        .sessions
+        .iter()
+        .map(|s| {
+            (
+                s.id,
+                app.work.sessions.connections_file(&app.state.paths, s.id),
+            )
+        })
+        .collect();
+    if *app.state.session_files != files {
+        app.state.session_files = Arc::new(files);
+        app.state.session_files_rev += 1;
+    }
 }
 
 /// Rebuilds the sessions view when what it shows changed, and keeps the window title on the
@@ -278,6 +313,7 @@ fn refresh_view(app: &mut GoGoSqlApp, ctx: &egui::Context) {
             .get(&app.work.active)
             .map_or(0, HashSet::len),
         saved: app.state.saved_connections_rev,
+        open: app.state.sessions_key(),
     };
     if app.work.view_key == Some(key) {
         return;
@@ -349,8 +385,18 @@ fn build_view(app: &GoGoSqlApp, today: chrono::NaiveDate) -> sessions_view::Sess
             if names.iter().any(|(n, _)| *n == id) {
                 continue;
             }
-            if let Some(d) = app.state.saved_connections.iter().find(|d| d.id == id) {
-                names.push((id, crate::workspace::connection_name(d)));
+            if record.id == app.state.work_session {
+                if let Some(d) = app.state.saved_connections.iter().find(|d| d.id == id) {
+                    names.push((id, crate::workspace::connection_name(d)));
+                }
+            } else if let Some((_, name)) = app
+                .work
+                .scope
+                .listings
+                .get(&record.id)
+                .and_then(|l| l.iter().find(|(c, _)| *c == id))
+            {
+                names.push((id, crate::workspace::stored_connection_name(name, &id)));
             }
         }
         let connections: Vec<String> = names.into_iter().map(|(_, n)| n).collect();
@@ -370,7 +416,7 @@ fn build_view(app: &GoGoSqlApp, today: chrono::NaiveDate) -> sessions_view::Sess
         sessions.push(SessionSummary {
             id: record.id,
             name: record.name.clone(),
-            color: sessions_view::color_of(record.color, position),
+            color: sessions_view::session_color(record.color, record.custom_color, position),
             active,
             last: record.id == app.work.active,
             counts: sessions_view::counts(connections.len(), tabs.len()),
@@ -382,11 +428,32 @@ fn build_view(app: &GoGoSqlApp, today: chrono::NaiveDate) -> sessions_view::Sess
             connections,
             tabs,
             last_used: last_used.text(),
+            saved_connections: scope::count(app, record.id),
         });
     }
+    let parked = app
+        .state
+        .parked_connections()
+        .into_iter()
+        .map(|(owner, open)| sessions_view::ParkedConnections {
+            session: app
+                .work
+                .sessions
+                .sessions
+                .iter()
+                .find(|s| s.id == owner)
+                .map(|s| s.name.clone())
+                .unwrap_or_default(),
+            connections: open
+                .iter()
+                .map(|s| crate::workspace::connection_name(s.descriptor()))
+                .collect(),
+        })
+        .collect();
     sessions_view::SessionsView {
         sessions,
         window_title,
+        parked,
     }
 }
 
@@ -417,7 +484,7 @@ fn open_session(app: &mut GoGoSqlApp, id: uuid::Uuid) {
         app.work.active = id;
         app.work.sessions.active = Some(id);
         app.work.loaded = true;
-        restore_explorer_layout(app, id);
+        scope::enter(app, id);
         ask_reconnect(app, &record);
         save(app);
     }
@@ -488,7 +555,21 @@ pub(super) fn demo_sessions(app: &mut GoGoSqlApp) {
             ..Default::default()
         },
     ];
-    app.state.saved_connections_mut().extend(connections);
+    // Each session owns its connections: the first is in front, the others' are listed.
+    for session in &sessions[1..] {
+        let listing = connections
+            .iter()
+            .filter(|c| session.connection_ids.contains(&c.id))
+            .map(|c| (c.id, c.display_name.clone()))
+            .collect();
+        app.work.scope.listings.insert(session.id, listing);
+    }
+    app.state.saved_connections_mut().extend(
+        connections
+            .into_iter()
+            .filter(|c| sessions[0].connection_ids.contains(&c.id)),
+    );
+    app.state.set_work_session(sessions[0].id);
     app.work.active = sessions[0].id;
     app.work.sessions = WorkSessions {
         active: Some(sessions[0].id),
@@ -571,15 +652,17 @@ fn sql_editor(
         saved_text,
         caret,
         row_limit,
+        script,
         ..
     } = snapshot
     else {
         return None;
     };
     let id = app.ids.next_id();
-    let source = match (path, title) {
-        (Some(p), _) => TitleSource::File(p.clone()),
-        (None, Some(t)) => TitleSource::Custom(t.clone()),
+    let source = match (path, title, script) {
+        (Some(p), _, _) => TitleSource::File(p.clone()),
+        (None, Some(t), _) => TitleSource::Custom(t.clone()),
+        (None, None, Some(name)) => TitleSource::Script(name.clone()),
         _ => {
             app.untitled += 1;
             TitleSource::Untitled(app.untitled)
@@ -623,7 +706,7 @@ fn document_for(
                     id,
                     session,
                     node,
-                    crate::documents::table_designer::DesignerTab::Structure,
+                    crate::documents::table_designer::DesignerTab::Columns,
                 ),
             ),
             None => Box::new(
@@ -884,7 +967,7 @@ pub fn save(app: &mut GoGoSqlApp) {
     }
     let open_now: HashSet<uuid::Uuid> = app
         .state
-        .sessions()
+        .all_sessions()
         .iter()
         .map(|s| s.descriptor().id)
         .collect();
@@ -892,9 +975,11 @@ pub fn save(app: &mut GoGoSqlApp) {
     let active_document = app.active_document;
     let mut sessions = std::mem::take(&mut app.work.sessions);
     let explorer_layout = serde_json::to_value(app.state.settings.ext.explorer_layout).ok();
+    let folders = scope::folders_of(app);
     for record in sessions.sessions.iter_mut() {
         if record.id == active {
             record.explorer_layout = explorer_layout.clone();
+            record.folders = Some(folders.clone());
             record_live(
                 record,
                 &app.dock,
@@ -1027,8 +1112,8 @@ pub fn connect_abandoned(app: &mut GoGoSqlApp, connection: uuid::Uuid) {
 /// A session opened: remembered for the work session, and its default auto-commit applied.
 pub fn on_connected(app: &mut GoGoSqlApp, session: &Arc<Session>) {
     let id = session.descriptor().id;
-    let active = app.work.active;
-    app.work.opened.entry(active).or_default().insert(id);
+    let owner = app.state.owner_of(id);
+    app.work.opened.entry(owner).or_default().insert(id);
     let rules = crate::workspace::safety::rules(&app.state, session.descriptor());
     if !rules.auto_commit && session.auto_commit() {
         let worker = session.clone();
@@ -1073,6 +1158,11 @@ struct Risks {
     grid_edits: Option<DocumentId>,
     /// Some work session holds unapplied grid edits.
     any_grid_edits: bool,
+    /// The documents of the front work session whose unsaved work would be lost: asked about
+    /// through the shared close question, which can save them.
+    unsaved: Vec<DocumentId>,
+    /// A parked work session holds such a document (it can only be discarded from here).
+    parked_unsaved: bool,
 }
 
 /// What quitting would lose: open transactions, unapplied grid edits, and documents whose unsaved
@@ -1083,8 +1173,16 @@ fn at_risk(app: &GoGoSqlApp) -> Risks {
         for d in docking::documents(dock) {
             let transaction = d.status().pending_transaction;
             let edits = d.has_unapplied_grid_edits();
-            if transaction || edits || (d.has_unsaved_work() && !d.restores_unsaved_work()) {
+            let unsaved = super::closing::loses_work(d);
+            if transaction || edits || unsaved {
                 risks.titles.push(d.title());
+            }
+            if unsaved {
+                if front {
+                    risks.unsaved.push(d.id());
+                } else {
+                    risks.parked_unsaved = true;
+                }
             }
             risks.transactions |= transaction;
             if edits {
@@ -1100,7 +1198,7 @@ fn at_risk(app: &GoGoSqlApp) -> Risks {
         check(&parked.dock, false);
     }
     // A transaction opened outside any tab (a session in manual-commit mode).
-    for s in app.state.sessions().iter() {
+    for s in app.state.all_sessions().iter() {
         if s.has_pending_transaction() {
             risks.transactions = true;
             let name = tf(
@@ -1166,6 +1264,10 @@ pub fn on_quit(app: &mut GoGoSqlApp) {
             vec![wb(W::QuitResolving(true))],
         )
         .alternative(t("Quit_RollbackAndQuit"), vec![wb(W::QuitResolving(false))])
+    } else if !risks.parked_unsaved {
+        // Only documents in front: the shared close question, which can save them.
+        super::closing::ask(app, risks.unsaved, true);
+        return;
     } else {
         Confirmation::new(
             t("Shell_UnsavedTitle"),
@@ -1324,6 +1426,7 @@ pub fn frame(app: &mut GoGoSqlApp, ctx: &egui::Context) {
                 })),
         }
     }
+    scope::poll(app);
     attach_sessions(app);
     refresh_view(app, ctx);
     unbounded_warning(app);
@@ -1522,7 +1625,7 @@ fn idle(app: &mut GoGoSqlApp, ctx: &egui::Context) {
         let busy = busy_owners(app);
         let ids: Vec<uuid::Uuid> = app
             .state
-            .sessions()
+            .all_sessions()
             .iter()
             .filter(|s| !s.has_pending_transaction() && !busy.contains(&s.id().to_string()))
             .map(|s| s.id())
@@ -1556,7 +1659,7 @@ fn idle_transactions(app: &mut GoGoSqlApp) {
         return;
     }
     app.work.transactions_checked = Instant::now();
-    let sessions = app.state.sessions();
+    let sessions = app.state.all_sessions();
     app.work.transactions.retain(|id, _| {
         sessions
             .iter()
@@ -1726,7 +1829,7 @@ fn switch_to(app: &mut GoGoSqlApp, id: uuid::Uuid) {
     }
     app.work.active = id;
     app.work.sessions.active = Some(id);
-    restore_explorer_layout(app, id);
+    scope::enter(app, id);
     publish(app);
     save(app);
     let name = app
@@ -1955,36 +2058,46 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
             }
         }
         W::MoveConnection { id, folder } => {
-            update_connection(app, id, |d| {
-                if folder.trim().is_empty() {
-                    d.parameters.remove(opts::FOLDER);
-                } else {
-                    d.parameters
-                        .insert(opts::FOLDER.into(), folder.trim().to_string());
-                }
-            });
+            // A new folder (from "New folder…") is validated by its prompt; a path from
+            // elsewhere is cleaned the same way.
+            let folder = opts::split_folder(&opts::join_folder(&folder));
+            update_connection(app, id, |d| opts::set_connection_folder(d, &folder));
         }
         W::RenameConnection { id, name } => {
             if !name.trim().is_empty() {
                 update_connection(app, id, |d| d.display_name = name.trim().to_string());
             }
         }
-        W::RenameFolder { from, to } => {
-            use crate::tools::connections::renamed_folder;
-            let to = to.trim().to_string();
-            let moves: Vec<(uuid::Uuid, String)> = app
-                .state
-                .saved_connections
-                .iter()
-                .filter_map(|d| {
-                    renamed_folder(&d.parameter(opts::FOLDER, ""), &from, &to).map(|r| (d.id, r))
-                })
-                .collect();
-            for (id, renamed) in moves {
-                update_connection(app, id, move |d| {
-                    d.parameters.insert(opts::FOLDER.into(), renamed);
-                });
+        W::CreateFolder(path) => {
+            if let Some((name, parent)) = path.split_last()
+                && crate::tools::folders::name_problem(&app.state, parent, name, None).is_none()
+            {
+                app.state.connection_folders.add(path);
+                save(app);
             }
+        }
+        W::MoveFolder { from, to } => move_folder(app, &from, &to),
+        W::DeleteFolder(path) => {
+            let (connections, subfolders) = crate::tools::folders::contents(&app.state, &path);
+            if connections.is_empty() && subfolders == 0 {
+                delete_folder(app, &path, false);
+            } else {
+                let dialog = crate::tools::folders::delete_confirmation(
+                    &path,
+                    connections.len(),
+                    subfolders,
+                );
+                app.overlays.push(Box::new(dialog), now);
+            }
+        }
+        W::DeleteFolderWith { path, forget } => delete_folder(app, &path, forget),
+        W::ToggleFolder(path) => {
+            let folders = &mut app.state.connection_folders;
+            if !folders.collapsed.remove(&path) {
+                folders.collapsed.insert(path);
+            }
+            folders.rev += 1;
+            save(app);
         }
         W::TogglePrivacy => {
             app.state.settings.ext.privacy_mode = !app.state.settings.ext.privacy_mode;
@@ -2044,7 +2157,11 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
                 app.active_document = Some(doc);
             }
         }
-        W::NewWorkSession(name, color) => {
+        W::NewWorkSession {
+            name,
+            color,
+            copy_from,
+        } => {
             let id = uuid::Uuid::new_v4();
             let name = if name.trim().is_empty() {
                 tf(
@@ -2055,26 +2172,46 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
                 name.trim().to_string()
             };
             let color = color.unwrap_or_else(|| {
-                sessions_view::next_color(
+                crate::theme::SessionColor::Palette(sessions_view::next_color(
                     app.work
                         .sessions
                         .sessions
                         .iter()
                         .enumerate()
                         .map(|(i, s)| sessions_view::color_of(s.color, i)),
-                )
+                ))
             });
+            let (palette, custom) = match color {
+                crate::theme::SessionColor::Palette(i) => (i, None),
+                crate::theme::SessionColor::Custom(c) => (
+                    sessions_view::color_of(None, app.work.sessions.sessions.len()),
+                    Some(c),
+                ),
+            };
             app.work.sessions.sessions.push(WorkSessionRecord {
                 id,
                 name,
-                color: Some(color),
+                color: Some(palette),
+                custom_color: custom,
                 ..Default::default()
             });
+            if let Some(from) =
+                copy_from.filter(|f| app.work.sessions.sessions.iter().any(|s| s.id == *f))
+            {
+                save(app);
+                scope::copy(app, from, id);
+            }
             open_session(app, id);
         }
         W::SetWorkSessionColor(id, color) => {
             if let Some(r) = app.work.sessions.sessions.iter_mut().find(|s| s.id == id) {
-                r.color = Some(color % crate::theme::SESSION_COLOR_COUNT);
+                match color {
+                    crate::theme::SessionColor::Palette(i) => {
+                        r.color = Some(i % crate::theme::SESSION_COLOR_COUNT);
+                        r.custom_color = None;
+                    }
+                    crate::theme::SessionColor::Custom(c) => r.custom_color = Some(c),
+                }
             }
             save(app);
             publish(app);
@@ -2100,6 +2237,7 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
             {
                 copy.id = uuid::Uuid::new_v4();
                 copy.name = tf("WorkSession_CopyName", &[&copy.name]);
+                copy.custom_color = None;
                 copy.color = Some(sessions_view::next_color(
                     app.work
                         .sessions
@@ -2108,12 +2246,14 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
                         .enumerate()
                         .map(|(i, s)| sessions_view::color_of(s.color, i)),
                 ));
+                let copy_id = copy.id;
                 app.work.sessions.sessions.push(copy);
+                scope::copy(app, id, copy_id);
             }
             save(app);
             publish(app);
         }
-        W::DeleteWorkSession(id) => {
+        W::DeleteWorkSession(id, discard) => {
             if id == app.work.active || app.work.sessions.sessions.len() <= 1 {
                 app.state.notify_simple(
                     NotificationSeverity::Warning,
@@ -2123,6 +2263,34 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
                 );
                 return;
             }
+            // A parked session cannot save its documents from here: unsaved work is listed and
+            // only lost once the user says so (the same rule as closing a tab).
+            let unsaved: Vec<String> = app
+                .work
+                .parked
+                .get(&id)
+                .map(|p| {
+                    docking::documents(&p.dock)
+                        .filter(|d| super::closing::loses_work(*d))
+                        .map(|d| d.title())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !discard && !unsaved.is_empty() {
+                let confirmation = Confirmation::new(
+                    tf("Shell_SaveChangesManyTitle", &[&unsaved.len().to_string()]),
+                    format!(
+                        "{}\n\n• {}",
+                        t("Shell_SaveChangesManyMessage"),
+                        unsaved.join("\n• ")
+                    ),
+                    t("Shell_DiscardAll"),
+                    vec![wb(W::DeleteWorkSession(id, true))],
+                );
+                let now = app.now();
+                app.overlays.push(Box::new(confirmation), now);
+                return;
+            }
             if let Some(mut parked) = app.work.parked.remove(&id) {
                 for (_, tab) in parked.dock.iter_all_tabs_mut() {
                     if let Tab::Document(d) = tab {
@@ -2130,6 +2298,7 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
                     }
                 }
             }
+            scope::forget(app, id);
             app.work.sessions.sessions.retain(|s| s.id != id);
             app.work.opened.remove(&id);
             save(app);
@@ -2189,6 +2358,62 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
         W::SettingsChanged => {
             crate::workspace::prefs::apply(&app.state.ctx, &app.state.settings);
         }
+    }
+}
+
+/// Renames or moves folder `from` to `to`: every connection and folder inside it follows,
+/// keeping its own nesting. Refused when `to` is inside `from` or names a sibling already there
+/// (the menus and the drops never offer that; the rule is checked here once more).
+fn move_folder(app: &mut GoGoSqlApp, from: &[String], to: &[String]) {
+    let Some((name, parent)) = to.split_last() else {
+        return;
+    };
+    let renamed_only = from.len() == to.len() && from[..from.len() - 1] == *parent;
+    let except = renamed_only.then(|| from[from.len() - 1].as_str());
+    if from.is_empty()
+        || from == to
+        || opts::folder_within(to, from)
+        || crate::tools::folders::name_problem(&app.state, parent, name, except).is_some()
+    {
+        return;
+    }
+    rebase_folder(app, from, to);
+}
+
+/// Moves everything in `from` to `to` (the top level when empty): the connections, the user's
+/// folders and the closed ones.
+fn rebase_folder(app: &mut GoGoSqlApp, from: &[String], to: &[String]) {
+    let moves: Vec<(uuid::Uuid, Vec<String>)> = app
+        .state
+        .saved_connections
+        .iter()
+        .filter_map(|d| {
+            opts::rebased_folder(&opts::connection_folder(d), from, to).map(|p| (d.id, p))
+        })
+        .collect();
+    for (id, path) in moves {
+        update_connection(app, id, move |d| opts::set_connection_folder(d, &path));
+    }
+    app.state
+        .connection_folders
+        .remap(|f| opts::rebased_folder(f, from, to).or_else(|| Some(f.clone())));
+    save(app);
+}
+
+/// Deletes folder `path`: its connections are forgotten with it (`forget`), or everything inside
+/// moves to the top level keeping its own nesting.
+fn delete_folder(app: &mut GoGoSqlApp, path: &[String], forget: bool) {
+    if forget {
+        let (connections, _) = crate::tools::folders::contents(&app.state, path);
+        for id in connections {
+            app.dispatch(AppCommand::DeleteConnectionConfirmed(id));
+        }
+        app.state
+            .connection_folders
+            .remap(|f| (!opts::folder_within(f, path)).then(|| f.clone()));
+        save(app);
+    } else {
+        rebase_folder(app, path, &[]);
     }
 }
 

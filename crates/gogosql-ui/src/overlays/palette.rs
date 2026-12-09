@@ -22,6 +22,8 @@ use std::sync::Arc;
 enum Target {
     Document(DocumentId),
     Command(fn() -> AppCommand),
+    /// A command of the active connection's engine, on that connection.
+    Engine(crate::engine_commands::EngineCommand, Arc<Session>),
     Bookmark(gogosql_persistence::Bookmark),
     Connection(gogosql_abstractions::ConnectionDescriptor),
     Object(Arc<Session>, MetadataNode),
@@ -212,6 +214,19 @@ impl Palette {
                 target: Target::Command(make),
             });
         }
+        // The engine-only commands, listed only when the active connection's engine has them.
+        if let Some(session) = crate::workbench::active_session(state) {
+            for c in crate::engine_commands::EngineCommand::ALL {
+                if c.applies(&session) {
+                    fixed.push(Entry {
+                        icon: c.icon(),
+                        text: t(c.label_key()).to_string(),
+                        detail: t("Palette_Command").to_string(),
+                        target: Target::Engine(c, session.clone()),
+                    });
+                }
+            }
+        }
         for o in crate::workspace::plugins::offers(state) {
             fixed.push(Entry {
                 icon: ph::PUZZLE_PIECE,
@@ -360,6 +375,7 @@ impl Palette {
         match entry.target {
             Target::Document(id) => state.send(wb(W::FocusDocument(id))),
             Target::Command(make) => state.send(make()),
+            Target::Engine(c, session) => state.send(c.command(&session)),
             Target::Bookmark(b) => state.send(wb(W::OpenBookmark(b))),
             Target::Connection(d) => state.send(AppCommand::Connect(d)),
             Target::Plugin(plugin, entry) => state.send(wb(W::RunPlugin { plugin, entry })),

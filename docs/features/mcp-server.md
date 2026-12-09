@@ -28,8 +28,9 @@ gogosql --mcp-stdio [--connection NAME]... [--allow-writes] [--max-rows N]
 ```
 
 The agent starts GoGoSql as a child process and talks to it over standard input and output. No
-window and no port open. The tools use the **saved connections** (passwords come from the system
-keychain); each opens on first use and closes when the agent ends the process.
+window and no port open. The tools use the **saved connections** of the work session the window
+had in front last (passwords come from the system keychain); each opens on first use and closes
+when the agent ends the process.
 
 - **`--connection NAME`** (also `-c NAME` or `--connection=NAME`; repeatable) narrows the connections the preferences allow. It never
   widens them: a connection must be allowed by both. Both lists are matched against the saved
@@ -339,6 +340,10 @@ DuckDB's `PIVOT` and `UNPIVOT` statements are reads; a file they scan needs *Imp
 - **Server statements.** MySQL `INSTALL` / `UNINSTALL PLUGIN` or `COMPONENT`, `RESET MASTER`,
   `RESET REPLICA`, `START REPLICA` / `GROUP_REPLICATION` need server configuration; `RENAME USER`
   needs the security power. DuckDB `INSTALL` / `LOAD` need the extensions power.
+- **Follows the session in front.** Inside the window the server works on the work session in
+  front: its saved connections and the connections open in it. Switching session hands the
+  server the other session's connections; connections parked in another session are not
+  reachable until you switch back. The preferences (mode, powers, allowed names) are shared.
 - **Allowed connections.** *Connections MCP clients may use* is a menu of the saved connections,
   each with a check box; with none ticked it reads *All connections* and every connection is
   allowed. A name kept in the list that matches no saved connection stays listed so it can be

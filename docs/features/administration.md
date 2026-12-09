@@ -12,7 +12,8 @@ production tags.
 Charts the server's load, lists its sessions, locks, expensive queries and waits, and ends a
 session when needed.
 
-- **Where:** Database > Activity Monitor.
+- **Where:** Database > Activity Monitor; disabled, with the reason on hover, on engines that
+  cannot list their sessions.
 - **How:** five tabs, all read again on one interval (Every N s, or Manual with Refresh now):
   - **Overview:** three small charts over the last 120 refreshes — Connections (all and
     active), Transactions per second, and I/O per second (reads and writes), each with its latest
@@ -211,6 +212,9 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   shorter months (a task on the 31st runs on 28 February, then on 31 March). A time skipped
   when the clocks go forward runs one hour later. Tasks run only while GoGoSql is open; a run missed while it was closed happens at the
   next launch, marked as missed. Runs use their own connection, never the one you are working in.
+  A task belongs to the work session that owns its connection and runs whichever session is in
+  front: its connection is read from that session's saved connections in the background
+  (`GGS-SCHED-0001` when no session has it any more).
   A SQL script goes through the connection's safety rules when it starts: a rule that blocks
   what it does refuses the run (`GGS-SCHED-0005`), and a connection whose rules ask for
   confirmation first (Production by default) refuses a script that writes, since nobody is

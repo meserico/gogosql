@@ -41,6 +41,8 @@ pub struct AppState {
     pub tasks: Arc<BackgroundTaskService>,
     pub stores: Stores,
     pub settings: UserSettings,
+    /// Application updates: the check, the download and the restart into a new version.
+    pub updates: crate::updates::UpdateController,
     /// Shared, so a view can hold the list while it acts on the state; changed only through
     /// `Arc::make_mut` or a new list, so a view holding the old one sees a different pointer.
     /// Changed through [`Self::set_saved_connections`] or [`Self::saved_connections_mut`],
@@ -49,6 +51,10 @@ pub struct AppState {
     /// Bumped by every change to `saved_connections`: a view that keeps no clone of the list
     /// keys its cache on this (an `Arc` address can repeat, and an in-place change keeps it).
     pub saved_connections_rev: u64,
+    /// The user's connection folders (empty ones kept) and the folders closed in the trees:
+    /// shared by the Connections tool and every explorer layout, changed only by the folder
+    /// commands and kept in the explorer's preferences file.
+    pub connection_folders: crate::tools::folders::ConnectionFolders,
     /// The Messages tool's log, capped at [`MESSAGES_CAP`]: the oldest line leaves from the
     /// front in constant time.
     pub messages: std::collections::VecDeque<MessageEntry>,
@@ -77,6 +83,8 @@ pub struct AppState {
     pub connects_in_flight: std::collections::HashSet<uuid::Uuid>,
     /// Saved connections whose password the shell is asking for ("Ask every time").
     pub connects_prompting: std::collections::HashSet<uuid::Uuid>,
+    /// Documents whose tab waits for a save before it closes (shown as saving on the tab).
+    pub closing_documents: std::collections::HashSet<crate::documents::DocumentId>,
     /// Sessions being closed in the background: no view may pick them again.
     closing_sessions: std::collections::HashSet<uuid::Uuid>,
     /// Changes whenever `closing_sessions` does.
@@ -84,14 +92,26 @@ pub struct AppState {
     /// The open sessions as last listed, with the key they were listed for: rebuilt only when
     /// the manager's list or the closing set changes (**Observer**, GoF, by version counters),
     /// so the views that ask every frame neither allocate nor take the manager's lock.
-    sessions_cache: parking_lot::Mutex<Option<(SessionsKey, SessionList)>>,
+    sessions_cache: parking_lot::Mutex<Option<(SessionsKey, SessionList, SessionList)>>,
+    /// Every work session and its connections file, as the work sessions last listed them (the
+    /// scheduler finds a task's connection in the session that owns it).
+    pub session_files: Arc<Vec<(uuid::Uuid, std::path::PathBuf)>>,
+    /// Bumped whenever `session_files` or a session's list on disk changes.
+    pub session_files_rev: u64,
+    /// The work session in front: only its open connections are shown (see [`Self::sessions`]).
+    pub work_session: uuid::Uuid,
+    /// Bumped by every change of `work_session`.
+    work_session_rev: u64,
+    /// The work session each open connection (by saved-connection id) was opened in: the
+    /// connections of another session stay open, parked, while it is not in front.
+    connection_owners: std::collections::HashMap<uuid::Uuid, uuid::Uuid>,
     /// Imports, exports and scripts (one service, shared by the wizards and the history).
     pub transfer: Arc<gogosql_transfer::TransferService>,
     commands: Vec<AppCommand>,
 }
 
 /// See [`AppState::sessions_key`].
-pub type SessionsKey = (u64, u64);
+pub type SessionsKey = (u64, u64, u64);
 
 /// The open sessions, shared (see [`AppState::sessions`]).
 pub type SessionList = Arc<[Arc<Session>]>;
@@ -124,6 +144,7 @@ impl AppState {
 
         Self {
             ctx,
+            updates: crate::updates::UpdateController::new(paths.user_data_dir()),
             paths,
             registry,
             connections,
@@ -134,6 +155,7 @@ impl AppState {
             settings,
             saved_connections: Arc::default(),
             saved_connections_rev: 0,
+            connection_folders: Default::default(),
             messages: std::collections::VecDeque::new(),
             messages_rev: 0,
             messages_cleared: 0,
@@ -147,9 +169,15 @@ impl AppState {
             pending_studio: Vec::new(),
             connects_in_flight: Default::default(),
             connects_prompting: Default::default(),
+            closing_documents: Default::default(),
             closing_sessions: Default::default(),
             closing_revision: 0,
             sessions_cache: Default::default(),
+            work_session: uuid::Uuid::nil(),
+            session_files: Default::default(),
+            session_files_rev: 0,
+            work_session_rev: 0,
+            connection_owners: Default::default(),
             transfer: Arc::new(gogosql_transfer::TransferService::new(Arc::new(
                 gogosql_transfer::FormatRegistry::with_colors(crate::theme::export_colors()),
             ))),
@@ -181,30 +209,93 @@ impl AppState {
         Pending::new(self.tasks.run(descriptor, work))
     }
 
-    /// The open sessions, in the order they were opened (a shared, cached list).
+    /// The open sessions of the work session in front, in the order they were opened (a
+    /// shared, cached list). Another session's connections stay open but are not listed.
     pub fn sessions(&self) -> SessionList {
+        self.cached_sessions().1
+    }
+
+    /// Every open session, of every work session (closing, quitting, idle checks).
+    pub fn all_sessions(&self) -> SessionList {
+        self.cached_sessions().0
+    }
+
+    /// `(all, of the session in front)`, rebuilt only when the key moved.
+    fn cached_sessions(&self) -> (SessionList, SessionList) {
         let key = self.sessions_key();
         let mut cache = self.sessions_cache.lock();
-        if let Some((cached, list)) = cache.as_ref()
+        if let Some((cached, all, current)) = cache.as_ref()
             && *cached == key
         {
-            return list.clone();
+            return (all.clone(), current.clone());
         }
-        let list: SessionList = self
+        let all: SessionList = self
             .connections
             .sessions()
             .iter()
             .filter(|&s| !self.closing_sessions.contains(&s.id()))
             .cloned()
             .collect();
-        *cache = Some((key, list.clone()));
-        list
+        let current: SessionList = all
+            .iter()
+            .filter(|s| self.owner_of(s.descriptor().id) == self.work_session)
+            .cloned()
+            .collect();
+        *cache = Some((key, all.clone(), current.clone()));
+        (all, current)
+    }
+
+    /// The work session a saved connection was opened in (the one in front when unknown).
+    pub fn owner_of(&self, descriptor_id: uuid::Uuid) -> uuid::Uuid {
+        self.connection_owners
+            .get(&descriptor_id)
+            .copied()
+            .unwrap_or(self.work_session)
+    }
+
+    /// A connection is being opened in the work session in front: it belongs to it from now
+    /// on, wherever the user goes before it lands.
+    pub fn claim_connection(&mut self, descriptor_id: uuid::Uuid) {
+        let owner = self.work_session;
+        if self.connection_owners.insert(descriptor_id, owner) != Some(owner) {
+            self.work_session_rev += 1;
+        }
+    }
+
+    /// Puts another work session in front: the views list its open connections from now on.
+    pub fn set_work_session(&mut self, id: uuid::Uuid) {
+        if self.work_session != id {
+            self.work_session = id;
+            self.work_session_rev += 1;
+            self.sessions_version += 1;
+        }
+    }
+
+    /// The open connections of the work sessions not in front, grouped by session, in the
+    /// order they were opened.
+    pub fn parked_connections(&self) -> Vec<(uuid::Uuid, Vec<Arc<Session>>)> {
+        let mut parked: Vec<(uuid::Uuid, Vec<Arc<Session>>)> = Vec::new();
+        for s in self.all_sessions().iter() {
+            let owner = self.owner_of(s.descriptor().id);
+            if owner == self.work_session {
+                continue;
+            }
+            match parked.iter_mut().find(|(o, _)| *o == owner) {
+                Some((_, list)) => list.push(s.clone()),
+                None => parked.push((owner, vec![s.clone()])),
+            }
+        }
+        parked
     }
 
     /// Changes whenever [`Self::sessions`] may list something else: a view that derives its own
     /// list from the sessions rebuilds it only when this changes.
     pub fn sessions_key(&self) -> SessionsKey {
-        (self.connections.revision(), self.closing_revision)
+        (
+            self.connections.revision(),
+            self.closing_revision,
+            self.work_session_rev,
+        )
     }
 
     /// Hides a session from every view while it closes in the background.

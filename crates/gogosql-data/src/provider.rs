@@ -4,8 +4,9 @@
 use crate::driver::DriverConnection;
 use gogosql_abstractions::{
     CancellationToken, ConnectionDescriptor, ConnectionParameter, ExceptionTranslator,
-    ExecutionPlan, GgsResult, MetadataNode, MetadataNodeKind, ObjectDetail, ProviderCapabilities,
-    ProviderId, RoutineDefinition, ScriptKind, ServerInfo, TableDefinition, Value,
+    ExecutionPlan, GgsResult, ImportedConnection, MetadataNode, MetadataNodeKind, ObjectDetail,
+    ProviderCapabilities, ProviderId, RoutineDefinition, ScriptKind, ServerInfo, TableDefinition,
+    Value,
 };
 use gogosql_sql::Dialect;
 use std::sync::Arc;
@@ -18,6 +19,14 @@ pub trait DatabaseProvider: Send + Sync {
     fn dialect(&self) -> Arc<dyn Dialect>;
     /// The fields of the connection form, in display order.
     fn connection_parameters(&self) -> Vec<ConnectionParameter>;
+    /// Reads a connection string the user pasted (the engine's `keyword=value;` form, its
+    /// URI…) into this engine's form values, listing what it understood and what it left out.
+    /// **Strategy** (GoF): each engine brings its own reader, chosen through the provider; the
+    /// default reads nothing ([`crate::errors::import_not_supported`]). A reader that fills no
+    /// field fails with [`crate::errors::import_nothing_recognised`].
+    fn import_connection_string(&self, _text: &str) -> GgsResult<ImportedConnection> {
+        Err(crate::errors::import_not_supported())
+    }
     /// A connection string without secrets, for diagnostics.
     fn describe_connection(&self, descriptor: &ConnectionDescriptor) -> String;
     /// The engine's own parameters of `descriptor` whose value makes connecting load or run
@@ -147,6 +156,15 @@ pub trait CatalogReader: Send + Sync {
         _node: &MetadataNode,
     ) -> GgsResult<Option<TableDefinition>> {
         Ok(None)
+    }
+    /// The names of the collations a column can be given, sorted, for the table designer's
+    /// Collation field; empty where the engine has none to list (the default).
+    fn collations(
+        &self,
+        _conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+    ) -> GgsResult<Vec<String>> {
+        Ok(Vec::new())
     }
     /// Finds tables, views and routines whose name contains `text` (case ignored) anywhere on the
     /// server, at most `limit` of them, so the explorer can reveal objects it never loaded.

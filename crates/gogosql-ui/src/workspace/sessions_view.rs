@@ -44,7 +44,7 @@ impl TabSummary {
 pub struct SessionSummary {
     pub id: uuid::Uuid,
     pub name: String,
-    pub color: u8,
+    pub color: crate::theme::SessionColor,
     pub active: bool,
     /// The session open now or, before one is opened, the one used last: the start page
     /// selects its card.
@@ -58,6 +58,16 @@ pub struct SessionSummary {
     pub counts: String,
     /// "Today", "Yesterday", "3 days ago"…
     pub last_used: String,
+    /// How many saved connections the session owns (the delete confirmation states it).
+    pub saved_connections: usize,
+}
+
+/// The open connections of a session not in front (the status bar's indicator).
+#[derive(Debug, Clone)]
+pub struct ParkedConnections {
+    pub session: String,
+    /// Connection names, masked in privacy mode.
+    pub connections: Vec<String>,
 }
 
 /// Every work session, the one in front marked.
@@ -66,6 +76,15 @@ pub struct SessionsView {
     pub sessions: Vec<SessionSummary>,
     /// "GoGoSql — <session>", the window title.
     pub window_title: String,
+    /// The connections other sessions keep open, by session.
+    pub parked: Vec<ParkedConnections>,
+}
+
+impl SessionsView {
+    /// How many connections the sessions not in front keep open.
+    pub fn parked_count(&self) -> usize {
+        self.parked.iter().map(|p| p.connections.len()).sum()
+    }
 }
 
 impl SessionsView {
@@ -87,6 +106,19 @@ pub fn get(ctx: &egui::Context) -> Arc<SessionsView> {
 /// The colour a session shows: its own, or for sessions saved before colours one by position.
 pub fn color_of(stored: Option<u8>, position: usize) -> u8 {
     stored.unwrap_or((position % usize::from(crate::theme::SESSION_COLOR_COUNT)) as u8)
+}
+
+/// A stored session's colour: the one the user picked, or its palette colour (see
+/// [`color_of`]).
+pub fn session_color(
+    stored: Option<u8>,
+    custom: Option<[u8; 3]>,
+    position: usize,
+) -> crate::theme::SessionColor {
+    match custom {
+        Some(c) => crate::theme::SessionColor::Custom(c),
+        None => crate::theme::SessionColor::Palette(color_of(stored, position)),
+    }
 }
 
 /// The colour for a new session: the first no session uses, or the next in turn when all are.

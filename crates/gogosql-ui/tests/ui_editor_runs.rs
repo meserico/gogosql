@@ -299,7 +299,10 @@ fn a_finished_sqlcmd_expansion_runs_only_its_own_editor() {
                 });
                 // The application's routing: a forced run goes to the editor it names.
                 for command in app.take_commands() {
-                    if let AppCommand::ExecuteForced { document, scope } = command {
+                    if let AppCommand::ExecuteForced {
+                        document, scope, ..
+                    } = command
+                    {
                         s.forced.push(document);
                         if let Some(doc) = s.docs.iter_mut().find(|d| d.id() == document) {
                             doc.execute(scope, true, app);

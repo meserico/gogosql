@@ -12,7 +12,7 @@ use gogosql_abstractions::connection_options::{
 };
 use gogosql_abstractions::{
     CancellationToken, ConnectionDescriptor, ConnectionParameter, ConnectionParameterKind,
-    ExceptionTranslator, GgsResult, ProviderCapabilities, ProviderId,
+    ExceptionTranslator, GgsResult, ImportedConnection, ProviderCapabilities, ProviderId,
 };
 use gogosql_data::{
     CatalogReader, DatabaseProvider, DbExceptionTranslator, DriverConnection, ObjectScripter,
@@ -481,6 +481,10 @@ impl DatabaseProvider for SqlServerProvider {
                 .shown_when(AUTHENTICATION_PARAMETER, ENTRA_ONLY)
                 .default(crate::credentials::DEFAULT_AUTHORITY),
         ]
+    }
+
+    fn import_connection_string(&self, text: &str) -> GgsResult<ImportedConnection> {
+        crate::import::import(text)
     }
 
     fn describe_connection(&self, descriptor: &ConnectionDescriptor) -> String {

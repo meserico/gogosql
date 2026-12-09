@@ -7,6 +7,9 @@ use crate::i18n::{t, tf};
 use crate::icons;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
+use crate::tools::folders::{
+    DraggedConnection, FolderPath, FolderTree, Item, drop_target, folder_row, folder_row_actions,
+};
 use crate::widgets::{self, IconButton};
 use crate::workspace::{WorkbenchCommand as W, wb};
 use egui::{Align, Layout, RichText, Ui, Vec2};
@@ -16,28 +19,25 @@ use gogosql_abstractions::ConnectionDescriptor;
 pub struct ConnectionsTool {
     selected: Option<uuid::Uuid>,
     filter: String,
-    /// The folder typed in a row's "Move to folder" field, for the connection it belongs to.
-    folder_edit: FolderEdit,
-    /// A folder being renamed: (old path, new name).
-    renaming: Option<(String, String)>,
     /// The saved connections grouped by folder and filtered, rebuilt only when the list or the
     /// filter changes (never per frame).
     view: Option<SavedView>,
 }
 
-/// The "Move to folder" field's text and the connection it was typed for: the text belongs to
-/// one connection, so opening another connection's menu starts from that one's folder.
-pub(crate) type FolderEdit = Option<(uuid::Uuid, String)>;
-
 /// A saved connection as the panel lists it: its index in the saved list and its open session.
 type SavedRow = (usize, Option<std::sync::Arc<gogosql_data::Session>>);
 
-/// The saved list as the panel shows it: indices into `source`, by folder, each with its open
-/// session looked up once per change of the list or the sessions (never per row per frame).
+/// The saved list as the panel shows it: the filtered rows (indices into `source`, each with
+/// its open session looked up once), their folder tree and its visible lines, rebuilt only when
+/// the list, the filter, the sessions or the folders change (never per row per frame).
 struct SavedView {
     source: std::sync::Arc<Vec<ConnectionDescriptor>>,
     filter: String,
-    folders: Vec<(String, Vec<SavedRow>)>,
+    folders_rev: u64,
+    rows: Vec<SavedRow>,
+    paths: Vec<FolderPath>,
+    tree: FolderTree,
+    items: Vec<Item>,
     /// The sessions the list was built with, and the open ones that are not saved.
     sessions: crate::state::SessionsKey,
     unsaved: Vec<std::sync::Arc<gogosql_data::Session>>,
@@ -48,11 +48,12 @@ impl SavedView {
         &self,
         source: &std::sync::Arc<Vec<ConnectionDescriptor>>,
         filter: &str,
-        sessions: crate::state::SessionsKey,
+        state: &AppState,
     ) -> bool {
         std::sync::Arc::ptr_eq(&self.source, source)
             && self.filter == filter
-            && self.sessions == sessions
+            && self.sessions == state.sessions_key()
+            && self.folders_rev == state.connection_folders.rev
     }
 
     fn build(
@@ -67,55 +68,38 @@ impl SavedView {
             .cloned()
             .collect();
         let needle = filter.trim().to_lowercase();
-        let mut map: std::collections::BTreeMap<String, Vec<SavedRow>> = Default::default();
+        let mut rows = Vec::new();
+        let mut paths = Vec::new();
         for (i, d) in source.iter().enumerate() {
             if needle.is_empty() || d.display_name.to_lowercase().contains(&needle) {
-                let folder =
-                    gogosql_abstractions::connection_options::connection_folder(d).join("/");
                 let open = sessions.iter().find(|s| s.descriptor().id == d.id).cloned();
-                map.entry(folder).or_default().push((i, open));
+                rows.push((i, open));
+                paths.push(gogosql_abstractions::connection_options::connection_folder(
+                    d,
+                ));
             }
         }
+        // While filtering, only the folders holding a match show, all of them open.
+        let folders = &state.connection_folders;
+        let tree = FolderTree::build(
+            if needle.is_empty() {
+                &folders.user
+            } else {
+                &[]
+            },
+            paths.iter().enumerate().map(|(i, p)| (i, p.as_slice())),
+        );
+        let items = tree.flatten(|p| needle.is_empty() && folders.is_collapsed(p));
         Self {
             source,
             filter: filter.to_string(),
-            folders: map.into_iter().collect(),
+            folders_rev: folders.rev,
+            rows,
+            paths,
+            tree,
+            items,
             sessions: state.sessions_key(),
             unsaved,
-        }
-    }
-}
-
-/// The drag-and-drop payload of a saved connection row.
-pub(crate) struct DraggedConnection(pub(crate) uuid::Uuid);
-
-/// Drops a dragged connection on `response` into `folder`, highlighting the target while hovered.
-pub(crate) fn drop_target(ui: &Ui, response: &egui::Response, state: &mut AppState, folder: &str) {
-    // Releasing takes the payload whatever its type: only a connection's is taken here, so a
-    // table dragged from the explorer reaches the transfer drop target.
-    if response.dnd_hover_payload::<DraggedConnection>().is_none() {
-        return;
-    }
-    let p = Palette::of(ui.ctx());
-    ui.painter().rect_stroke(
-        response.rect.expand(1.0),
-        4.0,
-        egui::Stroke::new(2.0, p.accent),
-        egui::StrokeKind::Outside,
-    );
-    if let Some(dragged) = response.dnd_release_payload::<DraggedConnection>() {
-        let already = state
-            .saved_connections
-            .iter()
-            .find(|d| d.id == dragged.0)
-            .is_some_and(|d| {
-                gogosql_abstractions::connection_options::connection_folder(d).join("/") == folder
-            });
-        if !already {
-            state.send(wb(W::MoveConnection {
-                id: dragged.0,
-                folder: folder.to_string(),
-            }));
         }
     }
 }
@@ -144,59 +128,6 @@ pub(crate) fn folder_query_entry(
         }
         state.send(crate::commands::AppCommand::ShowOverlay(Box::new(dialog)));
     }
-}
-
-/// The new path of folder `path` when folder `from` is renamed to `to`: the folder itself and
-/// every folder below it move (`from` → `to`, `from/sub` → `to/sub`); `None` for any other.
-/// The one rule for connections and for the explorer's empty user folders alike.
-pub(crate) fn renamed_folder(path: &str, from: &str, to: &str) -> Option<String> {
-    let rest = path.strip_prefix(from)?;
-    if !rest.is_empty() && !rest.starts_with('/') {
-        return None;
-    }
-    Some(format!("{to}{rest}").trim_matches('/').to_string())
-}
-
-#[cfg(test)]
-mod folder_tests {
-    use super::renamed_folder;
-
-    #[test]
-    fn a_rename_moves_the_folder_and_what_is_below_it_only() {
-        assert_eq!(renamed_folder("a", "a", "b").as_deref(), Some("b"));
-        assert_eq!(renamed_folder("a/sub", "a", "b").as_deref(), Some("b/sub"));
-        assert_eq!(
-            renamed_folder("a/x/y", "a", "b/c").as_deref(),
-            Some("b/c/x/y")
-        );
-        assert_eq!(renamed_folder("ab", "a", "b"), None);
-        assert_eq!(renamed_folder("other", "a", "b"), None);
-    }
-}
-
-/// The "Rename folder" field of a folder's context menu. The text being edited belongs to one
-/// folder: opening another folder's menu starts over from that folder's name. Returns
-/// `(from, to)` when OK was pressed.
-pub(crate) fn rename_folder_entry(
-    ui: &mut Ui,
-    renaming: &mut Option<(String, String)>,
-    folder: &str,
-) -> Option<(String, String)> {
-    if renaming.as_ref().is_none_or(|(of, _)| of != folder) {
-        *renaming = Some((folder.to_string(), folder.to_string()));
-    }
-    ui.label(t("Connections_RenameFolder"));
-    if let Some(editing) = renaming.as_mut() {
-        crate::widgets::name_field(
-            ui.text_edit_singleline(&mut editing.1),
-            t("Connections_RenameFolder"),
-        );
-    }
-    if ui.button(t("Common_Ok")).clicked() {
-        ui.close();
-        return renaming.take();
-    }
-    None
 }
 
 impl ConnectionsTool {
@@ -250,7 +181,7 @@ impl ConnectionsTool {
         if !self
             .view
             .as_ref()
-            .is_some_and(|v| v.is_for(&all, &self.filter, state.sessions_key()))
+            .is_some_and(|v| v.is_for(&all, &self.filter, state))
         {
             self.view = Some(SavedView::build(all.clone(), &self.filter, state));
         }
@@ -258,7 +189,7 @@ impl ConnectionsTool {
             .view
             .take()
             .unwrap_or_else(|| SavedView::build(all.clone(), "", state));
-        let any_saved = view.folders.iter().any(|(_, l)| !l.is_empty());
+        let any_saved = !view.items.is_empty();
         let unsaved = &view.unsaved;
 
         egui::ScrollArea::vertical()
@@ -313,46 +244,33 @@ impl ConnectionsTool {
                                     .family(theme::semibold_family())
                                     .color(p.muted),
                             );
-                            drop_target(ui, &saved_header, state, "");
-                            for (folder, indices) in &view.folders {
-                                if folder.is_empty() {
-                                    for (i, session) in indices {
-                                        self.row(ui, state, &all[*i], session.clone(), Some(""));
+                            drop_target(ui, &saved_header, state, &[]);
+                            for item in &view.items {
+                                match *item {
+                                    Item::Folder { node, depth } => {
+                                        let node = &view.tree.nodes[node];
+                                        let open =
+                                            !state.connection_folders.is_collapsed(&node.path)
+                                                || !view.filter.trim().is_empty();
+                                        let r = folder_row(ui, node, depth, open);
+                                        folder_row_actions(ui, &r, state, &node.path);
                                     }
-                                    continue;
+                                    Item::Row { row, depth } => {
+                                        let (i, session) = &view.rows[row];
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(depth as f32 * 16.0);
+                                            ui.vertical(|ui| {
+                                                self.row(
+                                                    ui,
+                                                    state,
+                                                    &all[*i],
+                                                    session.clone(),
+                                                    Some(&view.paths[row]),
+                                                );
+                                            });
+                                        });
+                                    }
                                 }
-                                let header = egui::CollapsingHeader::new(
-                                    RichText::new(format!(
-                                        "{}  {folder}",
-                                        egui_phosphor::regular::FOLDER
-                                    ))
-                                    .family(theme::semibold_family()),
-                                )
-                                .id_salt(("connection_folder", &folder))
-                                .default_open(true)
-                                .show(ui, |ui| {
-                                    for (i, session) in indices {
-                                        self.row(
-                                            ui,
-                                            state,
-                                            &all[*i],
-                                            session.clone(),
-                                            Some(folder),
-                                        );
-                                    }
-                                });
-                                drop_target(ui, &header.header_response, state, folder);
-                                header.header_response.context_menu(|ui| {
-                                    let list: Vec<&ConnectionDescriptor> =
-                                        indices.iter().map(|(i, _)| &all[*i]).collect();
-                                    folder_query_entry(ui, state, &list);
-                                    ui.separator();
-                                    if let Some((from, to)) =
-                                        rename_folder_entry(ui, &mut self.renaming, folder)
-                                    {
-                                        state.send(wb(W::RenameFolder { from, to }));
-                                    }
-                                });
                             }
                         }
                     });
@@ -367,7 +285,7 @@ impl ConnectionsTool {
         descriptor: &ConnectionDescriptor,
         session: Option<std::sync::Arc<gogosql_data::Session>>,
         // The folder of a saved connection; `None` for an open session that was never saved.
-        folder: Option<&str>,
+        folder: Option<&[String]>,
     ) {
         let saved = folder.is_some();
         let p = Palette::of(ui.ctx());
@@ -431,14 +349,7 @@ impl ConnectionsTool {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let menu = ui.menu_button(RichText::new(icons::MORE).size(15.0), |ui| {
-                    connection_menu(
-                        ui,
-                        state,
-                        descriptor,
-                        session.as_ref(),
-                        saved,
-                        &mut self.folder_edit,
-                    );
+                    connection_menu(ui, state, descriptor, session.as_ref(), saved);
                 });
                 // An icon-only button: the glyph is not a name.
                 widgets::accessible_name(&menu.response, || {
@@ -499,36 +410,14 @@ impl ConnectionsTool {
     }
 }
 
-/// The "Move to folder" field of a connection's menu, started from the connection's own folder
-/// whenever it belongs to another connection. Returns the folder when OK was pressed.
-pub(crate) fn move_to_folder_entry(
-    ui: &mut Ui,
-    edit: &mut FolderEdit,
-    descriptor: &ConnectionDescriptor,
-) -> Option<String> {
-    if edit.as_ref().is_none_or(|(id, _)| *id != descriptor.id) {
-        let folder =
-            gogosql_abstractions::connection_options::connection_folder(descriptor).join("/");
-        *edit = Some((descriptor.id, folder));
-    }
-    if let Some((_, text)) = edit.as_mut() {
-        crate::widgets::name_field(ui.text_edit_singleline(text), t("Connection_MoveToFolder"));
-    }
-    if ui.button(t("Common_Ok")).clicked() {
-        return edit.take().map(|(_, text)| text);
-    }
-    None
-}
-
 /// The actions of a connection (connect or disconnect, new query, folder, edit, duplicate,
 /// forget), shared by the Connections tool and every explorer layout that lists connections.
-pub(crate) fn connection_menu(
+pub fn connection_menu(
     ui: &mut Ui,
     state: &mut AppState,
     descriptor: &ConnectionDescriptor,
     session: Option<&std::sync::Arc<gogosql_data::Session>>,
     saved: bool,
-    folder_edit: &mut FolderEdit,
 ) {
     let p = Palette::of(ui.ctx());
     let open = session.is_some();
@@ -555,6 +444,12 @@ pub(crate) fn connection_menu(
             state.send(AppCommand::Disconnect(s.id()));
             ui.close();
         }
+        // The engine's own commands (LISTEN/NOTIFY, Query Store…), only where it has them.
+        if let Some(s) = session
+            && let Some(command) = crate::engine_commands::connection_items(ui, s)
+        {
+            state.send(command);
+        }
     } else if ui
         .button(format!("{}  {}", icons::CONNECT, t("Connection_Connect")))
         .clicked()
@@ -569,13 +464,7 @@ pub(crate) fn connection_menu(
             ui.close();
         }
         ui.menu_button(t("Connection_MoveToFolder"), |ui| {
-            if let Some(folder) = move_to_folder_entry(ui, folder_edit, descriptor) {
-                state.send(wb(W::MoveConnection {
-                    id: descriptor.id,
-                    folder,
-                }));
-                ui.close();
-            }
+            crate::tools::folders::move_to_folder_menu(ui, state, descriptor);
         });
         ui.separator();
         if ui
@@ -607,58 +496,5 @@ pub(crate) fn connection_menu(
             state.send(AppCommand::DeleteConnection(descriptor.id));
             ui.close();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{FolderEdit, move_to_folder_entry, rename_folder_entry};
-
-    #[test]
-    fn the_move_field_belongs_to_the_connection_whose_menu_is_open() {
-        let descriptor = |name: &str| gogosql_abstractions::ConnectionDescriptor {
-            id: uuid::Uuid::new_v4(),
-            display_name: name.into(),
-            provider_id: gogosql_abstractions::ProviderId::new("sqlite"),
-            parameters: Default::default(),
-            environment: Default::default(),
-            is_read_only: false,
-        };
-        let (a, b) = (descriptor("a"), descriptor("b"));
-        let mut h = egui_kittest::Harness::new_ui_state(
-            |ui,
-             s: &mut (
-                Vec<gogosql_abstractions::ConnectionDescriptor>,
-                usize,
-                FolderEdit,
-            )| {
-                let d = s.0[s.1].clone();
-                let _ = move_to_folder_entry(ui, &mut s.2, &d);
-            },
-            (vec![a.clone(), b.clone()], 0, None),
-        );
-        h.run();
-        // Text typed for A, its menu closed without OK.
-        h.state_mut().2.as_mut().unwrap().1 = "typed for A".into();
-        h.state_mut().1 = 1;
-        h.run();
-        assert_eq!(h.state().2, Some((b.id, String::new())));
-    }
-
-    #[test]
-    fn the_rename_field_belongs_to_the_folder_whose_menu_is_open() {
-        // (folder whose menu is open, the field's state)
-        let mut h = egui_kittest::Harness::new_ui_state(
-            |ui, s: &mut (String, Option<(String, String)>)| {
-                let _ = rename_folder_entry(ui, &mut s.1, &s.0);
-            },
-            ("A".to_string(), None),
-        );
-        h.run();
-        assert_eq!(h.state().1, Some(("A".into(), "A".into())));
-        // Folder A's menu closed without OK, folder B's opened: B is what gets renamed.
-        h.state_mut().0 = "B".into();
-        h.run();
-        assert_eq!(h.state().1, Some(("B".into(), "B".into())));
     }
 }

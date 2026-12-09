@@ -21,7 +21,8 @@ use crate::workspace::connection_form::{self, Tab};
 use egui::{RichText, Ui};
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, ConnectionDescriptor, ConnectionEnvironment,
-    ConnectionParameter, ConnectionParameterKind, NotificationSeverity, ProviderId, ServerInfo,
+    ConnectionParameter, ConnectionParameterKind, ImportedConnection, NotificationSeverity,
+    ProviderId, ServerInfo,
 };
 use gogosql_data::Session;
 use std::collections::{BTreeMap, HashMap};
@@ -50,8 +51,8 @@ pub struct ConnectionEditor {
     test: Option<Pending<(String, ServerInfo)>>,
     connect: Option<Pending<Arc<Session>>>,
     browse: Option<(String, PendingDialog)>,
-    /// A connection URL being pasted into the form.
-    url_paste: String,
+    /// The "Import connection string…" dialog, while open.
+    import: Option<ImportDialog>,
     /// The engine's fields, read once per engine rather than every frame.
     params: Vec<ConnectionParameter>,
     /// What the General tab derives from the values: the indices of the fields shown and the
@@ -82,7 +83,7 @@ impl ConnectionEditor {
             test: None,
             connect: None,
             browse: None,
-            url_paste: String::new(),
+            import: None,
             params: Vec::new(),
             derived: None,
             values_rev: 0,
@@ -695,6 +696,17 @@ impl ConnectionEditor {
         {
             self.select_provider(state, id);
         }
+        ui.add_space(6.0);
+        if widgets::button_enabled(
+            ui,
+            !self.busy(),
+            Some(icons::IMPORT),
+            t("ConnectionImport_Open"),
+        )
+        .clicked()
+        {
+            self.import = Some(ImportDialog::default());
+        }
         ui.add_space(14.0);
         for tab in Tab::ALL {
             let dot = match tab {
@@ -734,6 +746,135 @@ impl ConnectionEditor {
             {
                 self.tab = Tab::General;
             }
+        }
+    }
+
+    /// Fills the form from an imported connection string: the engine it names (its defaults
+    /// first, when it changes), then every value read, the password included.
+    fn apply_import(
+        &mut self,
+        state: &AppState,
+        provider: ProviderId,
+        imported: ImportedConnection,
+    ) {
+        if self.provider.as_ref() != Some(&provider) {
+            self.select_provider(state, provider);
+        }
+        self.values.extend(imported.values);
+        if let Some(read_only) = imported.read_only {
+            self.read_only = read_only;
+        }
+        self.values_rev += 1;
+        self.errors.clear();
+        self.status = Status::None;
+        self.tab = Tab::General;
+    }
+
+    /// The "Import connection string…" dialog: the pasted text, and what it reads to, read
+    /// again whenever the text changes (reading is pure string work, done on the UI thread).
+    fn import_dialog(&mut self, ui: &mut Ui, state: &mut AppState) {
+        let Some(dialog) = self.import.as_mut() else {
+            return;
+        };
+        let p = Palette::of(ui.ctx());
+        let mut done: Option<bool> = None;
+        let modal = egui::Modal::new(egui::Id::unique(("connection_import", self.id))).show(
+            ui.ctx(),
+            |ui| {
+                ui.set_width(620.0);
+                ui.label(
+                    RichText::new(t("ConnectionImport_Title"))
+                        .family(theme::semibold_family())
+                        .size(15.0),
+                );
+                widgets::hint(ui, t("ConnectionImport_Hint"));
+                ui.add_space(6.0);
+                let field = widgets::name_field(
+                    ui.add(
+                        egui::TextEdit::multiline(&mut dialog.text)
+                            .code_editor()
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(
+                                "Server=myserver\\SQLEXPRESS;Database=app;User Id=sa;Password=…",
+                            ),
+                    ),
+                    t("ConnectionImport_Text"),
+                );
+                if dialog.reading.is_none() {
+                    field.request_focus();
+                }
+                if dialog.read_text.as_deref() != Some(dialog.text.as_str()) {
+                    dialog.read_text = Some(dialog.text.clone());
+                    dialog.reading = Some(if dialog.text.trim().is_empty() {
+                        Err(String::new())
+                    } else {
+                        state
+                            .registry
+                            .import_connection_string(self.provider.as_ref(), &dialog.text)
+                            .map_err(|error| {
+                                let detail = state.reporter.translate(
+                                    &error,
+                                    "DataError_ImportNothingRecognised",
+                                    gogosql_abstractions::CorrelationId::new(),
+                                );
+                                crate::results::cards::error_text(&detail)
+                            })
+                    });
+                }
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| match &dialog.reading {
+                        Some(Ok((provider, imported))) => {
+                            import_summary(ui, state, p, self.provider.as_ref(), provider, imported)
+                        }
+                        Some(Err(message)) if !message.is_empty() => {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{}  {message}", icons::ERROR))
+                                        .color(p.danger),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        _ => {}
+                    });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let ready = matches!(dialog.reading, Some(Ok(_)));
+                    if ui
+                        .add(
+                            AccentButton::new(t("ConnectionImport_Apply"))
+                                .icon(icons::IMPORT)
+                                .enabled(ready),
+                        )
+                        .clicked()
+                    {
+                        done = Some(true);
+                    }
+                    if widgets::button(ui, None, t("Common_Cancel")).clicked() {
+                        done = Some(false);
+                    }
+                });
+            },
+        );
+        if modal.should_close() {
+            done = done.or(Some(false));
+        }
+        match done {
+            Some(true) => {
+                if let Some(ImportDialog {
+                    reading: Some(Ok((provider, imported))),
+                    ..
+                }) = self.import.take()
+                {
+                    self.apply_import(state, provider, imported);
+                }
+            }
+            Some(false) => self.import = None,
+            None => {}
         }
     }
 
@@ -822,6 +963,78 @@ fn paired(a: &str, b: &str) -> Option<f32> {
         ("Connection_Host", "Connection_Port") => Some(0.72),
         ("Connection_Username", "Connection_Password") => Some(0.5),
         _ => None,
+    }
+}
+
+/// The "Import connection string…" dialog's state.
+#[derive(Default)]
+struct ImportDialog {
+    text: String,
+    /// The text `reading` was made from.
+    read_text: Option<String>,
+    /// The engine and the values read, or the error's text (empty for no text).
+    reading: Option<Result<(ProviderId, ImportedConnection), String>>,
+}
+
+/// What an imported string reads to: the engine (and whether it changes), the fields filled,
+/// and the keywords left out with why.
+fn import_summary(
+    ui: &mut Ui,
+    state: &AppState,
+    p: &Palette,
+    current: Option<&ProviderId>,
+    provider: &ProviderId,
+    imported: &ImportedConnection,
+) {
+    let engine = state
+        .registry
+        .find(provider)
+        .map(|e| t(e.display_name_key()).to_string())
+        .unwrap_or_else(|| provider.as_str().to_string());
+    let (key, color) = if current == Some(provider) {
+        ("ConnectionImport_Engine", p.foreground)
+    } else {
+        ("ConnectionImport_SwitchEngine", p.warning)
+    };
+    ui.label(RichText::new(tf(key, &[&engine])).color(color));
+    ui.add_space(6.0);
+    let heading = |ui: &mut Ui, text: String| {
+        ui.label(
+            RichText::new(text)
+                .family(theme::semibold_family())
+                .size(12.5)
+                .color(p.muted),
+        );
+    };
+    heading(ui, t("ConnectionImport_Recognised").to_string());
+    egui::Grid::new("connection_import_recognised")
+        .num_columns(3)
+        .spacing([14.0, 4.0])
+        .show(ui, |ui| {
+            for item in &imported.recognised {
+                ui.label(
+                    RichText::new(format!("{}  {}", icons::SUCCESS, item.key)).color(p.success),
+                );
+                ui.label(t(item.field_key));
+                ui.add(egui::Label::new(item.shown_value.as_str()).truncate());
+                ui.end_row();
+            }
+        });
+    if !imported.ignored.is_empty() {
+        ui.add_space(6.0);
+        heading(ui, t("ConnectionImport_Ignored").to_string());
+        egui::Grid::new("connection_import_ignored")
+            .num_columns(2)
+            .spacing([14.0, 4.0])
+            .show(ui, |ui| {
+                for item in &imported.ignored {
+                    ui.label(
+                        RichText::new(format!("{}  {}", icons::WARNING, item.key)).color(p.warning),
+                    );
+                    ui.label(RichText::new(t(item.reason.key())).color(p.muted));
+                    ui.end_row();
+                }
+            });
     }
 }
 
@@ -921,7 +1134,7 @@ impl Overlay for ConnectionEditor {
         );
         let tab = self.tab;
         let mut data = (&mut *self, &mut *state);
-        panes::show(
+        let result = panes::show(
             ui,
             (236.0, &title),
             tab,
@@ -956,29 +1169,23 @@ impl Overlay for ConnectionEditor {
                             me.environment_card(ui);
                         }
                         let provider = me.provider.as_ref().map(|p| p.as_str().to_string());
-                        if let Some(parsed) = connection_form::tab(
-                            ui,
-                            other,
-                            &mut me.values,
-                            provider.as_deref(),
-                            &mut me.url_paste,
-                        ) {
-                            if me.provider.as_ref().map(|p| p.as_str())
-                                != Some(parsed.provider.as_str())
-                            {
-                                me.select_provider(state, ProviderId::new(parsed.provider.clone()));
-                            }
-                            me.values.extend(parsed.parameters);
-                            me.values_rev += 1;
-                        }
+                        connection_form::tab(ui, other, &mut me.values, provider.as_deref());
                     }
                 });
             },
             |ui, (me, state)| me.footer(ui, state),
-        )
+        );
+        if self.import.is_some() {
+            self.import_dialog(ui, state);
+        }
+        result
     }
 
     fn cancel(&mut self, state: &mut AppState) -> bool {
+        // Escape closes the import dialog first, the editor only after.
+        if self.import.take().is_some() {
+            return false;
+        }
         if let Some(test) = self.test.take() {
             test.cancel();
         }

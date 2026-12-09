@@ -73,6 +73,11 @@ impl DdlGenerator for SqliteDdlGenerator {
         true
     }
 
+    /// The row id has no first value or step of its own.
+    fn supports_identity_options(&self) -> bool {
+        false
+    }
+
     /// Only a column declared INTEGER is the row id, and only the row id is numbered:
     /// AUTOINCREMENT on anything else is refused by the engine.
     fn auto_increment_type_name(&self) -> Option<&'static str> {
@@ -98,20 +103,8 @@ impl DdlGenerator for SqliteDdlGenerator {
                 dialect.quote_identifier(&column.name)
             );
         }
-        // The column's collation (kept in `engine_attributes` as `COLLATE name`, read from
-        // the statement SQLite stored) is restated, or a rebuild would make the column compare
-        // case-sensitively again.
-        let mut clause = ansi::column_clause(self, dialect, column);
-        if let Some(extra) = column
-            .engine_attributes
-            .as_deref()
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-        {
-            clause.push(' ');
-            clause.push_str(extra);
-        }
-        clause
+        // The collation is part of the standard clause, so a rebuild keeps it.
+        ansi::column_clause(self, dialect, column)
     }
 
     /// Numbering lives in the column's own clause here, so there is nothing to append.

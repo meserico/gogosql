@@ -36,7 +36,7 @@ be used entirely from the keyboard and with a screen reader.
     "The editor font … is not used: …" with code GGS-PREF-0001, at start-up too.
   - **Explorer layout**: Default, Unified, Grouped, Selector, Columns, Tabs (also in the View
     menu).
-- **Notes:** Preferences > General holds the interface **Language**.
+- **Notes:** Preferences > General holds the interface **Language**. It also holds **Check for updates at start** (on by default; see [updates](updates.md)).
 
 ## Editor
 

@@ -136,6 +136,10 @@ pub struct ScheduledTask {
     pub next_run: Option<DateTime<Utc>>,
     /// Newest first, at most [`ScheduledTask::KEPT_RUNS`].
     pub runs: Vec<TaskRun>,
+    /// The work session that owns the task's connection; `None` in tasks saved before each
+    /// session had its own connections (found once across the sessions' files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<uuid::Uuid>,
 }
 
 impl ScheduledTask {
@@ -156,6 +160,7 @@ impl ScheduledTask {
             start,
             next_run: Some(start),
             runs: Vec::new(),
+            session: None,
         }
     }
 

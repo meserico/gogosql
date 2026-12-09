@@ -60,6 +60,12 @@ impl Confirmation {
         self
     }
 
+    /// What Cancel (or Escape) does besides closing the dialog.
+    pub fn cancelled(mut self, commands: Vec<AppCommand>) -> Self {
+        self.on_cancel = commands;
+        self
+    }
+
     pub fn alternative(mut self, text: impl Into<String>, commands: Vec<AppCommand>) -> Self {
         self.alternative_text = Some(text.into());
         self.on_alternative = commands;

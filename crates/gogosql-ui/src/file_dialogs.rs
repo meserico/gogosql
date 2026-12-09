@@ -8,10 +8,9 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogPurpose {
     OpenScript,
-    /// Save the editor; `close_after` closes it once written.
+    /// Save the editor (a close waiting on it is finished by `app::closing`).
     SaveScript {
         document: crate::documents::DocumentId,
-        close_after: bool,
     },
     /// Any other caller identified by a free-form tag (phase 2 wizards, exports).
     Other(String),

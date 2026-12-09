@@ -339,7 +339,11 @@ Copies tables from one connection to another, of the same engine or a different 
     when not ignored, marks a table Different without a statement (the target keeps its order):
     its check box is disabled, with "Only the column order differs: the target keeps its order,
     so there is nothing to run." on hover. Ignoring collation removes each `COLLATE name`
-    (bare, quoted or schema-qualified) and keeps the comma or parenthesis after it.
+    (bare, quoted or schema-qualified) and keeps the comma or parenthesis after it. A column
+    whose own collation differs between the two tables makes them Different, and the script
+    changes it with the engine's ALTER (see the table designer); with Collation ignored, or
+    when the two connections are different engines (collation names are each engine's own),
+    the target keeps its collation.
   - Exclude objects: name patterns separated by commas, with `*` and `?` (`tmp_*, audit_log`),
     left out of the comparison and of the script, from a connection or a DDL file alike: an
     excluded table is never read, so it never shows as Unreadable either.

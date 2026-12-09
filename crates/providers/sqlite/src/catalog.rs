@@ -383,6 +383,15 @@ pub fn build_annotation(
 }
 
 impl CatalogReader for SqliteCatalogReader {
+    /// The built-in collations and any the connection registered.
+    fn collations(
+        &self,
+        conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+    ) -> GgsResult<Vec<String>> {
+        conn.query_strings("SELECT name FROM pragma_collation_list ORDER BY name", &[])
+    }
+
     fn find_objects(
         &self,
         conn: &mut dyn DriverConnection,
@@ -532,10 +541,11 @@ impl CatalogReader for SqliteCatalogReader {
                         .map(|(expression, _)| expression.clone());
                     column.is_computed_stored = stored_value;
                 }
-                // The collation is restated with the column (see the SQLite column clause).
-                column.engine_attributes = declared
+                // SQLite's own default is BINARY, which the statement may also spell out.
+                column.collation = declared
                     .and_then(|d| d.collation.as_deref())
-                    .map(|c| format!("COLLATE {c}"));
+                    .filter(|c| !c.eq_ignore_ascii_case("BINARY"))
+                    .map(str::to_string);
                 column
             })
             .collect();

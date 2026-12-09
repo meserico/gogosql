@@ -64,9 +64,33 @@ pub trait Document {
     /// The glyph shown in front of the title.
     fn icon(&self) -> &'static str;
 
-    /// Whether closing the document would lose work.
+    /// Whether closing the document would lose work. The shell's close path
+    /// ([`crate::app::closing`]) asks about it before any tab goes away.
     fn has_unsaved_work(&self) -> bool {
         false
+    }
+
+    /// Starts keeping the unsaved work, for "Save" in the close question: in the background
+    /// where it writes a file or the database, possibly behind the document's own confirmation.
+    /// Returns `false` when nothing could start (the document shows why). SQL editors are saved
+    /// by the shell, which owns their file dialogs.
+    fn save_work(&mut self, _state: &mut AppState) -> bool {
+        false
+    }
+
+    /// A save started by [`Self::save_work`] is still running or waits for the user's answer;
+    /// the tab closes once it ends with the work saved, and stays open when it does not.
+    fn is_saving(&self) -> bool {
+        false
+    }
+
+    /// Takes in the outcome of a running save; called by the close path every frame, since a
+    /// tab in the background draws nothing (and so polls nothing) itself.
+    fn poll_save(&mut self, _state: &mut AppState) {}
+
+    /// The localization key of the button that keeps the work in the close question.
+    fn save_label(&self) -> &'static str {
+        "Common_Save"
     }
 
     /// The session the document works against, for the status bar and the database menu.

@@ -191,6 +191,28 @@ impl DdlGenerator for DuckDbDdlGenerator {
         Some(cascade_rebuild(self, dialect, original, modified))
     }
 
+    /// DuckDB has no ALTER for a column's collation: a change rebuilds the table, as a
+    /// constraint change does.
+    fn needs_rebuild(&self, original: &TableDefinition, modified: &TableDefinition) -> bool {
+        gogosql_sql::ddl::constraints_differ(original, modified)
+            || gogosql_sql::ddl::column_sources(original, modified)
+                .iter()
+                .zip(&modified.columns)
+                .any(|(before, after)| {
+                    before.is_some_and(|b| gogosql_sql::ddl::collations_differ(b, after))
+                })
+    }
+
+    /// DuckDB numbers through sequences, with no identity options on the column.
+    fn supports_identity_options(&self) -> bool {
+        false
+    }
+
+    /// DuckDB's generated columns are only VIRTUAL.
+    fn supports_computed_storage_choice(&self) -> bool {
+        false
+    }
+
     fn column_types(&self) -> &[&'static str] {
         COLUMN_TYPES
     }

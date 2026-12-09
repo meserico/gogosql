@@ -7,6 +7,7 @@
 pub mod admin;
 pub mod cancel;
 pub mod completion;
+pub mod connection_import;
 pub mod connection_setup;
 pub mod debugger;
 pub mod diagnostics;

@@ -12,6 +12,7 @@ pub mod dialect;
 pub mod driver;
 pub mod errors;
 pub mod ffi;
+pub mod import;
 pub mod scripter;
 
 #[cfg(test)]
@@ -235,6 +236,13 @@ impl DatabaseProvider for OdbcProvider {
         Ok(Arc::new(OdbcDialect::for_dbms_version(
             &name, &version, quote,
         )))
+    }
+
+    fn import_connection_string(
+        &self,
+        text: &str,
+    ) -> GgsResult<gogosql_abstractions::ImportedConnection> {
+        import::import(text)
     }
 
     fn connection_parameters(&self) -> Vec<ConnectionParameter> {

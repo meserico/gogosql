@@ -78,6 +78,15 @@ fn folder(parent: &MetadataNode, suffix: &str, key: &str) -> MetadataNode {
 }
 
 impl CatalogReader for PostgreSqlCatalog {
+    /// The collations usable in this database's encoding (-1: any encoding).
+    fn collations(
+        &self,
+        conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+    ) -> GgsResult<Vec<String>> {
+        conn.query_strings("SELECT DISTINCT collname FROM pg_collation WHERE collencoding IN (-1, pg_char_to_encoding(getdatabaseencoding())) ORDER BY collname", &[])
+    }
+
     fn find_objects(
         &self,
         conn: &mut dyn DriverConnection,
@@ -632,10 +641,17 @@ pub fn read_table_definition(
                 k.position, a.attidentity::text, \
                 CASE WHEN a.attgenerated = 's' THEN pg_catalog.pg_get_expr(d.adbin, d.adrelid) END, \
                 seq.seqstart, seq.seqincrement, seq.seqrelid IS NOT NULL AND a.attidentity = '', \
-                pg_catalog.col_description(a.attrelid, a.attnum) \
+                pg_catalog.col_description(a.attrelid, a.attnum), \
+                CASE WHEN a.attcollation <> ty.typcollation THEN \
+                  CASE WHEN cn.nspname IN ('pg_catalog', 'public') THEN co.collname \
+                  ELSE '\"' || replace(cn.nspname, '\"', '\"\"') || '\".\"' \
+                       || replace(co.collname, '\"', '\"\"') || '\"' END END \
          FROM pg_catalog.pg_attribute a \
          JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_catalog.pg_type ty ON ty.oid = a.atttypid \
+         LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation \
+         LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace \
          LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
          LEFT JOIN ( \
              SELECT u.attnum, u.position, p.conrelid FROM pg_catalog.pg_constraint p \
@@ -749,6 +765,8 @@ pub fn column_from_row(row: &Row) -> ColumnDefinition {
     column.is_primary_key = !row.is_null(4);
     column.key_ordinal = row.int(4).map(|p| p as u32);
     column.comment = row.opt_text(10).filter(|c| !c.trim().is_empty());
+    // Only a collation other than the type's own: the rest follow the database.
+    column.collation = row.opt_text(11).filter(|c| !c.trim().is_empty());
     column
 }
 
@@ -1013,6 +1031,30 @@ mod tests {
         assert_eq!(column.computed_expression.as_deref(), Some("(a * 2)"));
         assert!(column.is_computed_stored);
         assert_eq!(column.default_expression, None);
+    }
+
+    #[test]
+    fn a_column_collation_is_read_when_it_is_its_own() {
+        let mut cells = vec![
+            Value::Text("name".into()),
+            Value::Text("text".into()),
+            Value::Bool(true),
+            Value::Null,
+            Value::Null,
+            Value::Text(String::new()),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Bool(false),
+            Value::Null,
+            Value::Text("C".into()),
+        ];
+        assert_eq!(
+            column_from_row(&Row(cells.clone())).collation.as_deref(),
+            Some("C")
+        );
+        cells[11] = Value::Null;
+        assert_eq!(column_from_row(&Row(cells)).collation, None);
     }
 
     #[test]

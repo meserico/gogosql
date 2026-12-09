@@ -327,6 +327,67 @@ fn ansi_literal(value: &Value) -> String {
     }
 }
 
+/// The most text a grid copy puts on the clipboard; a larger one is refused with a coded message
+/// (exporting to a file has no such limit).
+pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
+
+/// **Command** (GoF): one grid copy (plain Ctrl+C or "Copy as"), self-contained so it runs in
+/// the frame for a small selection or on a background thread (over a
+/// [`super::aggregates::CellSource`]) for a large one, the same way either time.
+pub struct CopyRequest {
+    pub format: CopyFormat,
+    /// "Copy as" (through the transfer formats, with a header) rather than bare cells.
+    pub header: bool,
+    /// The selected columns, in the order shown.
+    pub columns: Vec<ResultColumn>,
+    /// Their ordinals in the rows.
+    pub ordinals: Vec<usize>,
+    pub table: String,
+}
+
+impl CopyRequest {
+    /// The text of `rows` (row ids) read from `cells`, or the coded message saying why there is
+    /// none. Cells are borrowed throughout; the text stops at [`MAX_CLIPBOARD_BYTES`].
+    pub fn render(
+        &self,
+        cells: &impl super::aggregates::Cells,
+        rows: &[usize],
+    ) -> Result<String, String> {
+        let row = |r: usize| self.ordinals.iter().map(move |&c| cells.cell(r, c));
+        // "Copy as" goes through the transfer formats, so the clipboard matches what an export
+        // writes. Plain Ctrl+C wants bare cells, which those formats cannot write, and a format
+        // failing for another reason than size still leaves something on the clipboard.
+        if self.header {
+            let context = gogosql_transfer::TransferContext {
+                dialect: None,
+                source_name: (!self.table.is_empty()).then(|| self.table.clone()),
+                ..Default::default()
+            };
+            match gogosql_transfer::copy_rows_as(
+                self.format.transfer_id(),
+                &self.columns,
+                rows.iter().map(|&r| row(r)),
+                &context,
+                Some(MAX_CLIPBOARD_BYTES),
+            ) {
+                Ok(text) => return Ok(text),
+                Err(e) if gogosql_transfer::is_copy_too_large(&e) => {
+                    return Err(super::file_io::error_text(&e));
+                }
+                Err(_) => {}
+            }
+        }
+        let cols: Vec<&ResultColumn> = self.columns.iter().collect();
+        let refs: Vec<Vec<&Value>> = rows.iter().map(|&r| row(r).collect()).collect();
+        let text = format_rows(self.format, &cols, &refs, self.header, &self.table, None);
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            let e = gogosql_transfer::TransferError::CopyTooLarge(MAX_CLIPBOARD_BYTES as u64);
+            return Err(super::file_io::error_text(&e.into()));
+        }
+        Ok(text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

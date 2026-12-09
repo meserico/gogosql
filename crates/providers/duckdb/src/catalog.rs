@@ -23,6 +23,10 @@ pub fn catalog_reader() -> DuckDbCatalogReader {
 }
 
 impl InformationSchemaHooks for DuckDbCatalogHooks {
+    fn collations_query(&self) -> Option<&'static str> {
+        Some("SELECT collname FROM pragma_collations() ORDER BY collname")
+    }
+
     fn system_schemas(&self) -> &[&str] {
         &["information_schema", "pg_catalog"]
     }
@@ -145,6 +149,11 @@ impl InformationSchemaHooks for DuckDbCatalogHooks {
             Some(crate::DuckDbDialect::instance().splitter_options()),
         );
         for column in &mut columns {
+            // The collation, which no catalogue function reports, is in the statement too.
+            column.collation = stored
+                .column(&column.name)
+                .and_then(|c| c.collation.clone())
+                .filter(|c| !c.eq_ignore_ascii_case("binary"));
             if let Some((expression, is_stored)) = stored
                 .column(&column.name)
                 .and_then(|c| c.generated.clone())

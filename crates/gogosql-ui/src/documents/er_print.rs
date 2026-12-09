@@ -4,14 +4,14 @@
 //! paper chosen, fitted to one page or tiled over several, and the file is handed to the system: `lp`/`lpr` on Linux and macOS
 //! (the PDF viewer when neither is there), the shell's "print" verb on Windows.
 
-use super::er_diagram::{ErTable, HEADER, ROW, Relation};
+use super::er_diagram::{ErPicture, ErTable, ErView, HEADER, Mark, ROW, Relation};
 use super::pdf_font::{PdfFonts, TextStyle};
 use crate::file_dialogs::{self, DialogPurpose, PendingDialog};
 use crate::i18n::{t, tf};
 use crate::state::AppState;
 use crate::theme::PRINT as P;
 use crate::widgets;
-use egui::{Pos2, Rect, vec2};
+use egui::{Rect, vec2};
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, ErrorDetail, GgsError, Notification,
     NotificationSeverity,
@@ -23,7 +23,6 @@ use std::time::Duration;
 /// Diagram pixels to PDF points at 100% (96 dpi to 72).
 const PX_TO_PT: f32 = 0.75;
 const MARGIN_PT: f32 = 28.0;
-const DIAGRAM_MARGIN: f32 = 24.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Paper {
@@ -163,18 +162,6 @@ pub fn plan_pages(width: f32, height: f32, settings: &PrintSettings) -> PagePlan
 
 // ---- drawing ------------------------------------------------------------------------------
 
-/// The diagram's extent with its margin, in diagram pixels.
-pub fn diagram_bounds(tables: &[ErTable]) -> Rect {
-    if tables.is_empty() {
-        return Rect::from_min_size(Pos2::ZERO, vec2(2.0 * DIAGRAM_MARGIN, 2.0 * DIAGRAM_MARGIN));
-    }
-    let b = super::canvas::bounds(tables.iter().map(|t| t.rect()));
-    Rect::from_min_max(
-        b.min - vec2(DIAGRAM_MARGIN, DIAGRAM_MARGIN),
-        b.max + vec2(DIAGRAM_MARGIN + 40.0, DIAGRAM_MARGIN),
-    )
-}
-
 fn rgb(c: egui::Color32) -> String {
     crate::theme::pdf(c)
 }
@@ -300,26 +287,28 @@ fn type_text(column: &gogosql_abstractions::ColumnDefinition) -> String {
 }
 
 /// Whether some text of the diagram is beyond Latin-1 (WinAnsi), needing an embedded font.
-fn needs_unicode_font(tables: &[ErTable], show_schema: bool) -> bool {
+fn needs_unicode_font(picture: &ErPicture<'_>) -> bool {
     let wide = |s: &str| s.chars().any(|c| c as u32 > 0xff);
-    tables.iter().any(|t| {
-        wide(&table_title(t, show_schema))
-            || t.definition
-                .columns
-                .iter()
-                .any(|c| wide(&c.name) || wide(&c.type_name))
-    })
+    picture.texts().any(wide)
+        || picture.tables.iter().any(|t| {
+            wide(&table_title(t, picture.show_schema))
+                || t.definition
+                    .columns
+                    .iter()
+                    .any(|c| wide(&c.name) || wide(&c.type_name))
+        })
 }
 
 /// The fonts for a diagram with text beyond Latin-1; `None` when the PDF's own fonts do.
-pub fn diagram_fonts(tables: &[ErTable], show_schema: bool) -> Option<PdfFonts> {
-    if !needs_unicode_font(tables, show_schema) {
+pub fn diagram_fonts(picture: &ErPicture<'_>) -> Option<PdfFonts> {
+    if !needs_unicode_font(picture) {
         return None;
     }
     let mut texts = vec!["PKFK".to_string()];
+    texts.extend(picture.texts().map(str::to_string));
     let mut types = Vec::new();
-    for t in tables {
-        texts.push(table_title(t, show_schema));
+    for t in picture.tables {
+        texts.push(table_title(t, picture.show_schema));
         for c in &t.definition.columns {
             texts.push(c.name.clone());
             types.push(type_text(c));
@@ -329,27 +318,28 @@ pub fn diagram_fonts(tables: &[ErTable], show_schema: bool) -> Option<PdfFonts> 
 }
 
 /// The drawing operators of the whole diagram, in diagram pixels (y down).
-fn diagram_ops(
-    tables: &[ErTable],
-    relations: &[Relation],
-    show_schema: bool,
-    unicode: &mut Option<PdfFonts>,
-) -> String {
+fn diagram_ops(picture: &ErPicture<'_>, unicode: &mut Option<PdfFonts>) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "{} RG 1.4 w", rgb(P.accent));
-    for relation in relations {
-        let (from, to) = (&tables[relation.from], &tables[relation.to]);
-        for pair in &relation.pairs {
-            let [a, b, c, d] =
-                super::er_diagram::relation_curve(from, to, relation.from == relation.to, pair);
-            let _ = writeln!(
-                out,
-                "{:.2} {:.2} m {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c S",
-                a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y
+    let accent = rgb(P.accent);
+    let _ = writeln!(out, "{accent} RG {accent} rg 1.4 w");
+    picture.curves(|[a, b, c, d], ends| {
+        let _ = writeln!(
+            out,
+            "{:.2} {:.2} m {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c S",
+            a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y
+        );
+        if let Some((ends, optional)) = ends {
+            super::er_diagram::notation_marks(
+                picture.view.notation,
+                ends,
+                optional,
+                10.0,
+                |mark| mark_ops(&mut out, mark),
             );
         }
-    }
-    for table in tables {
+    });
+    let show_schema = picture.show_schema;
+    for table in picture.tables {
         let r = table.rect();
         // The width is set with each box: a bold title drawn with a stroked face changes the
         // line width (graphics state outlives the text object), and the next border must not
@@ -361,7 +351,7 @@ fn diagram_ops(
             out,
             "{} rg {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c {:.2} {:.2} l \
              {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c h f",
-            rgb(P.header),
+            rgb(picture.header_color(table)),
             r.left(),
             r.top() + HEADER,
             r.left(),
@@ -404,12 +394,7 @@ fn diagram_ops(
         );
         for (i, column) in table.definition.columns.iter().enumerate() {
             let y = r.top() + HEADER + (i as f32 + 0.5) * ROW;
-            let is_fk = table
-                .definition
-                .foreign_keys
-                .iter()
-                .flat_map(|f| f.columns.iter())
-                .any(|c| c.eq_ignore_ascii_case(&column.name));
+            let is_fk = table.is_fk_column(&column.name);
             if column.is_primary_key {
                 text_at(
                     &mut out,
@@ -465,7 +450,92 @@ fn diagram_ops(
             );
         }
     }
+    // Notes: cards over the boxes, their text cut at the card's edge as on screen.
+    for note in &picture.view.notes {
+        let r = super::er_diagram::note_rect(note);
+        let _ = write!(
+            out,
+            "0.8 w {} rg {} RG ",
+            rgb(P.note_fill),
+            rgb(P.note_stroke)
+        );
+        rounded_rect(&mut out, r, 4.0);
+        let _ = writeln!(out, "B");
+        let _ = writeln!(
+            out,
+            "q {:.2} {:.2} {:.2} {:.2} re W n",
+            r.left(),
+            r.top(),
+            r.width(),
+            r.height()
+        );
+        text_at(
+            &mut out,
+            unicode,
+            r.left() + 6.0,
+            r.top() + 6.0 + 6.0,
+            "F1",
+            12.0,
+            P.note_text,
+            &note.text,
+        );
+        let _ = writeln!(out, "Q");
+    }
     out
+}
+
+/// One notation mark as PDF operators (stroke and fill colours already set to the accent).
+fn mark_ops(out: &mut String, mark: Mark) {
+    match mark {
+        Mark::Line(a, b) => {
+            let _ = writeln!(out, "{:.2} {:.2} m {:.2} {:.2} l S", a.x, a.y, b.x, b.y);
+        }
+        Mark::Circle {
+            center,
+            radius,
+            filled,
+        } => {
+            // Four Bézier quarters.
+            let k = radius * 0.5523;
+            let (x, y, r) = (center.x, center.y, radius);
+            let _ = writeln!(
+                out,
+                "{:.2} {y:.2} m {:.2} {:.2} {:.2} {:.2} {x:.2} {:.2} c \
+                 {:.2} {:.2} {:.2} {:.2} {:.2} {y:.2} c \
+                 {:.2} {:.2} {:.2} {:.2} {x:.2} {:.2} c \
+                 {:.2} {:.2} {:.2} {:.2} {:.2} {y:.2} c h {}",
+                x + r,
+                x + r,
+                y + k,
+                x + k,
+                y + r,
+                y + r,
+                x - k,
+                y + r,
+                x - r,
+                y + k,
+                x - r,
+                x - r,
+                y - k,
+                x - k,
+                y - r,
+                y - r,
+                x + k,
+                y - r,
+                x + r,
+                y - k,
+                x + r,
+                if filled { "f" } else { "S" }
+            );
+        }
+        Mark::Diamond(p) => {
+            let _ = writeln!(
+                out,
+                "{:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l {:.2} {:.2} l h S",
+                p[0].x, p[0].y, p[1].x, p[1].y, p[2].x, p[2].y, p[3].x, p[3].y
+            );
+        }
+    }
 }
 
 /// Drawing written once in a PDF and placed by every page (`/D Do`): a Form XObject, so a
@@ -572,29 +642,21 @@ pub fn pdf_document(
 }
 
 /// The diagram as a PDF laid out by `settings`.
-pub fn to_pdf(
-    tables: &[ErTable],
-    relations: &[Relation],
-    show_schema: bool,
-    settings: &PrintSettings,
-) -> Vec<u8> {
-    let fonts = diagram_fonts(tables, show_schema);
-    to_pdf_with_fonts(tables, relations, show_schema, settings, fonts)
+pub fn to_pdf(picture: &ErPicture<'_>, settings: &PrintSettings) -> Vec<u8> {
+    to_pdf_with_fonts(picture, settings, diagram_fonts(picture))
 }
 
 /// [`to_pdf`] with the fonts already chosen by [`diagram_fonts`] (the print dialog works them
 /// out in the background when it opens, and the job reuses them).
 pub fn to_pdf_with_fonts(
-    tables: &[ErTable],
-    relations: &[Relation],
-    show_schema: bool,
+    picture: &ErPicture<'_>,
     settings: &PrintSettings,
     fonts: Option<PdfFonts>,
 ) -> Vec<u8> {
-    let bounds = diagram_bounds(tables);
+    let bounds = picture.bounds();
     let plan = plan_pages(bounds.width(), bounds.height(), settings);
     let mut unicode = fonts;
-    let ops = diagram_ops(tables, relations, show_schema, &mut unicode);
+    let ops = diagram_ops(picture, &mut unicode);
     let (pw, ph) = plan.printable();
     // The diagram is written once; each page clips and moves it into place.
     let form = PdfForm {
@@ -639,6 +701,30 @@ pub enum PrintRoute {
     Spooled(&'static str),
     /// No spooler: the PDF was opened in the viewer, to print from there.
     Opened,
+    /// Handed to the PDF application's own "print" verb (Windows without SumatraPDF), which
+    /// prints one copy: `copies_ignored` when more were asked for.
+    Shell { copies_ignored: bool },
+}
+
+/// A helper program run in the background: on Windows it opens no console window over the
+/// application.
+fn quiet_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+/// What the "print" verb route did with `copies` (it always prints one).
+pub fn shell_route(copies: u32) -> PrintRoute {
+    PrintRoute::Shell {
+        copies_ignored: copies > 1,
+    }
 }
 
 /// The printers `lpstat -a` lists (`<name> accepting requests since …`).
@@ -663,7 +749,7 @@ pub fn parse_printer_names(output: &str) -> Vec<String> {
 /// The installed printers (empty when they cannot be listed).
 pub fn list_printers() -> Vec<String> {
     #[cfg(windows)]
-    let output = std::process::Command::new("powershell")
+    let output = quiet_command("powershell")
         .args([
             "-NoProfile",
             "-Command",
@@ -671,7 +757,7 @@ pub fn list_printers() -> Vec<String> {
         ])
         .output();
     #[cfg(not(windows))]
-    let output = std::process::Command::new("lpstat").arg("-a").output();
+    let output = quiet_command("lpstat").arg("-a").output();
     match output {
         Ok(o) if o.status.success() => {
             let text = String::from_utf8_lossy(&o.stdout);
@@ -761,7 +847,7 @@ pub fn delete_temp_files() {
 pub fn print_file(path: &Path, printer: Option<&str>, copies: u32) -> Result<PrintRoute, String> {
     let route = print_file_inner(path, printer, copies);
     match &route {
-        Ok(PrintRoute::Spooled(by)) if *by != "ShellExecute print" => {
+        Ok(PrintRoute::Spooled(_)) => {
             let _ = std::fs::remove_file(path);
         }
         Err(_) => {
@@ -777,7 +863,7 @@ fn print_file_inner(path: &Path, printer: Option<&str>, copies: u32) -> Result<P
     {
         // SumatraPDF, when installed, prints silently with a real copy count.
         if let Some(sumatra) = sumatra_exe() {
-            let status = std::process::Command::new(sumatra)
+            let status = quiet_command(sumatra)
                 .args(sumatra_args(printer, copies, path))
                 .status()
                 .map_err(|e| e.to_string())?;
@@ -794,22 +880,21 @@ fn print_file_inner(path: &Path, printer: Option<&str>, copies: u32) -> Result<P
             ),
             None => format!("Start-Process -FilePath '{quoted}' -Verb Print"),
         };
-        for _ in 0..copies.max(1) {
-            let status = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-Command", &command])
-                .status()
-                .map_err(|e| e.to_string())?;
-            if !status.success() {
-                return Err(format!("Start-Process -Verb Print: {status}"));
-            }
+        // The verb prints one copy: run once, and say so when more were asked for.
+        let status = quiet_command("powershell")
+            .args(["-NoProfile", "-Command", &command])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err(format!("Start-Process -Verb Print: {status}"));
         }
-        Ok(PrintRoute::Spooled("ShellExecute print"))
+        Ok(shell_route(copies))
     }
     #[cfg(not(windows))]
     {
         for spooler in ["lp", "lpr"] {
             let args = spooler_args(spooler, printer, copies, path);
-            match std::process::Command::new(spooler).args(&args).output() {
+            match quiet_command(spooler).args(&args).output() {
                 Ok(output) if output.status.success() => return Ok(PrintRoute::Spooled(spooler)),
                 Ok(output) => {
                     let message = String::from_utf8_lossy(&output.stderr);
@@ -854,6 +939,8 @@ pub struct PrintPanel {
     /// (reading font files can take seconds): `None` until they arrive, then handed to the job.
     fonts: Option<Option<PdfFonts>>,
     fonts_rx: Option<std::sync::mpsc::Receiver<Option<PdfFonts>>>,
+    /// The diagram version the fonts were chosen for.
+    fonts_version: Option<u64>,
     /// The characters no font found can draw, once the fonts are chosen.
     missing: Option<Vec<char>>,
     /// The PDF being built, written and spooled in the background.
@@ -870,6 +957,7 @@ enum JobDone {
 struct JobInput {
     tables: Vec<ErTable>,
     relations: Vec<Relation>,
+    view: ErView,
     show_schema: bool,
     settings: PrintSettings,
     /// The fonts the dialog chose; `None` when it has none, and the job chooses them.
@@ -878,16 +966,14 @@ struct JobInput {
 
 impl JobInput {
     fn pdf(self) -> Vec<u8> {
-        let fonts = self
-            .fonts
-            .unwrap_or_else(|| diagram_fonts(&self.tables, self.show_schema));
-        to_pdf_with_fonts(
-            &self.tables,
-            &self.relations,
-            self.show_schema,
-            &self.settings,
-            fonts,
-        )
+        let picture = ErPicture {
+            tables: &self.tables,
+            relations: &self.relations,
+            view: &self.view,
+            show_schema: self.show_schema,
+        };
+        let fonts = self.fonts.unwrap_or_else(|| diagram_fonts(&picture));
+        to_pdf_with_fonts(&picture, &self.settings, fonts)
     }
 }
 
@@ -899,6 +985,7 @@ impl PrintPanel {
             salt,
             fonts: None,
             fonts_rx: None,
+            fonts_version: None,
             settings: PrintSettings::default(),
             percent: 100,
             save_dialog: None,
@@ -917,31 +1004,42 @@ impl PrintPanel {
         }
     }
 
-    fn job_input(
-        &mut self,
-        tables: &[ErTable],
-        relations: &[Relation],
-        show_schema: bool,
-    ) -> JobInput {
+    fn job_input(&mut self, picture: &ErPicture<'_>) -> JobInput {
         JobInput {
-            tables: tables.to_vec(),
-            relations: relations.to_vec(),
-            show_schema,
+            tables: picture.tables.to_vec(),
+            relations: picture.relations.to_vec(),
+            view: picture.view.clone(),
+            show_schema: picture.show_schema,
             settings: self.settings,
             fonts: self.fonts.take(),
         }
     }
 
     /// Starts choosing the fonts on the first frame, and takes them when they arrive.
-    fn poll_fonts(&mut self, ctx: &egui::Context, tables: &[ErTable], show_schema: bool) {
+    /// The diagram's texts changed since the fonts were chosen (`version` moved on): they are
+    /// chosen again.
+    fn poll_fonts(&mut self, ctx: &egui::Context, picture: &ErPicture<'_>, version: u64) {
+        if self.fonts_version != Some(version) {
+            self.fonts_version = Some(version);
+            self.fonts = None;
+            self.fonts_rx = None;
+            self.missing = None;
+        }
         if self.missing.is_some() {
             return;
         }
         let rx = self.fonts_rx.get_or_insert_with(|| {
             let (tx, rx) = std::sync::mpsc::channel();
-            let tables = tables.to_vec();
+            let tables = picture.tables.to_vec();
+            let view = picture.view.clone();
+            let show_schema = picture.show_schema;
             std::thread::spawn(move || {
-                let _ = tx.send(diagram_fonts(&tables, show_schema));
+                let _ = tx.send(diagram_fonts(&ErPicture {
+                    tables: &tables,
+                    relations: &[],
+                    view: &view,
+                    show_schema,
+                }));
             });
             rx
         });
@@ -968,13 +1066,13 @@ impl PrintPanel {
     }
 
     /// Draws the window; `false` once it is done (after its print or export job finished).
+    /// `version`: bumped by the diagram whenever a text it draws changes, so the fonts follow.
     pub fn show(
         &mut self,
         ctx: &egui::Context,
         state: &AppState,
-        tables: &[ErTable],
-        relations: &[Relation],
-        show_schema: bool,
+        picture: &ErPicture<'_>,
+        version: u64,
         file_stem: &str,
     ) -> bool {
         if let Some(dialog) = &self.save_dialog {
@@ -986,7 +1084,7 @@ impl PrintPanel {
             let Some(path) = answer else {
                 return true;
             };
-            let input = self.job_input(tables, relations, show_schema);
+            let input = self.job_input(picture);
             let descriptor = BackgroundTaskDescriptor::new("Er_ExportPdf")
                 .category(BackgroundTaskCategory::Export);
             self.job = Some(state.spawn(descriptor, move |_, _| {
@@ -1013,6 +1111,17 @@ impl PrintPanel {
                         .message("Er_Printed", &[&by])
                         .dismiss_after(Duration::from_secs(5)),
                 ),
+                Ok(JobDone::Printed(PrintRoute::Shell { copies_ignored }, _)) => {
+                    state.notify(if copies_ignored {
+                        Notification::new("Er_PrintedTitle", NotificationSeverity::Warning)
+                            .message("Er_PrintCopiesIgnored", &[&self.copies])
+                            .dismiss_after(Duration::from_secs(8))
+                    } else {
+                        Notification::new("Er_PrintedTitle", NotificationSeverity::Success)
+                            .message("Er_Printed", &[&"ShellExecute"])
+                            .dismiss_after(Duration::from_secs(5))
+                    })
+                }
                 Ok(JobDone::Printed(PrintRoute::Opened, path)) => state.notify(
                     Notification::new("Er_PrintedTitle", NotificationSeverity::Information)
                         .message("Er_PrintOpened", &[&path.display()])
@@ -1034,8 +1143,9 @@ impl PrintPanel {
                 Err(_) => self.printers_rx = None,
             }
         }
-        self.poll_fonts(ctx, tables, show_schema);
-        let mut open = true;
+        self.poll_fonts(ctx, picture, version);
+        // Escape closes the window, as its close button does.
+        let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut go = false;
         let title = if self.print {
             t("Er_Print")
@@ -1128,7 +1238,7 @@ impl PrintPanel {
                             ui.end_row();
                         }
                     });
-                let bounds = diagram_bounds(tables);
+                let bounds = picture.bounds();
                 let plan = plan_pages(bounds.width(), bounds.height(), &self.settings);
                 widgets::hint(
                     ui,
@@ -1187,7 +1297,7 @@ impl PrintPanel {
             });
         if go {
             if self.print {
-                let input = self.job_input(tables, relations, show_schema);
+                let input = self.job_input(picture);
                 let path = print_path(file_stem);
                 let printer = Some(self.printer.clone()).filter(|p| !p.is_empty());
                 let copies = self.copies;
@@ -1241,6 +1351,16 @@ fn print_path(stem: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picture of `tables` alone, with the default view.
+    fn pic(tables: &[ErTable]) -> ErPicture<'_> {
+        ErPicture {
+            tables,
+            relations: &[],
+            view: Box::leak(Box::default()),
+            show_schema: false,
+        }
+    }
     use egui::pos2;
 
     fn settings(paper: Paper, orientation: Orientation, fit: PageFit) -> PrintSettings {
@@ -1325,14 +1445,14 @@ mod tests {
             "orders",
             &[("id", "integer", true), ("note", "text", false)],
         );
-        table.position = Pos2::new(1500.0, 1500.0);
+        table.position = egui::Pos2::new(1500.0, 1500.0);
         let other = sample("customers", &[("id", "integer", true)]);
         let s = settings(
             Paper::A4,
             Orientation::Portrait,
             PageFit::Tile { percent: 400 },
         );
-        let pdf = to_pdf(&[table, other], &[], false, &s);
+        let pdf = to_pdf(&pic(&[table, other]), &s);
         let text = String::from_utf8_lossy(&pdf);
         let pages = text.matches("/Type /Page ").count();
         assert!(pages > 4, "{pages} pages");
@@ -1424,7 +1544,7 @@ mod tests {
             rules: gogosql_sql::identifiers::IdentifierRules::CASE_INSENSITIVE,
         };
         let s = settings(Paper::A4, Orientation::Portrait, PageFit::FitToPage);
-        let pdf = to_pdf(&[table], &[], false, &s);
+        let pdf = to_pdf(&pic(&[table]), &s);
         let text = String::from_utf8_lossy(&pdf);
         assert!(
             text.contains("/F4 "),
@@ -1462,7 +1582,7 @@ mod tests {
             Orientation::Portrait,
             PageFit::Tile { percent: 100 },
         );
-        let pdf = to_pdf(&[table, wide], &[], false, &s);
+        let pdf = to_pdf(&pic(&[table, wide]), &s);
         let text = String::from_utf8_lossy(&pdf);
         assert!(text.contains("(orders) Tj"));
         assert!(!text.contains("/Count 1 "));
@@ -1516,7 +1636,7 @@ mod tests {
             ),
         ];
         for (label, table) in cases {
-            let pdf = to_pdf(std::slice::from_ref(&table), &[], false, &s);
+            let pdf = to_pdf(&pic(std::slice::from_ref(&table)), &s);
             if let Some(dir) = std::env::var_os("GGS_PDF_OUT") {
                 std::fs::write(PathBuf::from(dir).join(format!("{label}.pdf")), &pdf).unwrap();
             }
@@ -1526,7 +1646,7 @@ mod tests {
                 assert!(!text.contains("/F4 "), "{label}");
                 continue;
             }
-            let fonts = diagram_fonts(&[table], false).expect("a font");
+            let fonts = diagram_fonts(&pic(&[table])).expect("a font");
             assert!(text.contains("/F4 "), "{label}");
             if label == "cyrillic" {
                 // The bundled Inter and Cascadia cover Cyrillic: nothing is missing, the bold is
@@ -1555,12 +1675,12 @@ mod tests {
             .map(|(n, t, k)| (n.as_str(), *t, *k))
             .collect();
         let table = sample("顧客", &columns);
-        let fonts = diagram_fonts(std::slice::from_ref(&table), false).expect("fonts");
+        let fonts = diagram_fonts(&pic(std::slice::from_ref(&table))).expect("fonts");
         if !fonts.missing.is_empty() {
             return; // no CJK font installed
         }
         let s = settings(Paper::A4, Orientation::Portrait, PageFit::FitToPage);
-        let pdf = to_pdf(std::slice::from_ref(&table), &[], false, &s);
+        let pdf = to_pdf(&pic(std::slice::from_ref(&table)), &s);
         if let Some(dir) = std::env::var_os("GGS_PDF_OUT") {
             std::fs::write(PathBuf::from(dir).join("cjk-large.pdf"), &pdf).unwrap();
         }
@@ -1577,7 +1697,7 @@ mod tests {
     #[test]
     fn characters_no_font_has_are_listed_as_missing() {
         let table = sample("заказы\u{2FFFD}", &[("id", "integer", true)]);
-        let fonts = diagram_fonts(&[table], false).expect("fonts");
+        let fonts = diagram_fonts(&pic(&[table])).expect("fonts");
         assert_eq!(fonts.missing, ['\u{2FFFD}']);
     }
 
@@ -1601,9 +1721,90 @@ mod tests {
                 ("名前", "varchar(20)", false),
             ],
         );
-        let ops = diagram_ops(std::slice::from_ref(&table), &[], false, &mut fonts);
+        let ops = diagram_ops(&pic(std::slice::from_ref(&table)), &mut fonts);
         let page = format!("1 0 0 -1 30 800 cm\n{ops}");
         let pdf = pdf_document(&[page], None, 595.0, 842.0, fonts.as_ref());
         std::fs::write(PathBuf::from(dir).join("custom.pdf"), pdf).unwrap();
+    }
+
+    #[test]
+    fn the_pdf_draws_the_views_colours_notation_and_notes() {
+        let mut a = sample("orders", &[("id", "integer", false)]);
+        let b = sample("customers", &[("id", "integer", false)]);
+        a.position = egui::pos2(400.0, 0.0);
+        let tables = vec![a, b];
+        let swatch = crate::theme::ER_HEADER_SWATCHES[2];
+        let view = ErView {
+            notation: super::super::er_diagram::Notation::Idef1x,
+            colors: std::collections::HashMap::from([(tables[1].key(), swatch)]),
+            notes: vec![crate::admin::er_export::ErNote {
+                x: 0.0,
+                y: 600.0,
+                text: "check (this)".into(),
+            }],
+        };
+        let picture = ErPicture {
+            tables: &tables,
+            relations: &[],
+            view: &view,
+            show_schema: false,
+        };
+        let mut fonts = None;
+        let ops = diagram_ops(&picture, &mut fonts);
+        assert!(
+            ops.contains(&rgb(crate::theme::rgb(swatch))),
+            "header colour"
+        );
+        assert!(ops.contains(&rgb(P.note_fill)), "note card");
+        assert!(ops.contains("(check \\(this\\)) Tj"), "note text");
+        // A note in a script beyond Latin-1 asks for an embedded font.
+        let wide = ErView {
+            notes: vec![crate::admin::er_export::ErNote {
+                x: 0.0,
+                y: 0.0,
+                text: "заметка".into(),
+            }],
+            ..Default::default()
+        };
+        assert!(needs_unicode_font(&ErPicture {
+            view: &wide,
+            ..picture
+        }));
+    }
+
+    #[test]
+    fn the_print_verb_prints_one_copy_and_says_so() {
+        assert_eq!(
+            shell_route(1),
+            PrintRoute::Shell {
+                copies_ignored: false
+            }
+        );
+        assert_eq!(
+            shell_route(3),
+            PrintRoute::Shell {
+                copies_ignored: true
+            }
+        );
+    }
+
+    #[test]
+    fn notation_marks_become_pdf_strokes() {
+        let mut out = String::new();
+        mark_ops(
+            &mut out,
+            Mark::Circle {
+                center: egui::pos2(10.0, 10.0),
+                radius: 2.0,
+                filled: true,
+            },
+        );
+        assert!(out.trim_end().ends_with("h f"), "{out}");
+        out.clear();
+        mark_ops(
+            &mut out,
+            Mark::Line(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        );
+        assert!(out.trim_end().ends_with("l S"), "{out}");
     }
 }

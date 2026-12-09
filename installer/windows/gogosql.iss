@@ -83,6 +83,16 @@ Name: "{autodesktop}\{#Product}"; Filename: "{app}\{#Executable}"; IconFilename:
 
 [Run]
 Filename: "{app}\{#Executable}"; Description: "{cm:LaunchProgram,{#Product}}"; Flags: nowait postinstall skipifsilent
+; The in-app updater runs this installer with /SILENT ... /RELAUNCH=1: GoGoSql starts again at the
+; end, as the user who started the update (not elevated).
+Filename: "{app}\{#Executable}"; Flags: nowait runasoriginaluser; Check: RelaunchRequested
 
 ; User data (connections, settings, history, logs) lives in the user's profile and is kept on
 ; uninstall, as earlier installers did.
+
+[Code]
+// True when the in-app updater started the installer (/RELAUNCH=1).
+function RelaunchRequested: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;

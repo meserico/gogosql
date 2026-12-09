@@ -290,14 +290,17 @@ impl SqlServerCatalog {
 
         let (_, generated) = conn.query(
             "SELECT c.name, CAST(ic.seed_value AS nvarchar(40)), CAST(ic.increment_value AS nvarchar(40)), \
-             cc.definition, cc.is_persisted, CAST(ep.value AS nvarchar(4000)) \
+             cc.definition, cc.is_persisted, CAST(ep.value AS nvarchar(4000)), \
+             CASE WHEN cc.column_id IS NULL AND c.collation_name <> \
+               CONVERT(sysname, DATABASEPROPERTYEX(DB_NAME(), 'Collation')) THEN c.collation_name END \
              FROM sys.columns c \
              LEFT JOIN sys.identity_columns ic ON ic.object_id = c.object_id AND ic.column_id = c.column_id \
              LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id \
              LEFT JOIN sys.extended_properties ep ON ep.class = 1 AND ep.major_id = c.object_id \
                AND ep.minor_id = c.column_id AND ep.name = 'MS_Description' \
              WHERE c.object_id = OBJECT_ID(QUOTENAME(@p0) + '.' + QUOTENAME(@p1)) \
-               AND (ic.column_id IS NOT NULL OR cc.column_id IS NOT NULL OR ep.value IS NOT NULL)",
+               AND (ic.column_id IS NOT NULL OR cc.column_id IS NOT NULL OR ep.value IS NOT NULL \
+                 OR c.collation_name <> CONVERT(sysname, DATABASEPROPERTYEX(DB_NAME(), 'Collation')))",
             &args,
         )?;
         for row in &generated {
@@ -310,6 +313,9 @@ impl SqlServerCatalog {
             };
             // The column's description, kept as the `MS_Description` extended property.
             column.comment = text(row.get(5)).filter(|c| !c.trim().is_empty());
+            // Only a collation other than the database's is the column's own: the rest follow
+            // the database, and a script restating them would pin them to it.
+            column.collation = text(row.get(6));
             // Seed and step are read whole: a decimal(38,0) identity's go past 64 bits.
             column.identity = text(row.get(1)).map(|seed| ColumnIdentity {
                 always: true,
@@ -554,6 +560,18 @@ pub fn action(code: Option<i64>) -> ForeignKeyAction {
 }
 
 impl CatalogReader for SqlServerCatalog {
+    /// Every collation the server knows.
+    fn collations(
+        &self,
+        conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+    ) -> GgsResult<Vec<String>> {
+        conn.query_strings(
+            "SELECT name FROM sys.fn_helpcollations() ORDER BY name",
+            &[],
+        )
+    }
+
     fn find_objects(
         &self,
         conn: &mut dyn DriverConnection,

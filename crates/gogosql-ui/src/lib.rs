@@ -4,10 +4,12 @@
 pub mod accordion;
 pub mod admin;
 pub mod app;
+pub mod color_picker;
 pub mod commands;
 pub mod docking;
 pub mod documents;
 pub mod editor;
+pub mod engine_commands;
 pub mod file_dialogs;
 pub mod fonts;
 pub mod gestures;
@@ -25,6 +27,7 @@ pub mod stores;
 pub mod tasks;
 pub mod theme;
 pub mod tools;
+pub mod updates;
 pub mod widgets;
 pub mod workbench;
 pub mod workspace;
@@ -106,7 +109,11 @@ pub fn run() -> eframe::Result<()> {
     let result = eframe::run_native(
         "GoGoSql",
         options,
-        Box::new(move |cc| Ok(Box::new(app::GoGoSqlApp::new(cc, paths, stores)))),
+        Box::new(move |cc| {
+            let mut app = app::GoGoSqlApp::new(cc, paths, stores);
+            app.start_updates();
+            Ok(Box::new(app))
+        }),
     );
     if let Err(error) = &result {
         report_start_failure(error);

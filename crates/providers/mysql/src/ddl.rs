@@ -86,6 +86,11 @@ impl DdlGenerator for MySqlDdlGenerator {
         true
     }
 
+    /// AUTO_INCREMENT starts at the table's counter and steps by the server's setting.
+    fn supports_identity_options(&self) -> bool {
+        false
+    }
+
     fn identity_clause(&self, _dialect: &dyn Dialect, _identity: &ColumnIdentity) -> String {
         " AUTO_INCREMENT".into()
     }
@@ -538,5 +543,28 @@ mod tests {
         both.columns[0].type_name = "INT".into();
         let script = d.ddl().generate_alter(d.as_ref(), &original, &both);
         assert_eq!(script.statements.len(), 1, "{:?}", script.statements);
+    }
+
+    #[test]
+    fn a_collation_change_restates_the_column() {
+        let d = MySqlDialect::instance();
+        let original = sample();
+        let mut modified = original.clone();
+        modified.columns[1].collation = Some("utf8mb4_bin".into());
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert_eq!(
+            script.statements,
+            [
+                "ALTER TABLE `person` MODIFY COLUMN `name` VARCHAR(1000) COLLATE utf8mb4_bin NOT NULL;"
+            ]
+        );
+        let create = d.ddl().generate_create(d.as_ref(), &modified);
+        assert!(create.statements[0].contains("`name` VARCHAR(1000) COLLATE utf8mb4_bin NOT NULL"));
+        // Dropped, the column goes back to the table's default: MODIFY without COLLATE.
+        let script = d.ddl().generate_alter(d.as_ref(), &modified, &original);
+        assert_eq!(
+            script.statements,
+            ["ALTER TABLE `person` MODIFY COLUMN `name` VARCHAR(1000) NOT NULL;"]
+        );
     }
 }

@@ -8,6 +8,7 @@ pub mod ddl;
 pub mod dialect;
 pub mod driver;
 pub mod errors;
+pub mod import;
 pub mod plan;
 pub mod scripter;
 
@@ -82,6 +83,13 @@ impl DatabaseProvider for SqliteProvider {
 
     fn dialect(&self) -> Arc<dyn Dialect> {
         SqliteDialect::instance()
+    }
+
+    fn import_connection_string(
+        &self,
+        text: &str,
+    ) -> GgsResult<gogosql_abstractions::ImportedConnection> {
+        import::import(text)
     }
 
     fn connection_parameters(&self) -> Vec<ConnectionParameter> {

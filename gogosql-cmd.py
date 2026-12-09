@@ -521,11 +521,51 @@ class Checksums:
         return path
 
 
+class UpdateSigner:
+    """Signs SHA256SUMS with the update key (minisign), so the app's updater trusts the release.
+
+    The encrypted secret key comes from UPDATE_SIGNING_KEY (its file's contents) or --key, the
+    password from UPDATE_SIGNING_KEY_PASSWORD or a prompt. The key is written to a private
+    temporary file that is deleted afterwards, and the password goes to minisign on stdin."""
+    KEY_ENV = "UPDATE_SIGNING_KEY"
+    PASSWORD_ENV = "UPDATE_SIGNING_KEY_PASSWORD"
+
+    def __init__(self, shell, console):
+        self.shell, self.console = shell, console
+
+    def available(self, key_file=None):
+        return bool(key_file or os.environ.get(self.KEY_ENV))
+
+    def sign(self, sums, version, key_file=None):
+        self.shell.require("minisign")
+        password = os.environ.get(self.PASSWORD_ENV)
+        if password is None:
+            password = self.console.secret("Update signing key password")
+        signature = sums.with_name(sums.name + ".minisig")
+        with tempfile.TemporaryDirectory() as private:
+            key = Path(key_file) if key_file else Path(private) / "update.key"
+            if not key_file:
+                contents = os.environ.get(self.KEY_ENV, "")
+                if not contents.strip():
+                    self.console.fail(f"{self.KEY_ENV} is empty")
+                key.touch(mode=0o600)
+                key.write_text(contents.strip() + "\n", encoding="ascii")
+            self.console.info(f"$ minisign -S -s <key> -m {sums.name}")
+            result = subprocess.run(["minisign", "-S", "-s", str(key), "-m", str(sums), "-x", str(signature),
+                                     "-t", f"{APP_NAME} {version}"],
+                                    input=password + "\n", text=True, capture_output=True)
+        if result.returncode != 0:
+            sys.stderr.write(result.stderr or "")
+            self.console.fail("signing SHA256SUMS failed")
+        self.console.step(f"Signed: {signature}")
+        return signature
+
+
 class GitHubRelease:
     PATTERNS = ("{name}-{version}-macos-*.dmg", "installer/{name}-{version}-*-setup.exe", "{name}-{version}-*.AppImage")
 
-    def __init__(self, shell, console, git, checksums):
-        self.shell, self.console, self.git, self.checksums = shell, console, git, checksums
+    def __init__(self, shell, console, git, checksums, signer):
+        self.shell, self.console, self.git, self.checksums, self.signer = shell, console, git, checksums, signer
 
     def packages(self, version):
         found = []
@@ -549,7 +589,13 @@ class GitHubRelease:
             if not self.console.confirm("Commit the version, create and push the tag now?", False):
                 self.console.fail("a release needs its tag on GitHub")
             self.git.commit_and_tag(version, files, push=True)
-        packages = packages + [self.checksums.write(packages)]
+        sums = self.checksums.write(packages)
+        packages = packages + [sums]
+        if self.signer.available():
+            packages.append(self.signer.sign(sums, version))
+        else:
+            self.console.info(f"{UpdateSigner.KEY_ENV} is not set: SHA256SUMS stays unsigned and the app's updater "
+                              "will refuse this release")
         self.console.step(f"Release {APP_NAME} {version}" + (" (draft)" if draft else ""))
         for package in packages:
             self.console.info(f"{package.name}  {package.stat().st_size / 1_048_576:.1f} MB")
@@ -589,7 +635,8 @@ class GoGoSqlCommand:
         self.mac = MacPackager(self.shell, self.console, self.cargo, self.duckdb)
         self.windows = WindowsPackager(self.shell, self.console, self.cargo, self.duckdb)
         self.git = Git(self.shell, self.console)
-        self.release = GitHubRelease(self.shell, self.console, self.git, Checksums())
+        self.signer = UpdateSigner(self.shell, self.console)
+        self.release = GitHubRelease(self.shell, self.console, self.git, Checksums(), self.signer)
 
     def parser(self):
         parser = argparse.ArgumentParser(prog="gogosql-cmd.py", description=f"{APP_NAME} versioning, checks and packaging")
@@ -610,6 +657,10 @@ class GoGoSqlCommand:
         local = commands.add_parser("package", help="the package for this system")
         local.add_argument("--no-notarize", action="store_true")
         commands.add_parser("sums", help="write SHA256SUMS for the built packages of the current version")
+        sign = commands.add_parser("sign-sums", help="sign a SHA256SUMS file with the update key (minisign), "
+                                   "writing SHA256SUMS.minisig next to it")
+        sign.add_argument("sums", nargs="?", help=f"the file (default: {ARTIFACTS / Checksums.NAME})")
+        sign.add_argument("--key", help=f"the encrypted secret key file (default: the {UpdateSigner.KEY_ENV} variable)")
         release = commands.add_parser("release", help="publish a GitHub release with the locally built packages")
         release.add_argument("--notes", dest="notes_file", help="release notes file (default: generated from commits)")
         release.add_argument("--draft", action="store_true")
@@ -724,6 +775,12 @@ class GoGoSqlCommand:
         if not packages:
             self.console.fail(f"no packages for version {self.version.current()} in {ARTIFACTS}")
         self.console.step(f"Ready: {Checksums().write(packages)}")
+
+    def command_sign_sums(self, arguments):
+        sums = Path(arguments.sums) if arguments.sums else ARTIFACTS / Checksums.NAME
+        if not sums.is_file():
+            self.console.fail(f"{sums} does not exist")
+        self.signer.sign(sums, self.version.current(), arguments.key)
 
     def command_release(self, arguments):
         self.release.publish(self.version.current(), self.version.files(), arguments.notes_file,

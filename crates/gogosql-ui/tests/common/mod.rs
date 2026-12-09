@@ -36,3 +36,18 @@ pub fn open_last_session(h: &mut egui_kittest::Harness<'_, gogosql_ui::app::GoGo
     h.key_press(egui::Key::Enter);
     h.run_steps(4);
 }
+
+/// The list row (a button) whose accessible name contains `text`: a designer list row shares its
+/// text with the label drawn inside it.
+pub fn row<'a, S>(h: &'a egui_kittest::Harness<'_, S>, text: &'a str) -> egui_kittest::Node<'a> {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    h.get_all_by_label_contains(text)
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
+        .unwrap_or_else(|| panic!("no row {text}"))
+}
+
+/// Whether a node whose accessible name contains `text` is shown.
+pub fn shows<S>(h: &egui_kittest::Harness<'_, S>, text: &str) -> bool {
+    use egui_kittest::kittest::Queryable;
+    h.query_all_by_label_contains(text).next().is_some()
+}

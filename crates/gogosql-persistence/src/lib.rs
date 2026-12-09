@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use gogosql_abstractions::{ErrorDetail, ErrorSeverity, GgsError};
 
-pub use connections::{ConnectionStore, SecretParameterResolver};
+pub use connections::{ConnectionStore, SecretParameterResolver, session_dir};
 pub use history::{ExportHistoryStore, HistoryRecord, ImportHistoryStore, JsonHistoryStore};
 pub use json::{JsonFile, write_atomic};
 pub use query_history::{
@@ -40,8 +40,8 @@ pub use settings::{SettingsStore, SettingsSubscription};
 pub use window::WindowPlacementStore;
 pub use workspace::{
     Bookmark, BookmarkKind, BookmarkStore, ConnectionImport, LocalHistoryStore, Revision,
-    WorkSessionRecord, WorkSessionStore, WorkSessions, decrypt_bytes, encrypt_bytes,
-    export_connections, import_connections, salted_hash, verify_salted_hash,
+    SessionFolders, WorkSessionRecord, WorkSessionStore, WorkSessions, decrypt_bytes,
+    encrypt_bytes, export_connections, import_connections, salted_hash, verify_salted_hash,
 };
 
 /// A store failure the caller must tell apart from a plain I/O error.

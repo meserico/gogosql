@@ -894,3 +894,22 @@ fn several_rows_per_insert_only_on_known_engines() {
         );
     }
 }
+
+#[test]
+fn no_collation_is_offered_or_written() {
+    let d = OdbcDialect::instance();
+    assert!(!d.ddl().supports_column_collation());
+    let mut name = ColumnDefinition::new("name", "VARCHAR(10)");
+    name.collation = Some("anything".into());
+    let table = TableDefinition {
+        name: "t".into(),
+        columns: vec![name],
+        ..Default::default()
+    };
+    let script = d.ddl().generate_create(d.as_ref(), &table);
+    assert!(
+        !script.statements[0].contains("COLLATE"),
+        "{:?}",
+        script.statements
+    );
+}

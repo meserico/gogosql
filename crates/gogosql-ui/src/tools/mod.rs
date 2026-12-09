@@ -7,6 +7,7 @@ pub mod bookmarks;
 pub mod cart;
 pub mod connections;
 pub mod explorer;
+pub mod folders;
 pub mod history;
 pub mod name_pattern;
 pub mod pg_listen;

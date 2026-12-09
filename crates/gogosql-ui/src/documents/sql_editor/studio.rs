@@ -181,7 +181,31 @@ struct TextCache {
     statements: Vec<StatementInfo>,
     parameters: Vec<(usize, usize)>,
     /// Built when the outline is first shown for this revision.
-    outline: Option<Vec<directives::OutlineItem>>,
+    outline: Option<Vec<OutlineRow>>,
+}
+
+/// An outline entry with its captions laid out once, when the outline is built, not per frame.
+struct OutlineRow {
+    item: directives::OutlineItem,
+    caption: String,
+    /// The captions of `item.children`, in order.
+    children: Vec<String>,
+}
+
+impl OutlineRow {
+    fn new(item: directives::OutlineItem) -> Self {
+        let caption = format!("{}  {}", item.line, item.label);
+        let children = item
+            .children
+            .iter()
+            .map(|c| format!("WITH {}", c.label))
+            .collect();
+        Self {
+            item,
+            caption,
+            children,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -201,6 +225,8 @@ pub(super) struct ParamsPrompt {
     focus: bool,
     /// Opened for a run (only Run), or from the menu (Save keeps the values without running).
     for_run: bool,
+    /// The run it was opened for keeps the tabs already there ("Run in new tab").
+    new_tab: bool,
 }
 
 /// The database / schema selector (`gestures::PICK_DATABASE` / `PICK_SCHEMA`).
@@ -274,8 +300,6 @@ pub(super) struct Studio {
     pub(super) approved: Option<ApprovedValues>,
     /// Where the statements of the current run came from in the buffer.
     pub(super) sources: super::source_map::RunSources,
-    /// The run keeps the tabs already there (run in a new tab).
-    pub keep_results: bool,
     stats: Option<RunStatistics>,
     history: Vec<RunStatistics>,
     hover_word: String,
@@ -321,7 +345,8 @@ pub(super) struct Studio {
     unknown_pending: Option<Pending<Vec<gogosql_data::completion::UnknownName>>>,
     /// SQLCMD expansion (it reads `:r` files) running off the interface thread for a run, for
     /// a scope and buffer revision.
-    sqlcmd_pending: Option<(SqlcmdKey, Pending<sqlcmd::SqlcmdScript>)>,
+    /// The `bool` is the run's "new tab" flag, handed back to the run it restarts.
+    sqlcmd_pending: Option<(SqlcmdKey, bool, Pending<sqlcmd::SqlcmdScript>)>,
     /// The expanded script of a scope and revision: every attempt to start that run (values
     /// window, confirmations) takes it, until the run begins or the text changes.
     sqlcmd_ready: Option<(SqlcmdKey, sqlcmd::SqlcmdScript)>,
@@ -716,15 +741,13 @@ impl SqlEditorDocument {
             EditorOp::InsertText(text) => self.editor.insert(&text),
             EditorOp::OverwriteSavedQuery(path) => self.save_query(path, true, state),
             EditorOp::DeleteSavedQuery(path) => self.saved_file_op(path, true, state),
-            EditorOp::RunInNewTab => {
-                self.studio.keep_results = true;
-                self.execute(ExecuteScope::Default, false, state);
-            }
+            EditorOp::RunInNewTab => self.run(ExecuteScope::Default, true, false, state),
             EditorOp::ExplainWith(options) => {
                 self.studio.explain_options = Some(options);
                 self.explain(state);
             }
             EditorOp::ToggleSqlcmd => {
+                // The one owner of the SQLCMD switch: the menu's checkbox comes here too.
                 self.studio.sqlcmd = !self.studio.sqlcmd;
                 state.notify_simple(
                     NotificationSeverity::Information,
@@ -772,7 +795,7 @@ impl SqlEditorDocument {
                     );
                 } else {
                     let revision = self.editor.revision();
-                    self.open_params(ExecuteScope::Script, revision, names, false);
+                    self.open_params(ExecuteScope::Script, revision, names, false, false);
                 }
             }
             EditorOp::ToggleSidePanel => self.studio.side = !self.studio.side,
@@ -849,6 +872,7 @@ impl SqlEditorDocument {
         revision: crate::editor::code_editor::Revision,
         names: Vec<String>,
         for_run: bool,
+        new_tab: bool,
     ) {
         let remembered = prefs::read(|p| p.variables.clone());
         let values = names
@@ -861,6 +885,7 @@ impl SqlEditorDocument {
             values,
             focus: true,
             for_run,
+            new_tab,
         });
     }
 
@@ -870,6 +895,7 @@ impl SqlEditorDocument {
     pub(super) fn prepare_run(
         &mut self,
         scope: ExecuteScope,
+        new_tab: bool,
         statements: Vec<StatementInfo>,
         dialect: &dyn Dialect,
         forced: bool,
@@ -900,7 +926,7 @@ impl SqlEditorDocument {
                         .studio
                         .sqlcmd_pending
                         .as_ref()
-                        .is_none_or(|(k, _)| *k != key)
+                        .is_none_or(|(k, _, _)| *k != key)
                     {
                         let source = statements
                             .iter()
@@ -916,7 +942,7 @@ impl SqlEditorDocument {
                             })
                             .map_err(Into::into)
                         });
-                        self.studio.sqlcmd_pending = Some((key, pending));
+                        self.studio.sqlcmd_pending = Some((key, new_tab, pending));
                     }
                     return None;
                 }
@@ -951,7 +977,7 @@ impl SqlEditorDocument {
             });
             let Some(approved) = approved else {
                 self.studio.approved = None;
-                self.open_params(scope, revision, names, true);
+                self.open_params(scope, revision, names, true, new_tab);
                 return None;
             };
             let values = &approved.values;
@@ -1121,7 +1147,7 @@ impl SqlEditorDocument {
                     values,
                     awaiting_confirmation: false,
                 });
-                self.execute(prompt.scope, true, state);
+                self.run(prompt.scope, prompt.new_tab, true, state);
             }
         } else if open && !cancelled {
             self.studio.params = Some(prompt);
@@ -1196,14 +1222,14 @@ impl SqlEditorDocument {
         }
     }
 
-    /// A run starts: statistics, diagnostics and the kept tabs.
-    pub(super) fn begin_run(&mut self) {
+    /// A run starts: statistics, diagnostics and, for `new_tab`, the tabs kept.
+    pub(super) fn begin_run(&mut self, new_tab: bool) {
         self.studio.approved = None;
         self.studio.sqlcmd_ready = None;
         self.studio.stats = Some(RunStatistics::new());
         self.studio.diagnostics.clear();
         self.studio.diagnostics_dirty = true;
-        if std::mem::take(&mut self.studio.keep_results) {
+        if new_tab {
             for tab in &mut self.results.tabs {
                 tab.pinned = true;
             }
@@ -1347,15 +1373,15 @@ impl SqlEditorDocument {
     pub(super) fn poll_studio(&mut self, state: &mut AppState) {
         self.check_unknown_names(state);
         self.poll_saved(state);
-        if let Some((key, pending)) = &self.studio.sqlcmd_pending
+        if let Some((key, new_tab, pending)) = &self.studio.sqlcmd_pending
             && let Some(outcome) = pending.poll()
         {
-            let key = *key;
+            let (key, new_tab) = (*key, *new_tab);
             self.studio.sqlcmd_pending = None;
             match outcome {
                 Ok(script) => {
                     self.studio.sqlcmd_ready = Some((key, script));
-                    state.send(self.forced_run(key.0));
+                    state.send(self.forced_run(key.0, new_tab));
                 }
                 Err(e) => {
                     let detail = state.report(&e, "Editor_SqlcmdFailed");
@@ -1826,6 +1852,9 @@ impl SqlEditorDocument {
                 };
                 let items = cache.outline.get_or_insert_with(|| {
                     directives::outline(&cache.statements, Some(dialect.splitter_options()))
+                        .into_iter()
+                        .map(OutlineRow::new)
+                        .collect()
                 });
                 let items = &*items;
                 let caret = self.editor.caret_byte();
@@ -1836,20 +1865,18 @@ impl SqlEditorDocument {
                         if items.is_empty() {
                             widgets::hint(ui, t("Outline_Empty"));
                         }
-                        for item in items {
+                        for row in items {
+                            let item = &row.item;
                             let here = caret >= item.start && caret <= item.end;
-                            if ui
-                                .selectable_label(here, format!("{}  {}", item.line, item.label))
-                                .clicked()
-                            {
+                            if ui.selectable_label(here, row.caption.as_str()).clicked() {
                                 go = Some((item.start, item.start));
                             }
-                            for child in &item.children {
+                            for (child, caption) in item.children.iter().zip(&row.children) {
                                 ui.horizontal(|ui| {
                                     ui.add_space(14.0);
                                     if ui
                                         .link(
-                                            RichText::new(format!("WITH {}", child.label))
+                                            RichText::new(caption.as_str())
                                                 .size(12.0)
                                                 .color(p.muted),
                                         )
@@ -2086,31 +2113,16 @@ impl SqlEditorDocument {
                     self.workbench_op(EditorOp::RunInNewTab, state);
                     ui.close();
                 }
-                let can_analyze = self
+                let analyze = crate::engine_commands::EngineCommand::ExplainAnalyze;
+                if self
                     .session
                     .as_ref()
-                    .is_some_and(|s| s.is_open() && s.can_analyze());
-                if ui
-                    .add_enabled(
-                        can_analyze,
-                        egui::Button::new(format!(
-                            "{}  {}",
-                            icons::EXPLAIN,
-                            t("Plan_ExplainAnalyze")
-                        )),
-                    )
-                    .on_disabled_hover_text(t("Plan_AnalyzeUnsupported"))
-                    .clicked()
+                    .is_some_and(|s| s.is_open() && analyze.applies(s))
+                    && ui
+                        .button(format!("{}  {}", analyze.icon(), t(analyze.label_key())))
+                        .clicked()
                 {
-                    let options = prefs::read(|s| PlanOptions {
-                        analyze: true,
-                        buffers: s.explain_buffers,
-                        verbose: s.explain_verbose,
-                        settings: s.explain_settings,
-                        wal: s.explain_wal,
-                        timing: true,
-                    });
-                    self.workbench_op(EditorOp::ExplainWith(options), state);
+                    self.workbench_op(EditorOp::ExplainWith(prefs::analyze_options()), state);
                     ui.close();
                 }
                 ui.menu_button(t("Plan_ExplainOptions"), |ui| {
@@ -2206,8 +2218,15 @@ impl SqlEditorDocument {
                     ui.close();
                 }
                 let mut sqlcmd = self.studio.sqlcmd;
-                if ui.checkbox(&mut sqlcmd, t("Editor_Sqlcmd")).changed() {
-                    self.studio.sqlcmd = sqlcmd;
+                // SQL Server only, and still shown while the mode is on so it can be turned off.
+                if (sqlcmd
+                    || self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| crate::engine_commands::EngineCommand::Sqlcmd.applies(s)))
+                    && ui.checkbox(&mut sqlcmd, t("Editor_Sqlcmd")).changed()
+                {
+                    self.workbench_op(EditorOp::ToggleSqlcmd, state);
                 }
                 if ui.button(t("Stats_Title")).clicked() {
                     self.workbench_op(EditorOp::ShowStatistics, state);
@@ -2528,6 +2547,7 @@ mod parameter_tests {
         let statements = doc.statements_for(ExecuteScope::Script, dialect.as_ref());
         doc.prepare_run(
             ExecuteScope::Script,
+            false,
             statements,
             dialect.as_ref(),
             forced,

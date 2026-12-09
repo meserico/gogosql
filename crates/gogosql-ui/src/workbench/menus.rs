@@ -1,11 +1,10 @@
 //! The workbench's entries in the title bar menus (Query and Database).
 
-use super::{EditorOp, StudioCommand, cmd, op, prefs};
+use super::{EditorOp, StudioCommand, cmd, op};
 use crate::i18n::t;
 use crate::icons;
 use crate::state::AppState;
 use egui::Ui;
-use gogosql_abstractions::PlanOptions;
 
 fn entry(
     ui: &mut Ui,
@@ -35,30 +34,11 @@ pub fn query_menu(ui: &mut Ui, state: &mut AppState, editor: bool) {
     ) {
         state.send(op(EditorOp::RunInNewTab));
     }
-    if entry(
-        ui,
-        format!("{}  {}", icons::EXPLAIN, t("Plan_ExplainAnalyze")),
-        None,
-        editor,
-    ) {
-        let options = prefs::read(|s| PlanOptions {
-            analyze: true,
-            buffers: s.explain_buffers,
-            verbose: s.explain_verbose,
-            settings: s.explain_settings,
-            wal: s.explain_wal,
-            timing: true,
-        });
-        state.send(op(EditorOp::ExplainWith(options)));
-    }
     if entry(ui, t("Stats_Title").to_string(), None, editor) {
         state.send(op(EditorOp::ShowStatistics));
     }
     if entry(ui, t("Params_Title").to_string(), None, editor) {
         state.send(op(EditorOp::ManageVariables));
-    }
-    if entry(ui, t("Editor_Sqlcmd").to_string(), None, editor) {
-        state.send(op(EditorOp::ToggleSqlcmd));
     }
     ui.separator();
     if entry(
@@ -126,18 +106,6 @@ pub fn database_menu(ui: &mut Ui, state: &mut AppState) {
         true,
     ) {
         state.send(cmd(StudioCommand::OpenReports));
-    }
-    if entry(
-        ui,
-        format!(
-            "{}  {}",
-            egui_phosphor::regular::VAULT,
-            t("QueryStore_Title")
-        ),
-        None,
-        true,
-    ) {
-        state.send(cmd(StudioCommand::OpenQueryStore));
     }
     if entry(
         ui,

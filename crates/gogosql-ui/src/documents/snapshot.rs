@@ -126,6 +126,10 @@ pub enum DocumentSnapshot {
         /// The editor's own "Maximum rows per result" (`None`: the preference).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         row_limit: Option<usize>,
+        /// The name of a generated script: its caption is made again in the language of the
+        /// day it is restored, never stored already translated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        script: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     DataEditor {
@@ -245,11 +249,21 @@ impl DocumentSnapshot {
     /// A caption for lists (reopen closed tab, the palette).
     pub fn caption(&self) -> String {
         match self {
-            Self::SqlEditor { title, path, .. } => path
+            Self::SqlEditor {
+                title,
+                path,
+                script,
+                ..
+            } => path
                 .as_ref()
                 .and_then(|p| p.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .or_else(|| title.clone())
+                .or_else(|| {
+                    script
+                        .as_ref()
+                        .map(|n| crate::i18n::tf("Editor_ScriptTitle", &[n]))
+                })
                 .unwrap_or_else(|| "SQL".into()),
             Self::DataEditor { node, .. }
             | Self::ViewEditor { node, .. }
@@ -282,6 +296,31 @@ impl DocumentSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A generated script's tab keeps its name, not a caption already translated, so it comes
+    /// back in the language of the day.
+    #[test]
+    fn a_script_tab_keeps_its_name_not_its_caption() {
+        let snapshot = DocumentSnapshot::SqlEditor {
+            title: None,
+            path: None,
+            text: "select 1".into(),
+            saved_text: String::new(),
+            caret: 0,
+            connection_id: None,
+            row_limit: None,
+            script: Some("orders".into()),
+        };
+        let json = serde_json::to_value(&snapshot).expect("written");
+        assert_eq!(json["script"], "orders");
+        assert!(json["title"].is_null());
+        let back: DocumentSnapshot = serde_json::from_value(json).expect("read");
+        assert_eq!(back, snapshot);
+        assert_eq!(
+            back.caption(),
+            crate::i18n::tf("Editor_ScriptTitle", &[&"orders"])
+        );
+    }
 
     #[test]
     fn dashboards_monitors_and_query_store_tabs_round_trip() {

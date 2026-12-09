@@ -27,6 +27,8 @@ pub enum TransferError {
     RejectedRowsFile { path: String, detail: String },
     /// Rows were to be copied to the clipboard in a format that has no clipboard form.
     CopyFormatUnknown(String),
+    /// Rows copied for the clipboard made a text larger than the limit, in bytes.
+    CopyTooLarge(u64),
     /// A saved export names a format that is not registered any more.
     SavedFormatMissing(String),
     /// A database copy in upsert mode, into a table without a primary key.
@@ -118,6 +120,8 @@ impl From<TransferError> for GgsError {
                     .technical(format!("{path}: {d}"))
             }
             E::CopyFormatUnknown(id) => detail("GGS-TRF-0013", "Error_CopyFormatUnknown").arg(id),
+            E::CopyTooLarge(max) => detail(crate::copy::COPY_TOO_LARGE_CODE, "Error_CopyTooLarge")
+                .arg(max / (1024 * 1024)),
             E::SavedFormatMissing(id) => detail("GGS-TRF-0014", "Error_SavedExportFormatMissing")
                 .technical(format!(
                     "The format '{id}' of the saved export is not registered."

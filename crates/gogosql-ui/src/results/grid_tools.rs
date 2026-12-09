@@ -1091,7 +1091,11 @@ impl ResultGrid {
 
     /// The cells of `view_rows` × `columns` for a background job: the rows shared, only the
     /// edits it can read copied.
-    fn cell_source(&self, view_rows: Vec<usize>, columns: Vec<usize>) -> aggregates::CellSource {
+    pub(crate) fn cell_source(
+        &self,
+        view_rows: Vec<usize>,
+        columns: Vec<usize>,
+    ) -> aggregates::CellSource {
         let changes = if view_rows.len() < self.changes.len() {
             view_rows
                 .iter()
@@ -2760,6 +2764,8 @@ impl ResultGrid {
             || self.tools.file_dialog.is_some()
             || self.tools.file_load.is_some()
             || self.tools.file_save.is_some()
+            || self.copy_job.is_some()
+            || self.sort_job.is_some()
     }
 
     /// Reads, for a single-column foreign key, the text of the referenced row (the first text

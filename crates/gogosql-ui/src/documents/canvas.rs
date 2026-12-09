@@ -48,10 +48,12 @@ impl Canvas {
     }
 
     /// Shows all of `content` (world units) inside `view` (screen units), with a margin.
-    pub fn fit(&mut self, view: Rect, content: Rect) {
+    /// Returns whether all of it fits: `false` when even [`Self::MIN_ZOOM`] is too large, and
+    /// the edges are cut.
+    pub fn fit(&mut self, view: Rect, content: Rect) -> bool {
         if content.width() <= 0.0 || content.height() <= 0.0 {
             *self = Self::default();
-            return;
+            return true;
         }
         let margin = 24.0;
         let zoom = ((view.width() - margin * 2.0) / content.width())
@@ -60,6 +62,7 @@ impl Canvas {
         let drawn = content.size() * self.zoom;
         let start = (view.size() - drawn) / 2.0;
         self.offset = start - content.min.to_vec2() * self.zoom;
+        zoom >= Self::MIN_ZOOM
     }
 
     /// Pans with a drag on the background (or the middle button anywhere) and with the wheel;
@@ -258,8 +261,17 @@ mod tests {
         let mut canvas = Canvas::default();
         let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
         let content = Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 600.0));
-        canvas.fit(view, content);
+        assert!(canvas.fit(view, content));
         let drawn = canvas.rect_to_screen(Pos2::ZERO, content);
         assert!(view.expand(0.5).contains_rect(drawn), "{drawn:?}");
+    }
+
+    #[test]
+    fn content_too_large_for_the_smallest_zoom_is_reported_cut() {
+        let mut canvas = Canvas::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+        let huge = Rect::from_min_size(Pos2::ZERO, vec2(20_000.0, 300.0));
+        assert!(!canvas.fit(view, huge));
+        assert_eq!(canvas.zoom, Canvas::MIN_ZOOM);
     }
 }

@@ -32,6 +32,20 @@ pub struct WorkSessionRecord {
     /// Index of the session's colour in the interface's palette; `None` for sessions saved
     /// before colours existed (the interface gives them one by position).
     pub color: Option<u8>,
+    /// A colour the user picked outside the palette, `[r, g, b]`; it wins over `color`.
+    pub custom_color: Option<[u8; 3]>,
+    /// The session's connection folders; `None` for a session saved before each session kept
+    /// its own (the owner of the earlier connections then takes the explorer's old list).
+    pub folders: Option<SessionFolders>,
+}
+
+/// A work session's connection folders besides those its connections name: the user's own
+/// (kept while empty) and the ones closed in the trees, each a path of names, outermost first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SessionFolders {
+    pub user: Vec<Vec<String>>,
+    pub collapsed: Vec<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -39,6 +53,38 @@ pub struct WorkSessionRecord {
 pub struct WorkSessions {
     pub active: Option<uuid::Uuid>,
     pub sessions: Vec<WorkSessionRecord>,
+    /// The session whose connections are the top-level `connections.json`: every connection
+    /// saved before each session had its own list. `None` in files from then: the first
+    /// session (the default one) is the owner.
+    pub connections_owner: Option<uuid::Uuid>,
+}
+
+impl WorkSessions {
+    /// The session that owns the top-level connections file (see `connections_owner`).
+    pub fn connections_owner(&self) -> Option<uuid::Uuid> {
+        self.connections_owner
+            .or_else(|| self.sessions.first().map(|s| s.id))
+    }
+
+    /// The connections file of session `id`: the top-level one for its owner (or while there
+    /// is no session at all), `sessions/<id>/connections.json` for every other session.
+    pub fn connections_file(&self, paths: &gogosql_core::AppPaths, id: uuid::Uuid) -> PathBuf {
+        if self.connections_owner().is_none_or(|owner| owner == id) {
+            paths.user_data_dir().join(crate::connections::FILE_NAME)
+        } else {
+            crate::connections::session_dir(paths, id).join(crate::connections::FILE_NAME)
+        }
+    }
+
+    /// The connections file of the active session (the first when none is marked).
+    pub fn active_connections_file(&self, paths: &gogosql_core::AppPaths) -> PathBuf {
+        let active = self
+            .active
+            .filter(|id| self.sessions.iter().any(|s| s.id == *id))
+            .or_else(|| self.sessions.first().map(|s| s.id))
+            .unwrap_or_default();
+        self.connections_file(paths, active)
+    }
 }
 
 pub struct WorkSessionStore {
@@ -637,6 +683,52 @@ mod tests {
         let h = salted_hash("1234").unwrap();
         assert!(verify_salted_hash(&h, "1234"));
         assert!(!verify_salted_hash(&h, "4321"));
+    }
+
+    #[test]
+    fn earlier_connections_belong_to_the_first_session() {
+        let paths = gogosql_core::AppPaths::with_user_data_dir(PathBuf::from("/data"));
+        let a = uuid::Uuid::new_v4();
+        let b = uuid::Uuid::new_v4();
+        let old: WorkSessions = serde_json::from_str(&format!(
+            r#"{{"active":"{b}","sessions":[{{"id":"{a}","name":"Default"}},{{"id":"{b}","name":"B"}}]}}"#
+        ))
+        .unwrap();
+        assert_eq!(old.connections_owner(), Some(a));
+        assert_eq!(old.sessions[0].folders, None);
+        assert_eq!(
+            old.connections_file(&paths, a),
+            paths.user_data_dir().join("connections.json")
+        );
+        assert_eq!(
+            old.active_connections_file(&paths),
+            crate::connections::session_dir(&paths, b).join("connections.json")
+        );
+        // With no session yet, the top-level file is the one.
+        assert_eq!(
+            WorkSessions::default().active_connections_file(&paths),
+            paths.user_data_dir().join("connections.json")
+        );
+    }
+
+    #[test]
+    fn a_session_keeps_its_owner_and_folders() {
+        let a = uuid::Uuid::new_v4();
+        let sessions = WorkSessions {
+            active: Some(a),
+            connections_owner: Some(a),
+            sessions: vec![WorkSessionRecord {
+                id: a,
+                folders: Some(SessionFolders {
+                    user: vec![vec!["Clients".into(), "Acme".into()]],
+                    collapsed: vec![vec!["Clients".into()]],
+                }),
+                ..Default::default()
+            }],
+        };
+        let back: WorkSessions =
+            serde_json::from_str(&serde_json::to_string(&sessions).unwrap()).unwrap();
+        assert_eq!(back, sessions);
     }
 
     #[test]
