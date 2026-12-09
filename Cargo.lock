@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-abstractions"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bitflags 2.13.2",
  "chrono",
@@ -2833,14 +2833,14 @@ dependencies = [
 
 [[package]]
 name = "gogosql-app"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "gogosql-ui",
 ]
 
 [[package]]
 name = "gogosql-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "directories",
@@ -2855,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-data"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "gogosql-abstractions",
@@ -2869,7 +2869,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-it"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "gogosql-abstractions",
@@ -2890,7 +2890,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-localization"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "regex",
  "serde_json",
@@ -2899,7 +2899,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-persistence"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "chrono",
@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-plugins"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "gogosql-abstractions",
  "gogosql-persistence",
@@ -2936,7 +2936,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-provider-duckdb"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "duckdb",
@@ -2951,7 +2951,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-provider-mysql"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -2967,7 +2967,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-provider-odbc"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "gogosql-abstractions",
@@ -2981,7 +2981,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-provider-oracle"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "gogosql-abstractions",
@@ -2995,7 +2995,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-provider-postgresql"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3016,7 +3016,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-provider-sqlite"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "gogosql-abstractions",
@@ -3031,7 +3031,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-provider-sqlserver"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-providers"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "gogosql-data",
  "gogosql-provider-duckdb",
@@ -3071,7 +3071,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-sql"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "gogosql-abstractions",
@@ -3081,7 +3081,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-transfer"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "calamine",
@@ -3103,7 +3103,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-tunnel"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "gogosql-abstractions",
  "russh",
@@ -3114,7 +3114,7 @@ dependencies = [
 
 [[package]]
 name = "gogosql-ui"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arboard",
  "chrono",
