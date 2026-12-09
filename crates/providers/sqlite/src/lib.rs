@@ -149,30 +149,12 @@ impl DatabaseProvider for SqliteProvider {
 }
 
 /// Whether a data source names an in-memory database private to its connection: empty,
-/// `:memory:`, or a `file:` URI (connections open with URI names) whose path is `:memory:` or
-/// whose `mode=memory` is not shared with `cache=shared`.
+/// `:memory:`, or a `file:` URI (connections open with URI names, read by
+/// [`gogosql_abstractions::SqliteUri`]) naming an in-memory database that is not shared.
 pub fn is_private_memory_source(source: &str) -> bool {
     let source = source.trim();
-    if source.is_empty() || source == ":memory:" {
-        return true;
-    }
-    let Some(uri) = source
-        .get(..5)
-        .filter(|head| head.eq_ignore_ascii_case("file:"))
-        .map(|_| &source[5..])
-    else {
-        return false;
-    };
-    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
-    let query = query.split('#').next().unwrap_or_default();
-    let parameter = |name: &str| {
-        query
-            .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value)
-    };
-    let memory =
-        path == ":memory:" || parameter("mode").is_some_and(|m| m.eq_ignore_ascii_case("memory"));
-    memory && !parameter("cache").is_some_and(|c| c.eq_ignore_ascii_case("shared"))
+    source.is_empty()
+        || source == ":memory:"
+        || gogosql_abstractions::SqliteUri::parse(source)
+            .is_some_and(|uri| uri.memory && !uri.shared)
 }

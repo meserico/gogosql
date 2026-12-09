@@ -444,8 +444,13 @@ fn normal_host(host: &str) -> String {
 /// same file under both spellings: refusing beats guessing).
 fn normal_path(path: &str) -> String {
     use std::path::{Component, Path, PathBuf};
-    let decoded = uri_file_path(path);
-    let path = Path::new(decoded.as_deref().unwrap_or(path));
+    let uri = SqliteUri::parse(path);
+    // An in-memory database is not the file its name spells: it only meets another in-memory
+    // database of the same name.
+    if let Some(uri) = uri.as_ref().filter(|uri| uri.memory) {
+        return format!("memory:{}", uri.path);
+    }
+    let path = Path::new(uri.as_ref().map_or(path, |uri| uri.path.as_str()));
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut out = PathBuf::new();
     for part in absolute.components() {
@@ -460,34 +465,68 @@ fn normal_path(path: &str) -> String {
     out.to_string_lossy().to_lowercase()
 }
 
-/// The file path of a `file:` URI (SQLite opens its data source with URI names): the scheme,
-/// an empty or `localhost` authority, the query and the fragment dropped, `%XX` escapes
-/// decoded. `None` when `source` is not a `file:` URI.
-fn uri_file_path(source: &str) -> Option<String> {
-    let rest = source
-        .get(..5)
-        .filter(|head| head.eq_ignore_ascii_case("file:"))
-        .map(|_| &source[5..])?;
-    let rest = rest.split(['?', '#']).next().unwrap_or("");
-    let rest = match rest.strip_prefix("//") {
-        Some(after) => {
-            let slash = after.find('/').unwrap_or(after.len());
-            &after[slash..]
-        }
-        None => rest,
-    };
-    // `file:///C:/x.db`: the drive letter follows the authority's slash.
-    let bytes = rest.as_bytes();
-    let rest = if bytes.len() >= 3
-        && bytes[0] == b'/'
-        && bytes[2] == b':'
-        && bytes[1].is_ascii_alphabetic()
-    {
-        &rest[1..]
-    } else {
-        rest
-    };
-    let bytes = rest.as_bytes();
+/// A SQLite `file:` URI data source (connections open with URI names), parsed once for every
+/// rule that reads it: the scheme is `file:` exactly (SQLite compares it case-sensitively, so
+/// `FILE:x` is a plain file name), an empty or `localhost` authority and the fragment dropped,
+/// `%XX` escapes in the path decoded, the query read for the parameters that change which
+/// database the name opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqliteUri {
+    /// The decoded path (`C:/x.db` for `file:///C:/x.db`; `:memory:` for `file::memory:`).
+    pub path: String,
+    /// The name opens an in-memory database: `:memory:`, `mode=memory` or `vfs=memdb`.
+    pub memory: bool,
+    /// Another connection opening the same name reaches the same in-memory database:
+    /// `cache=shared`, or a `memdb` name starting with `/`.
+    pub shared: bool,
+}
+
+impl SqliteUri {
+    /// The URI's parts, or `None` when `source` is not a `file:` URI.
+    pub fn parse(source: &str) -> Option<Self> {
+        let rest = source.strip_prefix("file:")?;
+        let rest = rest.split('#').next().unwrap_or("");
+        let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let rest = match rest.strip_prefix("//") {
+            Some(after) => &after[after.find('/').unwrap_or(after.len())..],
+            None => rest,
+        };
+        // `file:///C:/x.db`: the drive letter follows the authority's slash.
+        let bytes = rest.as_bytes();
+        let rest = if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[2] == b':'
+            && bytes[1].is_ascii_alphabetic()
+        {
+            &rest[1..]
+        } else {
+            rest
+        };
+        let path = percent_decode(rest);
+        let parameter = |name: &str| {
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| percent_decode(value))
+        };
+        let is = |name: &str, value: &str| {
+            parameter(name).is_some_and(|v| v.eq_ignore_ascii_case(value))
+        };
+        let memdb = is("vfs", "memdb");
+        let memory = path == ":memory:" || is("mode", "memory") || memdb;
+        let shared = is("cache", "shared") || (memdb && path.starts_with('/'));
+        Some(Self {
+            path,
+            memory,
+            shared,
+        })
+    }
+}
+
+/// `%XX` escapes decoded; a malformed one is kept as written, invalid UTF-8 replaced.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
     let hex = |c: Option<&u8>| c.and_then(|c| (*c as char).to_digit(16));
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -503,7 +542,7 @@ fn uri_file_path(source: &str) -> Option<String> {
             }
         }
     }
-    Some(String::from_utf8_lossy(&out).into_owned())
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The editor a connection parameter is rendered with.
@@ -919,15 +958,40 @@ mod endpoint_tests {
         assert!(relative.may_share_database(&f1, false));
         assert!(!relative.may_share_database(&f3, false));
         assert_eq!(
-            super::uri_file_path("file:///C:/x.db").as_deref(),
+            super::SqliteUri::parse("file:///C:/x.db")
+                .map(|u| u.path)
+                .as_deref(),
             Some("C:/x.db")
         );
         assert_eq!(
-            super::uri_file_path("file://localhost/x%2Fy.db#f").as_deref(),
+            super::SqliteUri::parse("file://localhost/x%2Fy.db#f")
+                .map(|u| u.path)
+                .as_deref(),
             Some("/x/y.db")
         );
-        assert_eq!(super::uri_file_path("/plain.db"), None);
-        assert_eq!(super::uri_file_path("file:%E2%82"), Some("\u{FFFD}".into()));
+        assert_eq!(super::SqliteUri::parse("/plain.db"), None);
+        assert_eq!(
+            super::SqliteUri::parse("file:%E2%82").map(|u| u.path),
+            Some("\u{FFFD}".into())
+        );
+        // SQLite reads only a lowercase scheme: `FILE:` is a plain file name.
+        assert_eq!(super::SqliteUri::parse("FILE:data/a.db"), None);
+        let upper = descriptor("sqlite", &[("DataSource", "FILE:data/a.db")]);
+        assert!(!upper.may_share_database(&f1, false));
+        // An in-memory name never meets the file it spells, only the same in-memory name.
+        for memory in [
+            "file:data/a.db?mode=memory&cache=shared",
+            "file:/data/a.db?vfs=memdb",
+        ] {
+            let m = descriptor("sqlite", &[("DataSource", memory)]);
+            assert!(!m.may_share_database(&f1, false), "{memory}");
+            let again = descriptor("sqlite", &[("DataSource", memory)]);
+            assert!(m.may_share_database(&again, false), "{memory}");
+        }
+        let memdb = super::SqliteUri::parse("file:/x?vfs=memdb").unwrap();
+        assert!(memdb.memory && memdb.shared);
+        let private = super::SqliteUri::parse("file:x?vfs=MEMDB").unwrap();
+        assert!(private.memory && !private.shared);
         // A shared-cache in-memory database is one per process.
         let m1 = descriptor("sqlite", &[("DataSource", "file::memory:?cache=shared")]);
         let m2 = descriptor("sqlite", &[("DataSource", "file::memory:?cache=shared")]);

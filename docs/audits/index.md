@@ -249,3 +249,9 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | Audit | High | Medium | Low | Status |
 |---|---|---|---|---|
 | [Regressions from cycle 27 (cycle 28)](2026-12-09-c28-cycle27-regressions.md) | 0 | 2 | 2 | Fixed |
+
+## Cycle 29 (2026-12-09)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Regressions from cycle 28 and the release tooling (cycle 29)](2026-12-09-c29-cycle28-regressions.md) | 0 | 0 | 1 | Fixed |

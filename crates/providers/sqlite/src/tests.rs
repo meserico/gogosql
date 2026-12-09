@@ -2209,7 +2209,11 @@ fn only_an_in_memory_database_lives_inside_its_connection() {
 fn a_private_in_memory_uri_lives_inside_its_connection() {
     use crate::is_private_memory_source;
     assert!(is_private_memory_source("file::memory:"));
-    assert!(is_private_memory_source("FILE:data?mode=memory"));
+    assert!(is_private_memory_source("file:data?mode=memory"));
+    // SQLite reads only a lowercase scheme: this is a file name.
+    assert!(!is_private_memory_source("FILE:data?mode=memory"));
+    assert!(is_private_memory_source("file:data?vfs=memdb"));
+    assert!(!is_private_memory_source("file:/data?vfs=memdb"));
     assert!(is_private_memory_source(
         "file:data?cache=private&mode=memory"
     ));

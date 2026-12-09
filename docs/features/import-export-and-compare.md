@@ -222,7 +222,7 @@ Copies tables from one connection to another, of the same engine or a different 
   - The copy writes through a connection of its own to the target, opened from the same
     connection settings for the whole run and closed at its end: its transactions, switched-off
     checks and `IDENTITY_INSERT` never reach the connection the editor uses, nor a transaction
-    left open there. A database that lives only in its connection (DuckDB, or SQLite in memory: the Memory mode, `:memory:`, or a `file:` URI with `mode=memory` not shared with `cache=shared`)
+    left open there. A database that lives only in its connection (DuckDB, or SQLite in memory: the Memory mode, `:memory:`, or a `file:` URI with `mode=memory` or `vfs=memdb` not shared with `cache=shared`, or a `memdb` name starting with `/`)
     is written through the editor's connection instead, and refused while a transaction is open
     on it (`GGS-SES-0009`).
   - The copy runs table by table with a live log. Cancelling stops the source query too. Rows
@@ -274,7 +274,7 @@ Copies tables from one connection to another, of the same engine or a different 
   value set on one side only, or an endpoint spelled another way, counts as possibly the same;
   on MySQL and MariaDB the database is a schema of one server and is not compared; an
   in-memory database private to its connection is never shared, a shared-cache one is; file
-  paths are compared made absolute, without case, a SQLite `file:` URI as the path it names. It
+  paths are compared made absolute, without case, a SQLite `file:` URI (lowercase scheme only, as SQLite reads it) as the path it names, and an in-memory URI only as the same in-memory name, never as a file. It
   names the same table in the same schema, matched by the target engine's identifier rules;
   with no schema typed, the target connection's default schema option exactly as written,
   else MySQL's default database or Oracle's user name folded to upper case, otherwise the
