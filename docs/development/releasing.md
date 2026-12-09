@@ -47,4 +47,9 @@ Each build job runs `gogosql-cmd.py ci-env <platform>` first: it takes the versi
 the release may write to the repository. A tag with a pre-release suffix (`v1.2.0-rc.1`) is
 published as a pre-release and never becomes the Latest release.
 
+The dmg step gives `hdiutil` an explicit image size (the app's size plus a margin) and retries
+it, since its own size guess can fail with "No space left on device". When a release run fails
+before publishing, fix the cause on `main`, delete the tag (`git push origin :refs/tags/vX.Y.Z`
+and `git tag -d vX.Y.Z`), tag the fixed commit with the same version and push the tag again.
+
 It never runs on ordinary commits.

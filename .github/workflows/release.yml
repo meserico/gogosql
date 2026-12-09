@@ -167,7 +167,17 @@ jobs:
           cp -R GoGoSql.app dmg/
           ln -s /Applications dmg/Applications
           dmg="artifacts/GoGoSql-${VERSION}-macos-${{ matrix.arch }}.dmg"
-          hdiutil create -volname GoGoSql -srcfolder dmg -ov -format UDZO "$dmg"
+          # hdiutil's own size guess for -srcfolder can fall short ("No space left on device"):
+          # give the image the folder's size plus a margin, and try again on a transient failure.
+          size_mb=$(( $(du -sm dmg | cut -f1) * 13 / 10 + 20 ))
+          for attempt in 1 2 3; do
+            if hdiutil create -volname GoGoSql -srcfolder dmg -ov -format UDZO -size "${size_mb}m" "$dmg"; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            echo "hdiutil failed (attempt $attempt); free space:"; df -h .
+            sleep 10
+          done
           codesign --force --timestamp --sign "$SIGNING_IDENTITY" "$dmg"
           echo "DMG=$dmg" >> "$GITHUB_ENV"
       - name: Notarize
