@@ -28,8 +28,6 @@ impl InformationSchemaHooks for MySqlHooks {
         &["information_schema", "mysql", "performance_schema", "sys"]
     }
 
-    /// MariaDB reports a system-versioned table as SYSTEM VERSIONED, and such a table was
-    /// missing from the tree altogether.
     /// MariaDB's sequences are tables of type SEQUENCE; MySQL has none and lists nothing.
     fn sequences_query(&self, dialect: &dyn Dialect) -> Option<String> {
         Some(format!(
@@ -38,6 +36,8 @@ impl InformationSchemaHooks for MySqlHooks {
         ))
     }
 
+    /// MariaDB reports a system-versioned table as SYSTEM VERSIONED, and such a table was
+    /// missing from the tree altogether.
     fn base_table_types(&self) -> &[&str] {
         &["BASE TABLE", "SYSTEM VERSIONED"]
     }
@@ -225,20 +225,28 @@ impl CatalogReader for MySqlCatalog {
         text: &str,
         limit: usize,
     ) -> GgsResult<Option<Vec<gogosql_data::FoundObject>>> {
+        // The system schemas come from the hooks, the one list the tree uses too.
+        let system: Vec<String> = self
+            .hooks
+            .system_schemas()
+            .iter()
+            .map(|s| dialect.escape_literal(s))
+            .collect();
         gogosql_data::run_find_query(
             conn,
             dialect,
-            "SELECT * FROM (\n\
+            &"SELECT * FROM (\n\
              SELECT table_schema AS s, table_name AS n, CASE WHEN table_type = 'VIEW' THEN 'V' ELSE 'T' END AS k\n\
              FROM information_schema.tables\n\
-             WHERE table_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')\n\
+             WHERE table_schema NOT IN ({system})\n\
              AND LOWER(table_name) LIKE {p0} ESCAPE '!'\n\
              UNION ALL\n\
              SELECT routine_schema, routine_name, CASE WHEN routine_type = 'PROCEDURE' THEN 'P' ELSE 'F' END\n\
              FROM information_schema.routines\n\
-             WHERE routine_schema NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')\n\
+             WHERE routine_schema NOT IN ({system})\n\
              AND LOWER(routine_name) LIKE {p1} ESCAPE '!'\n\
-             ) found ORDER BY n LIMIT {limit}",
+             ) found ORDER BY n LIMIT {limit}"
+                .replace("{system}", &system.join(", ")),
             text,
             limit,
         )
@@ -401,11 +409,16 @@ pub fn read_design_columns(
 ) -> GgsResult<Vec<ColumnDefinition>> {
     // MariaDB quotes a literal default and leaves an expression bare; MySQL leaves both bare and
     // marks the expression. Which of the two is answering decides how a default is read.
-    let version = conn.query_strings("SELECT VERSION()", &[])?;
-    let is_mariadb = version
-        .first()
-        .is_some_and(|v| v.to_ascii_lowercase().contains("mariadb"));
-    let quotes_defaults = is_mariadb && version.first().is_some_and(|v| mariadb_quotes_defaults(v));
+    // The session's dialect knows the server; a shared instance (no session) asks it.
+    let is_mariadb = crate::dialect::is_mariadb_dialect(dialect);
+    let quotes_defaults = is_mariadb
+        && match dialect.server_version() {
+            Some(version) => mariadb_quotes_defaults(version),
+            None => conn
+                .query_strings("SELECT VERSION()", &[])?
+                .first()
+                .is_some_and(|v| mariadb_quotes_defaults(v)),
+        };
     let sql = format!(
         "SELECT column_name, column_type, is_nullable, column_default, data_type, extra, column_comment,\n       \
          generation_expression\n\

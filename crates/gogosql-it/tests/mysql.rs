@@ -1020,3 +1020,31 @@ fn admin_copy_user_grants_the_source_roles() {
     clean(&s);
     failures.assert_none("MySQL copy user");
 }
+
+/// A zoned value bound as a parameter is written in the session's time zone, as its literal is,
+/// and follows a `SET time_zone` run on the connection.
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn transfer_zoned_parameter_uses_the_session_zone() {
+    let s = session();
+    let at = chrono::DateTime::parse_from_rfc3339("2024-06-01T10:00:00+02:00").unwrap();
+    let read = |s: &Session| {
+        s.with_connection(|c| {
+            c.query(
+                "SELECT CAST(CAST(@p0 AS DATETIME) AS CHAR)",
+                &[(
+                    "p0".to_string(),
+                    gogosql_abstractions::Value::DateTimeTz(at),
+                )],
+            )
+        })
+        .expect("bound read")
+        .1[0][0]
+            .to_invariant_string()
+    };
+    exec_raw(&s, "SET time_zone = '+00:00'");
+    assert_eq!(read(&s).as_deref(), Some("2024-06-01 08:00:00"));
+    exec_raw(&s, "SET time_zone = '+03:00'");
+    assert_eq!(read(&s).as_deref(), Some("2024-06-01 11:00:00"));
+    exec_raw(&s, "SET time_zone = SYSTEM");
+}

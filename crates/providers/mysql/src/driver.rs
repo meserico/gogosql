@@ -28,6 +28,8 @@ pub struct MySqlConnection {
     killed: Arc<AtomicBool>,
     /// The size of each result table's key, read on a side connection and cached.
     key_sizes: crate::keys::KeySizes,
+    /// The session zone a bound zoned value is written in.
+    bind_zone: crate::bind_zone::BindZone,
 }
 
 impl MySqlConnection {
@@ -39,7 +41,49 @@ impl MySqlConnection {
             key_sizes: crate::keys::KeySizes::new(opts.clone()),
             opts,
             killed: Arc::new(AtomicBool::new(false)),
+            bind_zone: Default::default(),
         }
+    }
+
+    /// The parameter values for the binary protocol. A zoned value becomes the session zone's
+    /// local time ([`crate::bind_zone::BindZone`]), as its literal would; when the server cannot
+    /// say its zone, the value keeps its own offset's time.
+    fn bind_values(&mut self, parameters: &[Parameter], order: &[usize]) -> Vec<mysql::Value> {
+        let Self {
+            session, bind_zone, ..
+        } = self;
+        order
+            .iter()
+            .map(|&i| match &parameters[i].1 {
+                Value::DateTimeTz(zoned) => {
+                    let local = bind_zone.local(
+                        zoned,
+                        session,
+                        |session| {
+                            session
+                                .conn()
+                                .query_first::<(String, String), _>(
+                                    "SELECT @@session.time_zone, @@system_time_zone",
+                                )
+                                .ok()
+                                .flatten()
+                        },
+                        |session, utc, epoch| {
+                            session
+                                .conn()
+                                .exec_first::<i64, _, _>(
+                                    "SELECT TIMESTAMPDIFF(SECOND, CAST(? AS DATETIME), FROM_UNIXTIME(?))",
+                                    (utc.format("%Y-%m-%d %H:%M:%S").to_string(), epoch),
+                                )
+                                .ok()
+                                .flatten()
+                        },
+                    );
+                    to_mysql(&local.map_or_else(|| Value::DateTimeTz(*zoned), Value::DateTime))
+                }
+                value => to_mysql(value),
+            })
+            .collect()
     }
 
     /// Interrupts the statement running on this connection from a second connection, the only
@@ -148,6 +192,9 @@ impl MySqlConnection {
         if params::changes_schema(sql) {
             self.key_sizes.forget();
         }
+        if crate::changes_dialect(sql) {
+            self.bind_zone.forget();
+        }
         let keys = self.key_sizes.clone();
         if parameters.is_empty() {
             let result = self
@@ -170,8 +217,7 @@ impl MySqlConnection {
         } else {
             let names: Vec<String> = parameters.iter().map(|(n, _)| n.clone()).collect();
             let (text, order) = params::rewrite_named(sql, &names);
-            let values: Vec<mysql::Value> =
-                order.iter().map(|&i| to_mysql(&parameters[i].1)).collect();
+            let values = self.bind_values(parameters, &order);
             let result = self
                 .session
                 .conn()
@@ -501,7 +547,11 @@ impl DriverConnection for MySqlConnection {
     }
 
     fn take_session_variables_changed(&mut self) -> bool {
-        self.session.take_session_variables_changed()
+        let changed = self.session.take_session_variables_changed();
+        if changed {
+            self.bind_zone.forget();
+        }
+        changed
     }
 
     fn run(

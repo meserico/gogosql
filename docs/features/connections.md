@@ -126,13 +126,21 @@ Client certificates and a custom certificate authority for encrypted connections
   certificate can be PEM with its key or `.pfx`/`.p12` with its password.
 - **Notes:** on SQL Server, unticking **Encrypt connection** still sends the login over TLS when
   the server can do it, so the password stays protected. If that TLS handshake fails (a server
-  offering only TLS 1.0/1.1, or a certificate that is refused) and the server does not require
+  offering only TLS 1.0/1.1, or a cipher that is refused) and the server does not insist on
   encryption, GoGoSql connects again without TLS: the login credentials and all traffic then
-  travel unencrypted, which is what unticking the box asks for. A server that requires
-  encryption gives "The server requires encryption, but the TLS handshake failed"
-  (`GGS-MSSQL-0007`); with the box ticked a failed handshake gives "The TLS handshake with the
-  server failed" (`GGS-MSSQL-0006`). Both name the probable causes and what to change (TLS 1.2
-  on the server, **Trust server certificate** or a CA file).
+  travel unencrypted, which is what unticking the box asks for. Every login sent without TLS
+  (after that retry, or to a server that offers no TLS) shows a "Connection not secure" warning
+  and a line in Messages, on connecting and on **Test**. A server that insists on encryption
+  (it answers "required", or "on" to a client that asked for none) gives "The server requires
+  encryption, but the TLS handshake failed" (`GGS-MSSQL-0007`); with the box ticked a failed
+  handshake gives "The TLS handshake with the server failed" (`GGS-MSSQL-0006`). Both name the
+  probable causes and what to change (TLS 1.2 on the server, **Trust server certificate** or a
+  CA file).
+- **Notes:** on SQL Server a CA file, a **Server certificate SHA-256 fingerprint** or a
+  **Client certificate** makes TLS mandatory for the login, ticked box or not: a refused server
+  certificate gives "The server’s certificate was refused" (`GGS-MSSQL-0008`) and is never
+  retried without TLS, and a server that offers no TLS gives "The server offers no TLS"
+  (`GGS-MSSQL-0009`). The credentials never go to an endpoint whose identity was not checked.
 - **Notes:** on PostgreSQL the client key may be PKCS#8, PKCS#1 (`BEGIN RSA PRIVATE KEY`) or
   SEC1 (`BEGIN EC PRIVATE KEY`), in **Key file** or in the **Client certificate** file itself
   (leave **Key file** empty).
@@ -199,7 +207,10 @@ Options applied to every new connection to the server.
     other connections keep being pinged meanwhile. A connection holding a result kept open for
     "Load more" is not pinged (it is in use).
   - **When the connection drops**: Never reconnect, Reconnect, or Reconnect and retry the
-    statement.
+    statement. On Oracle a session killed by an administrator (ORA-00028),
+    no longer logged on (ORA-01012), over its idle limit (ORA-02396) or cut by the network
+    (ORA-03113, ORA-03114, ORA-03135, ORA-12537, ORA-12547, ORA-12570) counts as a dropped
+    connection, so a copy that skips bad rows stops instead of skipping every row after it.
 - **Notes:** if the connection drops with a transaction open, GoGoSql says the server rolled it
   back and reopens the connection on the next command. A dropped connection found by "Load
   more" is noticed there too. Reconnecting is done once at a time, and Disconnect wins over a

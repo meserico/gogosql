@@ -64,6 +64,12 @@ pub struct Client<S: AsyncRead + AsyncWrite + Unpin + Send> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
+    /// Whether the login (credentials included) went through TLS (GoGoSql patch): false when
+    /// the server offers no TLS or the client asked for none.
+    pub fn login_encrypted(&self) -> bool {
+        self.connection.login_encrypted()
+    }
+
     /// Uses an instance of [`Config`] to specify the connection
     /// options required to connect to the database using an established
     /// tcp connection

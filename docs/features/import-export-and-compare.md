@@ -245,7 +245,7 @@ Copies tables from one connection to another, of the same engine or a different 
     on it (`GGS-SES-0009`).
   - The copy runs table by table with a live log. Cancelling stops the source query too. Rows
     are read a batch at a time while the previous batch is written, so a large table is never
-    held whole; the progress counts only the rows already committed in the target. A time with an offset copied to MySQL is stored as that instant in the session's
+    held whole; the progress counts only the rows already committed in the target. A time with an offset copied to MySQL, written as a literal or bound as a parameter, is stored as that instant in the session's
     time zone, converted with that zone's rules at the value's own date (daylight saving time
     included): by the server inside the `TIMESTAMP` range, and outside it (before 1970 or after
     2038) by GoGoSql with the session's zone, read when the connection opens and again, before the next statement, after a `SET time_zone` (or `SET sql_mode`) changes it, a change made inside a stored procedure included (the server reports it through session-state tracking). A zone the client

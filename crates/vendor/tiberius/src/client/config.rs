@@ -154,6 +154,16 @@ impl Config {
         self.encryption
     }
 
+    /// Whether the login must go through TLS (GoGoSql patch): true when the configuration checks
+    /// the server's identity (a CA file or a certificate check) or sends a client certificate.
+    /// Such a connection refuses a server without TLS, whatever the encryption level: the
+    /// credentials never go to an endpoint whose identity was not verified.
+    pub fn requires_tls_login(&self) -> bool {
+        matches!(self.trust, TrustConfig::CaCertificateLocation(_))
+            || self.tls_extras.server_check.is_some()
+            || self.tls_extras.client_auth.is_some()
+    }
+
     /// If set, the server certificate will not be validated and it is accepted
     /// as-is.
     ///

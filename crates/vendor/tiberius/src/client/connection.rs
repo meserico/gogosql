@@ -57,6 +57,8 @@ where
     flushed: bool,
     context: Context,
     buf: BytesMut,
+    // GoGoSql patch: whether the login packet went through TLS.
+    login_encrypted: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Debug for Connection<S> {
@@ -86,6 +88,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             context,
             flushed: false,
             buf: BytesMut::new(),
+            login_encrypted: false,
         };
 
         let fed_auth_required = matches!(config.auth, AuthMethod::AADToken(_));
@@ -96,7 +99,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
 
         let encryption = prelogin.negotiated_encryption(config.encryption)?;
 
-        let server_requires = prelogin.encryption == EncryptionLevel::Required;
+        // GoGoSql patch: a configuration that verifies the server's identity never logs in
+        // without TLS.
+        if encryption == EncryptionLevel::NotSupported && config.requires_tls_login() {
+            return Err(crate::Error::TlsUnavailable);
+        }
+        let server_requires = server_requires_tls(config.encryption, prelogin.encryption);
         let connection = connection
             .tls_handshake(&config, encryption, server_requires)
             .await?;
@@ -436,6 +444,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         Ok(self)
     }
 
+    /// Whether the login packet went through TLS (GoGoSql patch).
+    pub(crate) fn login_encrypted(&self) -> bool {
+        self.login_encrypted
+    }
+
     /// Implements the TLS handshake with the SQL Server.
     #[cfg(any(
         feature = "rustls",
@@ -458,11 +471,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 MaybeTlsStream::Raw(tcp) => {
                     create_tls_stream(config, TlsPreloginWrapper::new(tcp))
                         .await
-                        .map_err(|e| crate::Error::TlsHandshake {
-                            server_requires,
-                            message: match e {
-                                crate::Error::Tls(m) | crate::Error::Io { message: m, .. } => m,
-                                other => other.to_string(),
+                        .map_err(|e| match e {
+                            crate::Error::TlsHandshake {
+                                certificate_rejected,
+                                message,
+                                ..
+                            } => crate::Error::TlsHandshake {
+                                server_requires,
+                                certificate_rejected,
+                                message,
+                            },
+                            crate::Error::Tls(m) | crate::Error::Io { message: m, .. } => {
+                                crate::Error::TlsHandshake {
+                                    server_requires,
+                                    certificate_rejected: false,
+                                    message: m,
+                                }
+                            }
+                            other => crate::Error::TlsHandshake {
+                                server_requires,
+                                certificate_rejected: false,
+                                message: other.to_string(),
                             },
                         })?
                 }
@@ -479,6 +508,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 context,
                 flushed: false,
                 buf: BytesMut::new(),
+                login_encrypted: true,
             })
         } else {
             event!(
@@ -584,5 +614,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> SqlReadBytes for Connection<S> {
     /// A mutable reference to the current execution context.
     fn context_mut(&mut self) -> &mut Context {
         &mut self.context
+    }
+}
+
+/// GoGoSql patch: whether the server's prelogin answer means it accepts no login without TLS.
+/// ENCRYPT_REQ always does (what SQL Server with forced encryption answers to a client that
+/// sent OFF); ENCRYPT_ON to a client that sent OFF does too, since it means the server turned
+/// encryption on regardless.
+pub(crate) fn server_requires_tls(client: EncryptionLevel, server: EncryptionLevel) -> bool {
+    server == EncryptionLevel::Required
+        || (client == EncryptionLevel::Off && server == EncryptionLevel::On)
+}
+
+#[cfg(test)]
+mod gogosql_tests {
+    use super::*;
+
+    #[test]
+    fn a_forcing_server_requires_tls() {
+        assert!(server_requires_tls(EncryptionLevel::Off, EncryptionLevel::On));
+        assert!(server_requires_tls(EncryptionLevel::Off, EncryptionLevel::Required));
+        assert!(server_requires_tls(EncryptionLevel::Required, EncryptionLevel::Required));
+        assert!(!server_requires_tls(EncryptionLevel::Off, EncryptionLevel::Off));
+        assert!(!server_requires_tls(EncryptionLevel::Required, EncryptionLevel::On));
     }
 }

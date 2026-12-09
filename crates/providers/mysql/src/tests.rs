@@ -804,7 +804,8 @@ fn a_zoned_value_outside_the_timestamp_range_uses_the_session_zone_rules() {
     use crate::dialect::SessionZone;
     // 1969-07-20T20:17:00Z: Rome was on summer time (+02:00) that day.
     let value = chrono::DateTime::parse_from_rfc3339("1969-07-20T20:17:00+00:00").unwrap();
-    let rome = MySqlDialect::for_session(false, true, SessionZone::parse("Europe/Rome", ""));
+    let rome =
+        MySqlDialect::for_session(false, true, SessionZone::parse("Europe/Rome", ""), "8.0.36");
     assert_eq!(
         rome.format_literal(&Value::DateTimeTz(value)),
         "CAST('1969-07-20 22:17:00' AS DATETIME(6))"
@@ -814,7 +815,7 @@ fn a_zoned_value_outside_the_timestamp_range_uses_the_session_zone_rules() {
         SessionZone::parse("SYSTEM", "UTC"),
         SessionZone::Named(chrono_tz::UTC)
     );
-    let fixed = MySqlDialect::for_session(false, true, SessionZone::parse("-05:30", ""));
+    let fixed = MySqlDialect::for_session(false, true, SessionZone::parse("-05:30", ""), "8.0.36");
     assert_eq!(
         fixed.format_literal(&Value::DateTimeTz(value)),
         "CAST('1969-07-20 14:47:00' AS DATETIME(6))"
@@ -851,11 +852,11 @@ fn a_set_of_the_zone_or_mode_refreshes_the_dialect() {
 #[test]
 fn mariadb_flavour_survives_a_session_zone() {
     use crate::dialect::{SessionZone, is_mariadb_dialect};
-    let zoned = MySqlDialect::for_session(true, true, SessionZone::parse("UTC", ""));
+    let zoned = MySqlDialect::for_session(true, true, SessionZone::parse("UTC", ""), "8.0.36");
     assert!(is_mariadb_dialect(zoned.as_ref()));
-    let fixed = MySqlDialect::for_session(true, false, SessionZone::parse("+02:00", ""));
+    let fixed = MySqlDialect::for_session(true, false, SessionZone::parse("+02:00", ""), "8.0.36");
     assert!(is_mariadb_dialect(fixed.as_ref()));
-    let mysql = MySqlDialect::for_session(false, true, SessionZone::parse("UTC", ""));
+    let mysql = MySqlDialect::for_session(false, true, SessionZone::parse("UTC", ""), "8.0.36");
     assert!(!is_mariadb_dialect(mysql.as_ref()));
     assert!(!is_mariadb_dialect(MySqlDialect::instance().as_ref()));
 }
@@ -898,4 +899,17 @@ fn column_names_match_in_any_case_while_table_names_stay_exact() {
     let d = MySqlDialect::instance();
     assert!(d.column_rules().same("Total", "TOTAL"));
     assert!(!d.identifier_rules().same("Orders", "orders"));
+}
+
+/// A session's dialect carries the server version, so the catalogue does not ask for it again.
+#[test]
+fn a_session_dialect_knows_its_server_version() {
+    use crate::dialect::SessionZone;
+    use gogosql_sql::Dialect;
+    let session = MySqlDialect::for_session(true, true, SessionZone::Unknown, "10.1.48-MariaDB");
+    assert_eq!(session.server_version(), Some("10.1.48-MariaDB"));
+    assert!(!crate::catalog::mariadb_quotes_defaults(
+        session.server_version().unwrap()
+    ));
+    assert_eq!(MySqlDialect::instance().server_version(), None);
 }

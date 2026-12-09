@@ -280,7 +280,9 @@ pub fn to_mysql(value: &Value) -> MyValue {
         Value::Bytes(b) => MyValue::Bytes(b.clone()),
         Value::Date(d) => date_value(&d.and_hms_opt(0, 0, 0).unwrap_or_default()),
         Value::DateTime(dt) => date_value(dt),
-        // MySQL keeps no offset: the instant is written in the offset it was read in.
+        // MySQL keeps no offset. The driver turns a zoned parameter into the session zone's
+        // time first (`MySqlConnection::bind_values`); only a server that cannot say its zone
+        // leaves one here, written in its own offset's time.
         Value::DateTimeTz(dt) => date_value(&dt.naive_local()),
         Value::Time(t) => {
             use chrono::Timelike;

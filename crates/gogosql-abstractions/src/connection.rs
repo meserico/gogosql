@@ -670,6 +670,9 @@ pub struct ServerInfo {
     pub server_version: String,
     pub parsed_version: Option<(u32, u32, u32)>,
     pub database_name: String,
+    /// Localization keys of warnings about how the connection was made (a login sent without
+    /// TLS), shown to the user when the session opens.
+    pub notices: Vec<&'static str>,
 }
 
 impl ServerInfo {
@@ -685,7 +688,14 @@ impl ServerInfo {
             server_version: version,
             parsed_version,
             database_name: database.into(),
+            notices: Vec::new(),
         }
+    }
+
+    /// Adds a warning, by localization key, for the user to see when the session opens.
+    pub fn with_notice(mut self, key: &'static str) -> Self {
+        self.notices.push(key);
+        self
     }
 }
 

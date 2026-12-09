@@ -118,6 +118,12 @@ pub trait Dialect: Send + Sync {
         None
     }
 
+    /// The version of the server this dialect was read from, when the engine binds one to its
+    /// session; `None` for a shared instance. Saves a round trip to readers that depend on it.
+    fn server_version(&self) -> Option<&str> {
+        None
+    }
+
     fn row_limit_placement(&self) -> RowLimitPlacement {
         RowLimitPlacement::TrailingLimit
     }
@@ -426,14 +432,14 @@ pub trait Dialect: Send + Sync {
         }
     }
 
-    /// How the engine matches identifiers: the one rule for "is this the same name" that the
-    /// rename checks and the editors following a renamed object share.
     /// How column names compare: as every other identifier unless the engine says otherwise
     /// (MySQL and MariaDB match column names regardless of case, whatever their table names do).
     fn column_rules(&self) -> IdentifierRules {
         self.identifier_rules()
     }
 
+    /// How the engine matches identifiers: the one rule for "is this the same name" that the
+    /// rename checks and the editors following a renamed object share.
     fn identifier_rules(&self) -> IdentifierRules {
         IdentifierRules::CASE_INSENSITIVE
     }

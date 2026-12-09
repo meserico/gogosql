@@ -26,6 +26,8 @@ pub struct MySqlDialect {
     backslash_escapes: bool,
     mariadb: bool,
     zone: SessionZone,
+    /// The server's version, for a dialect bound to one session.
+    version: Option<String>,
 }
 
 /// The session's time zone, read once when the connection opens (`@@session.time_zone`, and
@@ -95,6 +97,20 @@ pub fn twin_year(year: i32) -> Option<i32> {
     })
 }
 
+/// Whether a Unix time lies in the `TIMESTAMP` range, where `FROM_UNIXTIME` converts it with
+/// the session zone's own rules.
+pub fn in_timestamp_range(seconds: i64) -> bool {
+    (1..=TIMESTAMP_MAX_EPOCH).contains(&seconds)
+}
+
+/// The same UTC day and time in a calendar-twin year inside the `TIMESTAMP` range (see
+/// [`twin_year`]): its offset in the session zone is the one the original has that season.
+pub fn twin_instant(utc: &chrono::NaiveDateTime) -> Option<chrono::NaiveDateTime> {
+    twin_year(utc.date().year())
+        .and_then(|year| utc.with_year(year))
+        .filter(|t| in_timestamp_range(t.and_utc().timestamp()))
+}
+
 /// `+hh:mm` or `-hh:mm`, the form MySQL gives a fixed session zone.
 fn parse_offset(text: &str) -> Option<chrono::FixedOffset> {
     let (sign, rest) = match text.as_bytes().first()? {
@@ -124,23 +140,29 @@ impl MySqlDialect {
             backslash_escapes,
             mariadb,
             zone: SessionZone::Unknown,
+            version: None,
         }
     }
 
     /// The dialect of one connection: [`MySqlDialect::for_server`] knowing the session's time
-    /// zone, so a zoned value outside the `TIMESTAMP` range is converted with that zone's rules.
+    /// zone, so a zoned value outside the `TIMESTAMP` range is converted with that zone's rules,
+    /// and the server's version, which the catalogue reads instead of asking again.
     pub fn for_session(
         mariadb: bool,
         backslash_escapes: bool,
         zone: SessionZone,
+        version: &str,
     ) -> Arc<MySqlDialect> {
-        if zone == SessionZone::Unknown {
-            return Self::for_server(mariadb, backslash_escapes);
-        }
         Arc::new(Self {
             zone,
+            version: Some(version.to_string()),
             ..Self::new(backslash_escapes, mariadb)
         })
+    }
+
+    /// The session's time zone (`Unknown` for a shared instance).
+    pub fn zone(&self) -> SessionZone {
+        self.zone
     }
 
     /// The MySQL dialect with backslash escapes, the server default.
@@ -344,6 +366,10 @@ impl Dialect for MySqlDialect {
         self.mariadb.then_some(MARIADB_FLAVOUR)
     }
 
+    fn server_version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
     fn splitter_options(&self) -> &SplitterOptions {
         &self.options
     }
@@ -377,7 +403,7 @@ impl Dialect for MySqlDialect {
     ///   `FROM_UNIXTIME`, so the daylight-saving rule of the value's season applies.
     fn datetime_tz_literal(&self, value: &chrono::DateTime<chrono::FixedOffset>) -> String {
         let seconds = value.timestamp();
-        if (1..=TIMESTAMP_MAX_EPOCH).contains(&seconds) {
+        if in_timestamp_range(seconds) {
             return format!(
                 "FROM_UNIXTIME({seconds}.{:06})",
                 value.timestamp_subsec_micros()
@@ -391,10 +417,7 @@ impl Dialect for MySqlDialect {
         }
         let utc = value.naive_utc();
         let utc_text = self.escape_literal(&gogosql_sql::dialect::format_timestamp(&utc, ' '));
-        let twin = twin_year(utc.date().year())
-            .and_then(|year| utc.with_year(year))
-            .filter(|t| (1..=TIMESTAMP_MAX_EPOCH).contains(&t.and_utc().timestamp()));
-        match twin {
+        match twin_instant(&utc) {
             // The twin instant's local time minus its UTC time is the zone's offset that season.
             Some(twin) => format!(
                 "(CAST({utc_text} AS DATETIME(6)) + INTERVAL TIMESTAMPDIFF(SECOND, CAST({} AS DATETIME), FROM_UNIXTIME({})) SECOND)",

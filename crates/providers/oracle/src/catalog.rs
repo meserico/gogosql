@@ -517,6 +517,77 @@ pub fn descending_key_column(expression: &str) -> Option<String> {
     (!inner.is_empty() && !inner.contains('"')).then(|| inner.to_string())
 }
 
+/// Accounts Oracle installs, for servers before 12c, whose dictionary cannot say which accounts
+/// it maintains.
+pub const SYSTEM_OWNERS: &[&str] = &[
+    "SYS",
+    "SYSTEM",
+    "XDB",
+    "OUTLN",
+    "DBSNMP",
+    "APPQOSSYS",
+    "AUDSYS",
+    "GSMADMIN_INTERNAL",
+    "GSMCATUSER",
+    "GSMUSER",
+    "ORDSYS",
+    "ORDPLUGINS",
+    "ORDDATA",
+    "SI_INFORMTN_SCHEMA",
+    "MDSYS",
+    "CTXSYS",
+    "WMSYS",
+    "LBACSYS",
+    "OLAPSYS",
+    "DVSYS",
+    "DVF",
+    "EXFSYS",
+    "OJVMSYS",
+    "DBSFWUSER",
+    "REMOTE_SCHEDULER_AGENT",
+    "SYSBACKUP",
+    "SYSDG",
+    "SYSKM",
+    "SYSRAC",
+    "SYS$UMF",
+    "ANONYMOUS",
+    "FLOWS_FILES",
+    "APEX_PUBLIC_USER",
+    "MGMT_VIEW",
+    "SPATIAL_CSW_ADMIN_USR",
+    "SPATIAL_WFS_ADMIN_USR",
+    "MDDATA",
+    "DIP",
+    "ORACLE_OCM",
+    "XS$NULL",
+];
+
+/// The condition on `owner` that keeps the users' own schemas: the accounts the dictionary does
+/// not mark as Oracle-maintained (12c and later), or, on an older dictionary, the ones outside
+/// [`SYSTEM_OWNERS`] and the APEX schemas.
+pub fn owner_condition(maintained_flag: bool) -> String {
+    if maintained_flag {
+        return "owner IN (SELECT username FROM all_users WHERE oracle_maintained = 'N')".into();
+    }
+    let names: Vec<String> = SYSTEM_OWNERS.iter().map(|o| format!("'{o}'")).collect();
+    format!(
+        "owner NOT IN ({}) AND owner NOT LIKE 'APEX!_%' ESCAPE '!'",
+        names.join(", ")
+    )
+}
+
+/// Runs `template` with `{owners}` replaced by the user-schema condition; an 11g dictionary
+/// without `oracle_maintained` (ORA-00904) is asked again with the fixed list. The one owner of
+/// "which schemas are the system's".
+fn with_user_owners<T>(template: &str, mut run: impl FnMut(&str) -> GgsResult<T>) -> GgsResult<T> {
+    match run(&template.replace("{owners}", &owner_condition(true))) {
+        Err(error) if is_missing_dictionary_object(&error) => {
+            run(&template.replace("{owners}", &owner_condition(false)))
+        }
+        outcome => outcome,
+    }
+}
+
 impl CatalogReader for OracleCatalog {
     fn find_objects(
         &self,
@@ -525,23 +596,17 @@ impl CatalogReader for OracleCatalog {
         text: &str,
         limit: usize,
     ) -> GgsResult<Option<Vec<gogosql_data::FoundObject>>> {
-        gogosql_data::run_find_query(
-            conn,
-            dialect,
-            // ROWNUM is applied before ORDER BY: the query is sorted inside and cut outside, so
-            // the first names alphabetically are kept (and 11g still runs it).
-            "SELECT * FROM (SELECT owner, object_name,\n\
+        let template = "SELECT * FROM (SELECT owner, object_name,\n\
              CASE object_type WHEN 'VIEW' THEN 'V' WHEN 'MATERIALIZED VIEW' THEN 'M' WHEN 'PROCEDURE' THEN 'P' WHEN 'FUNCTION' THEN 'F' ELSE 'T' END\n\
              FROM all_objects\n\
              WHERE object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW', 'PROCEDURE', 'FUNCTION')\n\
-             AND owner NOT IN ('SYS', 'SYSTEM', 'XDB', 'OUTLN', 'DBSNMP', 'APPQOSSYS', 'AUDSYS', 'GSMADMIN_INTERNAL', \n\
-                               'ORDSYS', 'MDSYS', 'CTXSYS', 'WMSYS', 'LBACSYS', 'OLAPSYS', 'DVSYS', 'ORDDATA')\n\
+             AND {owners}\n\
              AND LOWER(object_name) LIKE {p0} ESCAPE '!'\n\
              ORDER BY object_name)\n\
-             WHERE ROWNUM <= {limit}",
-            text,
-            limit,
-        )
+             WHERE ROWNUM <= {limit}";
+        with_user_owners(template, |sql| {
+            gogosql_data::run_find_query(conn, dialect, sql, text, limit)
+        })
         .map(Some)
     }
 
@@ -551,13 +616,12 @@ impl CatalogReader for OracleCatalog {
         dialect: &dyn Dialect,
         _descriptor: &ConnectionDescriptor,
     ) -> GgsResult<Vec<MetadataNode>> {
-        let owners = conn.query_strings(
+        let owners = with_user_owners(
             "SELECT DISTINCT owner FROM all_objects \
              WHERE object_type IN ('TABLE', 'VIEW', 'PROCEDURE', 'FUNCTION', 'PACKAGE', 'SEQUENCE') \
-               AND owner NOT IN ('SYS', 'SYSTEM', 'XDB', 'OUTLN', 'DBSNMP', 'APPQOSSYS', 'AUDSYS', 'GSMADMIN_INTERNAL', \
-                                 'ORDSYS', 'MDSYS', 'CTXSYS', 'WMSYS', 'LBACSYS', 'OLAPSYS', 'DVSYS', 'ORDDATA') \
+               AND {owners} \
              ORDER BY owner",
-            &[],
+            |sql| conn.query_strings(sql, &[]),
         )?;
         Ok(owners
             .into_iter()
@@ -820,6 +884,31 @@ impl CatalogReader for OracleCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_schemas_are_told_by_the_dictionary_or_the_fixed_list() {
+        assert!(owner_condition(true).contains("oracle_maintained = 'N'"));
+        let old = owner_condition(false);
+        assert!(old.contains("'SYS'") && old.contains("'OJVMSYS'") && old.contains("APEX!_%"));
+        // ORA-00904 on 11g: asked again with the list.
+        let mut asked = Vec::new();
+        let outcome = with_user_owners("SELECT 1 WHERE {owners}", |sql| {
+            asked.push(sql.to_string());
+            if asked.len() == 1 {
+                Err(gogosql_abstractions::GgsError::Database {
+                    message: "invalid identifier".into(),
+                    sql_state: None,
+                    engine_code: Some("ORA-00904".into()),
+                    position: None,
+                })
+            } else {
+                Ok(())
+            }
+        });
+        assert!(outcome.is_ok());
+        assert_eq!(asked.len(), 2);
+        assert!(asked[1].contains("NOT IN"));
+    }
 
     fn type_row(
         t: &str,

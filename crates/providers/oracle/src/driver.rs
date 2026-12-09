@@ -706,6 +706,15 @@ fn interval_text(duration: chrono::Duration) -> String {
 /// Error numbers that mean the Oracle Client libraries could not be loaded.
 const MISSING_CLIENT_DPI_CODES: &[i32] = &[1047, 1072];
 
+/// ORA- numbers that mean the session is gone: killed (00028), not logged on (01012), idle
+/// limit exceeded (02396), end-of-file on channel (03113), not connected (03114), lost contact
+/// (03135), and the network layer's closed or lost connection (12537, 12547, 12570).
+pub const CONNECTION_LOST_ORA_CODES: &[i32] =
+    &[28, 1012, 2396, 3113, 3114, 3135, 12537, 12547, 12570];
+
+/// DPI- numbers that mean the session is gone: not connected (1010), closed by the server (1080).
+const CONNECTION_LOST_DPI_CODES: &[i32] = &[1010, 1080];
+
 /// The engine's error, or a described one when the client libraries are missing.
 pub fn translate(error: oracle::Error) -> GgsError {
     if error
@@ -722,12 +731,12 @@ pub fn translate(error: oracle::Error) -> GgsError {
         ),
         None => (error.to_string(), None, None),
     };
-    // ORA-03113/03114/03135 (end-of-file on channel, not connected, lost contact) and
-    // DPI-1010/1080 (not connected, closed by the server): the connection is gone.
     let lost = error
         .oci_code()
-        .is_some_and(|c| matches!(c, 3113 | 3114 | 3135))
-        || error.dpi_code().is_some_and(|c| matches!(c, 1010 | 1080));
+        .is_some_and(|c| CONNECTION_LOST_ORA_CODES.contains(&c))
+        || error
+            .dpi_code()
+            .is_some_and(|c| CONNECTION_LOST_DPI_CODES.contains(&c));
     let sql_state = lost.then(|| gogosql_abstractions::CONNECTION_LOST_SQLSTATE.to_string());
     GgsError::Database {
         message,
@@ -1063,6 +1072,26 @@ mod tests {
         assert_eq!(type_placeholder(&OracleType::RefCursor), "(REF CURSOR)");
         assert_eq!(kind_of(&OracleType::Json), ValueKind::Text);
         assert_eq!(kind_of(&OracleType::Vector), ValueKind::Text);
+    }
+
+    #[test]
+    // The variant is the only way to build a DbError in this driver release.
+    #[allow(deprecated)]
+    fn a_killed_session_is_a_lost_connection() {
+        for code in [28, 1012, 2396] {
+            let error = translate(oracle::Error::OciError(oracle::DbError::new(
+                code,
+                0,
+                "session gone",
+                String::new(),
+                String::new(),
+            )));
+            assert!(error.is_connection_lost(), "ORA-{code:05}");
+            assert_eq!(
+                gogosql_sql::standard_error_scope(&error),
+                gogosql_sql::ErrorScope::Session
+            );
+        }
     }
 
     #[test]

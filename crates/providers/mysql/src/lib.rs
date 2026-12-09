@@ -4,6 +4,7 @@
 //! MySQL or MariaDB, with or without backslash escapes), driver connection (an Adapter over the
 //! `mysql` crate), catalogue reader, scripter and plan reader.
 
+mod bind_zone;
 pub mod catalog;
 pub mod ddl;
 pub mod dialect;
@@ -335,6 +336,7 @@ impl DatabaseProvider for MySqlProvider {
             is_mariadb(server),
             !no_backslash,
             zone,
+            &server.server_version,
         ))
     }
 

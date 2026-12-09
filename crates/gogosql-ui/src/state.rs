@@ -272,6 +272,26 @@ impl AppState {
         self.notify(simple_notification(severity, title_key, message_key, args));
     }
 
+    /// Surfaces the server's connection warnings ([`gogosql_abstractions::ServerInfo::notices`],
+    /// a login sent without TLS for one): a lasting warning toast and a line in the Messages tool
+    /// each, so a weaker connection never goes unseen.
+    pub fn report_connection_notices(
+        &mut self,
+        connection: &str,
+        info: &gogosql_abstractions::ServerInfo,
+    ) {
+        for key in &info.notices {
+            self.notify(
+                Notification::new(
+                    "Connection_SecurityNoticeTitle",
+                    NotificationSeverity::Warning,
+                )
+                .message(*key, &[&connection]),
+            );
+            self.add_message(connection, crate::i18n::tf(key, &[&connection]), true);
+        }
+    }
+
     /// Appends a line to the Messages tool.
     pub fn add_message(
         &mut self,

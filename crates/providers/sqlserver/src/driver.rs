@@ -70,6 +70,9 @@ pub struct SqlServerConnection {
     /// The wire was dropped after a cancel or a timeout: the next command reports that the
     /// session's SET options and temporary tables are gone.
     session_reset: bool,
+    /// The last login went without TLS, credentials included: reported with the server's
+    /// identity so the user sees it.
+    login_plaintext: bool,
 }
 
 impl SqlServerConnection {
@@ -98,6 +101,7 @@ impl SqlServerConnection {
             transaction_open: false,
             transaction_lost: false,
             session_reset: false,
+            login_plaintext: false,
         };
         connection.connect(cancel)?;
         Ok(connection)
@@ -123,6 +127,7 @@ impl SqlServerConnection {
             Some(Err(_)) => Err(connect_timeout_error(&self.config.get_addr().to_string())),
             Some(Ok(result)) => {
                 let (client, socket) = result.map_err(translate)?;
+                self.login_plaintext = !client.login_encrypted();
                 self.client = Some(client);
                 *self.socket.lock() = Some(socket);
                 Ok(())
@@ -603,10 +608,11 @@ pub struct CollectedSet {
 /// so the password never travels in clear when the server can do TLS. When that handshake fails
 /// (a server offering only TLS 1.0/1.1, a certificate or cipher rustls refuses) and the server
 /// did not demand encryption, the login is retried once without TLS at all
-/// ([`EncryptionLevel::NotSupported`]), which is what turning encryption off asks for.
+/// ([`EncryptionLevel::NotSupported`]), which is what turning encryption off asks for. The
+/// session then reports `Connection_LoginNotEncrypted` with the server's identity.
 async fn connect_tds(mut config: Config) -> tiberius::Result<(TdsClient, std::net::TcpStream)> {
     match connect_routed(config.clone()).await {
-        Err(e) if plaintext_fallback(config.get_encryption(), &e) => {
+        Err(e) if plaintext_fallback(&config, &e) => {
             tracing::warn!("TLS login handshake failed ({e}); retrying without encryption");
             config.encryption(EncryptionLevel::NotSupported);
             connect_routed(config).await
@@ -615,14 +621,19 @@ async fn connect_tds(mut config: Config) -> tiberius::Result<(TdsClient, std::ne
     }
 }
 
-/// Whether a failed login may be retried without TLS: only when the user turned encryption off
-/// and the server did not answer ENCRYPT_REQ (it would refuse a plaintext login anyway).
-fn plaintext_fallback(level: EncryptionLevel, error: &tiberius::error::Error) -> bool {
-    level == EncryptionLevel::Off
+/// Whether a failed login may be retried without TLS: only when the user turned encryption off,
+/// the configuration does not verify the server's identity (a CA file, a pinned fingerprint or
+/// a client certificate demand TLS), the server did not insist on TLS (it would refuse a
+/// plaintext login anyway), and the server's certificate was not refused (the credentials never
+/// go to an endpoint that failed its identity check).
+fn plaintext_fallback(config: &Config, error: &tiberius::error::Error) -> bool {
+    config.get_encryption() == EncryptionLevel::Off
+        && !config.requires_tls_login()
         && matches!(
             error,
             tiberius::error::Error::TlsHandshake {
                 server_requires: false,
+                certificate_rejected: false,
                 ..
             }
         )
@@ -954,9 +965,16 @@ pub fn translate(error: tiberius::error::Error) -> GgsError {
         },
         tiberius::error::Error::Io { message, .. } => GgsError::connection_lost(message),
         tiberius::error::Error::TlsHandshake {
+            certificate_rejected: true,
+            message,
+            ..
+        } => certificate_rejected_error(&message),
+        tiberius::error::Error::TlsHandshake {
             server_requires,
             message,
+            ..
         } => tls_handshake_error(server_requires, &message),
+        tiberius::error::Error::TlsUnavailable => tls_unavailable_error(),
         other => GgsError::Database {
             message: other.to_string(),
             sql_state: None,
@@ -1069,7 +1087,12 @@ impl DriverConnection for SqlServerConnection {
                 .and_then(|v| v.to_invariant_string())
                 .unwrap_or_default()
         };
-        Ok(ServerInfo::new("Microsoft SQL Server", text(0), text(1)))
+        let info = ServerInfo::new("Microsoft SQL Server", text(0), text(1));
+        Ok(if self.login_plaintext {
+            info.with_notice("Connection_LoginNotEncrypted")
+        } else {
+            info
+        })
     }
 
     fn begin(&mut self) -> GgsResult<()> {
@@ -1258,6 +1281,27 @@ pub fn tls_handshake_error(server_requires: bool, detail: &str) -> GgsError {
     )
 }
 
+/// The server's certificate was refused (CA file, pinned fingerprint, name or dates): the login
+/// is not sent, with or without TLS.
+pub fn certificate_rejected_error(detail: &str) -> GgsError {
+    GgsError::detailed(
+        ErrorDetail::new("Error_MssqlCertificateRejected")
+            .arg(detail)
+            .code("GGS-MSSQL-0008")
+            .technical(format!("server certificate refused: {detail}")),
+    )
+}
+
+/// The server offers no TLS, but the connection verifies its identity or sends a client
+/// certificate: the login is not sent in clear.
+pub fn tls_unavailable_error() -> GgsError {
+    GgsError::detailed(
+        ErrorDetail::new("Error_MssqlTlsUnavailable")
+            .code("GGS-MSSQL-0009")
+            .technical("the server offers no TLS; the certificate settings demand it"),
+    )
+}
+
 /// The driver gave up decoding a result (it panics on some column types, `sql_variant` above
 /// all).
 pub fn unreadable_result_error(detail: &str) -> GgsError {
@@ -1292,34 +1336,73 @@ mod tests {
 
     #[test]
     fn plaintext_fallback_only_when_encryption_is_off_and_not_required() {
-        let failed = |server_requires| tiberius::error::Error::TlsHandshake {
+        let failed = |server_requires, certificate_rejected| tiberius::error::Error::TlsHandshake {
             server_requires,
+            certificate_rejected,
             message: "tls handshake eof".into(),
         };
-        assert!(plaintext_fallback(EncryptionLevel::Off, &failed(false)));
-        assert!(!plaintext_fallback(EncryptionLevel::Off, &failed(true)));
+        let level = |level| {
+            let mut config = Config::new();
+            config.encryption(level);
+            config
+        };
+        let off = level(EncryptionLevel::Off);
+        assert!(plaintext_fallback(&off, &failed(false, false)));
+        assert!(!plaintext_fallback(&off, &failed(true, false)));
+        // A refused certificate: the endpoint failed its identity check.
+        assert!(!plaintext_fallback(&off, &failed(false, true)));
         assert!(!plaintext_fallback(
-            EncryptionLevel::Required,
-            &failed(false)
+            &level(EncryptionLevel::Required),
+            &failed(false, false)
         ));
         let io = tiberius::error::Error::Io {
             kind: std::io::ErrorKind::UnexpectedEof,
             message: "eof".into(),
         };
-        assert!(!plaintext_fallback(EncryptionLevel::Off, &io));
+        assert!(!plaintext_fallback(&off, &io));
+    }
+
+    #[test]
+    fn a_verified_identity_never_falls_back_to_plaintext() {
+        let failed = tiberius::error::Error::TlsHandshake {
+            server_requires: false,
+            certificate_rejected: false,
+            message: "protocol version".into(),
+        };
+        let mut pinned = Config::new();
+        pinned.encryption(EncryptionLevel::Off);
+        pinned.server_certificate_check(std::sync::Arc::new(|_: &[u8]| Ok(())));
+        assert!(!plaintext_fallback(&pinned, &failed));
+        let mut ca = Config::new();
+        ca.encryption(EncryptionLevel::Off);
+        ca.trust_cert_ca("ca.pem");
+        assert!(!plaintext_fallback(&ca, &failed));
+        let mut client = Config::new();
+        client.encryption(EncryptionLevel::Off);
+        client.client_certificate(vec![vec![0]], vec![0]);
+        assert!(!plaintext_fallback(&client, &failed));
     }
 
     #[test]
     fn tls_handshake_failures_carry_their_codes() {
-        let code = |server_requires| match translate(tiberius::error::Error::TlsHandshake {
-            server_requires,
-            message: "tls handshake eof".into(),
-        }) {
+        let code = |error| match translate(error) {
             GgsError::Detailed(d) => d.code.clone(),
             other => panic!("unexpected {other:?}"),
         };
-        assert_eq!(code(false).as_deref(), Some("GGS-MSSQL-0006"));
-        assert_eq!(code(true).as_deref(), Some("GGS-MSSQL-0007"));
+        let failed = |server_requires, certificate_rejected| {
+            code(tiberius::error::Error::TlsHandshake {
+                server_requires,
+                certificate_rejected,
+                message: "tls handshake eof".into(),
+            })
+        };
+        assert_eq!(failed(false, false).as_deref(), Some("GGS-MSSQL-0006"));
+        assert_eq!(failed(true, false).as_deref(), Some("GGS-MSSQL-0007"));
+        assert_eq!(failed(true, true).as_deref(), Some("GGS-MSSQL-0008"));
+        assert_eq!(
+            code(tiberius::error::Error::TlsUnavailable).as_deref(),
+            Some("GGS-MSSQL-0009")
+        );
     }
 
     #[test]

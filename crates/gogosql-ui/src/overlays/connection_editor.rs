@@ -46,7 +46,8 @@ pub struct ConnectionEditor {
     remember: bool,
     errors: HashMap<String, String>,
     status: Status,
-    test: Option<Pending<ServerInfo>>,
+    /// The connection test, with the connection's name for its warnings.
+    test: Option<Pending<(String, ServerInfo)>>,
     connect: Option<Pending<Arc<Session>>>,
     browse: Option<(String, PendingDialog)>,
     /// A connection URL being pasted into the form.
@@ -270,7 +271,10 @@ impl ConnectionEditor {
             "Connection_Testing",
             &[&crate::workspace::connection_name(&descriptor)],
         ));
-        self.test = Some(state.spawn(task, move |_, cancel| manager.test(&descriptor, cancel)));
+        self.test = Some(state.spawn(task, move |_, cancel| {
+            let name = crate::workspace::connection_name(&descriptor);
+            manager.test(&descriptor, cancel).map(|info| (name, info))
+        }));
     }
 
     /// Starts opening the connection; true when the overlay is done (the session was open already).
@@ -334,7 +338,7 @@ impl ConnectionEditor {
         {
             self.test = None;
             match outcome {
-                Ok(info) => {
+                Ok((name, info)) => {
                     let message = tf(
                         "Connection_TestSucceeded",
                         &[&info.product_name, &info.server_version],
@@ -352,6 +356,7 @@ impl ConnectionEditor {
                         )
                         .dismiss_after(std::time::Duration::from_secs(6)),
                     );
+                    state.report_connection_notices(&name, &info);
                 }
                 Err(error) if error.is_cancelled() => self.status = Status::None,
                 Err(error) => {

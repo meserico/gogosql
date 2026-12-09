@@ -609,13 +609,13 @@ fn tls_pinning_ca_and_client_certificate() {
             environment: Default::default(),
             is_read_only: false,
         };
-        provider()
-            .connect(
-                &descriptor,
-                &gogosql_abstractions::CancellationToken::none(),
-            )
-            .map(|_| ())
+        provider().connect(
+            &descriptor,
+            &gogosql_abstractions::CancellationToken::none(),
+        )
     };
+    let base_info = |extra: &[(&'static str, String)]| base(extra)?.server_info();
+    let base = |extra: &[(&'static str, String)]| base(extra).map(|_| ());
     let right = credentials::format_fingerprint(
         &credentials::certificate_file_fingerprint(&cert).expect("fingerprint"),
     );
@@ -637,15 +637,16 @@ fn tls_pinning_ca_and_client_certificate() {
     // The certificate as CA file.
     base(&[(o::SSL_CA_FILE, cert.clone())]).expect("the CA file validates the server");
     // Encryption off on a server that forces it: the login still goes through TLS when the
-    // certificate is trusted, and a refused certificate gives the coded "server requires" error
-    // instead of a plaintext retry the server would reject.
-    base(&[("Encrypt", "False".into())]).expect("a forced server encrypts anyway");
+    // certificate is trusted (no "not encrypted" notice), and a refused certificate gives the
+    // coded "certificate refused" error instead of a plaintext retry.
+    let info = base_info(&[("Encrypt", "False".into())]).expect("a forced server encrypts anyway");
+    assert!(info.notices.is_empty(), "{:?}", info.notices);
     let err = base(&[
         ("Encrypt", "False".into()),
         ("TrustServerCertificate", "False".into()),
     ])
     .expect_err("an untrusted certificate is refused");
-    assert!(format!("{err:?}").contains("GGS-MSSQL-0007"), "{err:?}");
+    assert!(format!("{err:?}").contains("GGS-MSSQL-0008"), "{err:?}");
     // A client certificate (PEM and PKCS#12) is accepted by the TLS setup.
     let data = concat!(
         env!("CARGO_MANIFEST_DIR"),

@@ -17,7 +17,7 @@ use tokio_rustls::{
             HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
             WantsTransparencyPolicyOrClientCert,
         },
-        Certificate, ClientConfig, ConfigBuilder, DigitallySignedStruct, Error as RustlsError,
+        Certificate, CertificateError, ClientConfig, ConfigBuilder, DigitallySignedStruct, Error as RustlsError,
         PrivateKey, RootCertStore, ServerName, WantsVerifier,
     },
     TlsConnector,
@@ -74,9 +74,14 @@ impl ServerCertVerifier for CheckedCertVerifier {
         _ocsp_response: &[u8],
         _now: SystemTime,
     ) -> Result<ServerCertVerified, RustlsError> {
+        // An invalid certificate, not a general failure: the caller must tell it apart.
         (self.0)(&end_entity.0)
             .map(|()| ServerCertVerified::assertion())
-            .map_err(RustlsError::General)
+            .map_err(|reason| {
+                RustlsError::InvalidCertificate(CertificateError::Other(Arc::new(
+                    io::Error::other(reason),
+                )))
+            })
     }
 }
 
@@ -91,6 +96,29 @@ fn finish_client_auth(
             PrivateKey(key.clone()),
         )?),
         None => Ok(builder.with_no_client_auth()),
+    }
+}
+
+// GoGoSql patch: a refused server certificate is reported as such, so the caller never
+// retries the login without TLS against an endpoint that failed its identity check.
+fn handshake_error(error: io::Error) -> Error {
+    let rejected = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<RustlsError>())
+        .and_then(|e| match e {
+            RustlsError::InvalidCertificate(CertificateError::Other(reason)) => {
+                Some(reason.to_string())
+            }
+            RustlsError::InvalidCertificate(_) => Some(e.to_string()),
+            _ => None,
+        });
+    match rejected {
+        Some(message) => Error::TlsHandshake {
+            server_requires: false,
+            certificate_rejected: true,
+            message,
+        },
+        None => error.into(),
     }
 }
 
@@ -183,7 +211,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsStream<S> {
 
         let tls_stream = connector
             .connect(get_server_name(config)?, stream.compat())
-            .await?;
+            .await
+            .map_err(handshake_error)?;
 
         Ok(TlsStream(tls_stream.compat()))
     }
@@ -268,5 +297,32 @@ impl ConfigBuilderExt for ConfigBuilder<ClientConfig, WantsVerifier> {
         }
 
         Ok(self.with_root_certificates(roots))
+    }
+}
+
+#[cfg(test)]
+mod gogosql_tests {
+    use super::*;
+
+    fn rejected(error: RustlsError) -> Option<(bool, String)> {
+        match handshake_error(io::Error::new(io::ErrorKind::InvalidData, error)) {
+            Error::TlsHandshake {
+                certificate_rejected,
+                message,
+                ..
+            } => Some((certificate_rejected, message)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_refused_certificate_is_told_apart() {
+        let pin = RustlsError::InvalidCertificate(CertificateError::Other(Arc::new(
+            io::Error::other("fingerprint mismatch"),
+        )));
+        assert_eq!(rejected(pin), Some((true, "fingerprint mismatch".into())));
+        let chain = rejected(RustlsError::InvalidCertificate(CertificateError::UnknownIssuer));
+        assert!(matches!(chain, Some((true, _))));
+        assert_eq!(rejected(RustlsError::HandshakeNotComplete), None);
     }
 }

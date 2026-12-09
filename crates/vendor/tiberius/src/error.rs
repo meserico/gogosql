@@ -45,9 +45,16 @@ pub enum Error {
     TlsHandshake {
         /// The server answered ENCRYPT_REQ in the prelogin: it accepts no connection without TLS.
         server_requires: bool,
+        /// The server's certificate was refused (chain, name, dates, pinned fingerprint): the
+        /// endpoint failed its identity check, so nothing may be sent to it, TLS or not.
+        certificate_rejected: bool,
         /// What the TLS layer or the socket reported.
         message: String,
     },
+    #[error("The server offers no TLS, but the connection checks the server's certificate or sends a client certificate.")]
+    /// GoGoSql patch: the server answered "not supported" in the prelogin while the
+    /// configuration verifies the server's identity ([`crate::Config::requires_tls_login`]).
+    TlsUnavailable,
     #[cfg(any(all(unix, feature = "integrated-auth-gssapi"), doc))]
     #[cfg_attr(
         feature = "docs",

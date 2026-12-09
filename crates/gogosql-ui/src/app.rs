@@ -467,6 +467,12 @@ impl GoGoSqlApp {
             ),
             false,
         );
+        if let Some(info) = session.server_info() {
+            self.state.report_connection_notices(
+                &crate::workspace::connection_name(session.descriptor()),
+                &info,
+            );
+        }
         docking::show_tool(&mut self.dock, ToolKind::Explorer);
         if work::bind_front_editor(self, &session, quiet) {
             return;

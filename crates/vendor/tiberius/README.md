@@ -55,5 +55,13 @@ answer, so the caller can retry without TLS or explain the failure. The prelogin
 skips TLS when either side has none (upstream tried a handshake when the client said
 "off" and the server "not supported", and when the client said "not supported" and the server
 "off"), and returns an error instead of panicking when the server refuses the requested level.
-`Config::get_encryption()` reads the configured level.
+`Config::get_encryption()` reads the configured level. `server_requires` is also true when the
+server answers ENCRYPT_ON to a client that sent ENCRYPT_OFF (SQL Server forcing encryption
+answers ENCRYPT_REQ, checked live; ON there means the same). The
+error carries `certificate_rejected`: the rustls verifier refused the server's certificate
+(`rustls_tls_stream.rs::handshake_error`; the fingerprint check reports
+`CertificateError::Other`), so the caller never retries without TLS.
+`Config::requires_tls_login()` is true with a CA file, a certificate check or a client
+certificate; such a configuration refuses a server that offers no TLS with
+`Error::TlsUnavailable`. `Client::login_encrypted()` tells whether the login went through TLS.
 

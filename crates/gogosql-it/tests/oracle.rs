@@ -1129,3 +1129,30 @@ fn admin_copy_user_grants_the_source_roles() {
     s.close();
     failures.assert_none("Oracle copy user");
 }
+
+/// A session an administrator killed reports a lost connection (ORA-00028 / ORA-01012), so a
+/// copy that skips bad rows stops instead of skipping every row after it.
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn connect_killed_session_is_a_lost_connection() {
+    let s = session();
+    let sid = rows(&s, "SELECT SYS_CONTEXT('USERENV', 'SID') FROM dual")[0][0]
+        .clone()
+        .expect("sid");
+    let admin = system();
+    let serial = rows(
+        &admin,
+        &format!("SELECT serial# FROM v$session WHERE sid = {sid}"),
+    )[0][0]
+        .clone()
+        .expect("serial");
+    exec_raw(
+        &admin,
+        &format!("ALTER SYSTEM KILL SESSION '{sid},{serial}' IMMEDIATE"),
+    );
+    // The driver call itself, so the session's reconnect cannot hide the error.
+    let error = s
+        .with_connection(|c| c.query("SELECT 1 FROM dual", &[]))
+        .expect_err("the killed session must fail");
+    assert!(error.is_connection_lost(), "{error:?}");
+}
