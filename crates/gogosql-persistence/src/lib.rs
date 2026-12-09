@@ -75,7 +75,7 @@ impl PersistenceError {
             } => ErrorDetail::new("Connection_PasswordNotStored")
                 .severity(ErrorSeverity::Warning)
                 .arg(connection_name)
-                .arg(store_location_key)
+                .arg_key(store_location_key)
                 .arg(reason)
                 .technical(reason.clone()),
             Self::Other(GgsError::Detailed(detail)) => (**detail).clone(),

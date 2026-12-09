@@ -14,8 +14,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local};
 use gogosql_abstractions::{
     BackgroundTaskDescriptor, BackgroundTaskState, CancellationToken, CorrelationId, ErrorDetail,
-    ErrorSeverity, GgsError, GgsResult, Notification, NotificationSeverity, TaskContext,
-    TaskProgress,
+    GgsError, GgsResult, Notification, NotificationSeverity, TaskContext, TaskProgress,
 };
 use parking_lot::{Condvar, Mutex};
 
@@ -448,20 +447,17 @@ fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
 }
 
 /// A described failure keeps its description, re-stamped with the task's correlation id; any
-/// other error is first offered to the translator chain (so a driver error reads as the engine
-/// translator describes it) and otherwise becomes `Error_BackgroundTaskFailed` naming the task.
+/// other error goes through the reporter's translation (translator chain, then its coded
+/// fallback), the fallback being `Error_BackgroundTaskFailed` naming the task.
 fn build_failure(reporter: &ErrorReporter, task: &TaskShared, error: &GgsError) -> ErrorDetail {
-    let mut detail = match error {
-        GgsError::Detailed(detail) => (**detail).clone(),
-        _ => reporter
-            .try_translate(error, task.correlation_id)
-            .unwrap_or_else(|| {
-                ErrorDetail::new("Error_BackgroundTaskFailed")
-                    .arg(&task.descriptor.title_key)
-                    .severity(ErrorSeverity::Error)
-                    .technical(error.to_string())
-            }),
-    };
+    let mut detail = reporter.translate_with_args(
+        error,
+        "Error_BackgroundTaskFailed",
+        &[gogosql_localization::key_argument(
+            &task.descriptor.title_key,
+        )],
+        task.correlation_id,
+    );
     detail.correlation_id = task.correlation_id;
     detail
 }
@@ -570,7 +566,11 @@ mod tests {
         assert_eq!(handle.state(), BackgroundTaskState::Faulted);
         let failure = handle.snapshot().failure.expect("failure");
         assert_eq!(failure.message_key, "Error_BackgroundTaskFailed");
-        assert_eq!(failure.message_arguments, vec!["Test_Task".to_owned()]);
+        assert_eq!(
+            failure.message_arguments,
+            vec![gogosql_localization::key_argument("Test_Task")]
+        );
+        assert_eq!(failure.code.as_deref(), Some(crate::errors::FALLBACK_CODE));
         assert_eq!(failure.correlation_id, handle.correlation_id());
         let history = notifications.history();
         assert_eq!(history.len(), 1);

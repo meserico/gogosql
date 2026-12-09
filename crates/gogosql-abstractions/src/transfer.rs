@@ -446,7 +446,7 @@ pub mod import_definition {
         import: ImportHistoryEntry,
     }
 
-    /// Writes beside the destination and moves into place, so an interrupted write leaves no
+    /// Writes through [`crate::atomic_file::write_atomic`], so an interrupted write leaves no
     /// half a definition.
     pub fn write(path: &std::path::Path, entry: &ImportHistoryEntry) -> std::io::Result<()> {
         let doc = Document {
@@ -459,12 +459,7 @@ pub mod import_definition {
             },
         };
         let json = serde_json::to_vec_pretty(&doc).map_err(std::io::Error::other)?;
-        let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-        let result = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, path));
-        if result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        result
+        crate::atomic_file::write_atomic(path, &json)
     }
 
     /// Reads a definition; refuses another format or a later version.

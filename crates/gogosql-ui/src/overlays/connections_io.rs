@@ -112,7 +112,7 @@ impl ConnectionsIo {
                 )?;
                 // Closing the dialog during the key derivation leaves no file behind.
                 cancel.check()?;
-                std::fs::write(&path, bytes)?;
+                gogosql_persistence::write_atomic(&path, &bytes)?;
                 Ok(Outcome::Exported(descriptors.len(), path))
             }));
         } else {

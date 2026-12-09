@@ -679,7 +679,8 @@ pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &m
                         serde_json::to_vec_pretty(&pack)
                             .map_err(|e| e.to_string())
                             .and_then(|json| {
-                                std::fs::write(&path, json).map_err(|e| e.to_string())
+                                gogosql_persistence::write_atomic(&path, &json)
+                                    .map_err(|e| e.to_string())
                             }),
                     )
                 })

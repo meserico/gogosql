@@ -255,3 +255,18 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | Audit | High | Medium | Low | Status |
 |---|---|---|---|---|
 | [Regressions from cycle 28 and the release tooling (cycle 29)](2026-12-09-c29-cycle28-regressions.md) | 0 | 0 | 1 | Fixed |
+
+## Cycle 30 (2026-12-09)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Core: SQLite URI query keys (cycle 30)](2026-12-09-c30-core-sqlite-uri.md) | 0 | 1 | 1 | Fixed |
+| [SQL: MCP guard, server-run bodies (cycle 30)](2026-12-09-c30-sql-guard-server-run-bodies.md) | 1 | 0 | 1 | Fixed |
+
+
+## Cycle 31 (2026-12-09)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Core, persistence and localization, continued (cycle 31)](2026-12-09-c31-core-persistence.md) | 0 | 1 | 3 | Fixed |
+| [SQL: MCP guard, trigger headers and compound bodies (cycle 31)](2026-12-09-c31-sql-guard-trigger-bodies.md) | 0 | 2 | 0 | Fixed |

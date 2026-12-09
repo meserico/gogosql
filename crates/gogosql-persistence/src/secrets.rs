@@ -503,6 +503,23 @@ mod dpapi {
             }
         }
 
+        /// Applies `edit` to a copy of the secrets and writes it; the cache takes the copy only
+        /// once the file holds it, so a failed write leaves the session agreeing with the disk.
+        /// `edit` returns whether anything changed.
+        fn change(
+            &self,
+            edit: impl FnOnce(&mut BTreeMap<String, String>) -> bool,
+        ) -> GgsResult<()> {
+            self.with_loaded(|secrets| {
+                let mut edited = secrets.clone();
+                if edit(&mut edited) {
+                    self.flush(&edited)?;
+                    *secrets = edited;
+                }
+                Ok(())
+            })
+        }
+
         fn with_loaded<R>(
             &self,
             f: impl FnOnce(&mut BTreeMap<String, String>) -> GgsResult<R>,
@@ -562,19 +579,12 @@ mod dpapi {
             self.with_loaded(|secrets| Ok(secrets.get(key).cloned()))
         }
         fn set(&self, key: &str, secret: &str) -> GgsResult<()> {
-            self.with_loaded(|secrets| {
-                secrets.insert(key.to_owned(), secret.to_owned());
-                self.flush(secrets)
+            self.change(|secrets| {
+                secrets.insert(key.to_owned(), secret.to_owned()).as_deref() != Some(secret)
             })
         }
         fn delete(&self, key: &str) -> GgsResult<()> {
-            self.with_loaded(|secrets| {
-                if secrets.remove(key).is_some() {
-                    self.flush(secrets)
-                } else {
-                    Ok(())
-                }
-            })
+            self.change(|secrets| secrets.remove(key).is_some())
         }
     }
 
@@ -673,6 +683,17 @@ mod dpapi {
                     .unwrap(),
                 None
             );
+        }
+
+        #[test]
+        fn a_failed_write_leaves_the_cache_as_the_file() {
+            let dir = tempfile::tempdir().unwrap();
+            // The parent of the store is a file, so the store can never be written.
+            let blocker = dir.path().join("blocker");
+            std::fs::write(&blocker, b"x").unwrap();
+            let store = WindowsDpapiSecretStore::new(blocker.join("secrets.bin"));
+            assert!(store.set("k", "v").is_err());
+            assert_eq!(store.get("k").unwrap(), None);
         }
 
         #[test]

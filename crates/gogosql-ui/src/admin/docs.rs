@@ -250,26 +250,25 @@ pub fn generate_command(session: &Arc<Session>, node: &MetadataNode) -> AppComma
             state
                 .spawn(descriptor, move |_, _| {
                     let path = dir.join(file_name(&title));
-                    let notification = match std::fs::create_dir_all(&dir)
-                        .and_then(|_| std::fs::write(&path, html))
-                    {
-                        Ok(()) => {
-                            prune(&dir, &title);
-                            super::open_path(&path);
-                            crate::state::simple_notification(
-                                NotificationSeverity::Success,
+                    let notification =
+                        match gogosql_persistence::write_atomic(&path, html.as_bytes()) {
+                            Ok(()) => {
+                                prune(&dir, &title);
+                                super::open_path(&path);
+                                crate::state::simple_notification(
+                                    NotificationSeverity::Success,
+                                    "Admin_HtmlDocs",
+                                    Some("Admin_SavedTo"),
+                                    &[path.display().to_string()],
+                                )
+                            }
+                            Err(e) => crate::state::simple_notification(
+                                NotificationSeverity::Error,
                                 "Admin_HtmlDocs",
-                                Some("Admin_SavedTo"),
-                                &[path.display().to_string()],
-                            )
-                        }
-                        Err(e) => crate::state::simple_notification(
-                            NotificationSeverity::Error,
-                            "Admin_HtmlDocs",
-                            Some("Admin_SaveFailed"),
-                            &[e.to_string()],
-                        ),
-                    };
+                                Some("Admin_SaveFailed"),
+                                &[e.to_string()],
+                            ),
+                        };
                     notifications.notify(notification);
                     Ok(())
                 })

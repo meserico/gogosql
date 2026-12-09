@@ -193,6 +193,19 @@ Read-only still refuses them all, and Read-write runs procedure calls only.
 | SQLite | `load_extension` |
 | ODBC | `CALL`, `EXEC`, `{call …}` |
 
+Creating a procedure, function, package, type or macro only stores it: what it does is checked
+when it is called. A trigger, a MySQL scheduled event or a PostgreSQL rule runs with no call, so
+its body counts as run now. A body made of plain statements (a T-SQL trigger's batch, a SQLite
+trigger's `BEGIN … END`, a MySQL trigger or event, single-statement or `[label:] BEGIN … END`,
+a PostgreSQL rule's single command) needs the powers of those statements; the header's event
+words (`AFTER INSERT`) need none. Flow control inside a MySQL `BEGIN … END` (`IF`, `WHILE`,
+`CASE`, `LOOP`) is refused as an unrecognised statement. A PostgreSQL trigger needs *execute
+functions* for the function it runs. A procedural body (PL/SQL, a PostgreSQL rule with several
+commands) is treated as an anonymous block. `ALTER` without a body (`ALTER TRIGGER
+… DISABLE`, `ALTER EVENT … DISABLE`) needs *ALTER* only.
+
+DuckDB's `PIVOT` and `UNPIVOT` statements are reads; a file they scan needs *Import/export files*.
+
 ## What keeps an agent in bounds
 
 - **Every statement is read in full.** GoGoSql splits the text with the dialect of the

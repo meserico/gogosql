@@ -503,16 +503,16 @@ impl SqliteUri {
             rest
         };
         let path = percent_decode(rest);
+        // SQLite decodes the whole query, matches keys and values exactly (an unknown key such
+        // as `MODE` is ignored) and lets a repeated key's last value win.
         let parameter = |name: &str| {
             query
-                .split('&')
+                .rsplit('&')
                 .filter_map(|pair| pair.split_once('='))
-                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .find(|(key, _)| percent_decode(key) == name)
                 .map(|(_, value)| percent_decode(value))
         };
-        let is = |name: &str, value: &str| {
-            parameter(name).is_some_and(|v| v.eq_ignore_ascii_case(value))
-        };
+        let is = |name: &str, value: &str| parameter(name).is_some_and(|v| v == value);
         let memdb = is("vfs", "memdb");
         let memory = path == ":memory:" || is("mode", "memory") || memdb;
         let shared = is("cache", "shared") || (memdb && path.starts_with('/'));
@@ -990,8 +990,29 @@ mod endpoint_tests {
         }
         let memdb = super::SqliteUri::parse("file:/x?vfs=memdb").unwrap();
         assert!(memdb.memory && memdb.shared);
-        let private = super::SqliteUri::parse("file:x?vfs=MEMDB").unwrap();
+        let private = super::SqliteUri::parse("file:x?vfs=memdb").unwrap();
         assert!(private.memory && !private.shared);
+        // Keys and values are exact: SQLite ignores `MODE` and opens the file.
+        for file in [
+            "file:x?MODE=memory",
+            "file:x?vfs=MEMDB",
+            "file:x?mode=Memory",
+        ] {
+            assert!(!super::SqliteUri::parse(file).unwrap().memory, "{file}");
+        }
+        // Keys are percent-decoded; the last repeated key wins.
+        assert!(
+            super::SqliteUri::parse("file:x?mo%64e=memory")
+                .unwrap()
+                .memory
+        );
+        assert!(
+            !super::SqliteUri::parse("file:x?mode=memory&mode=rw")
+                .unwrap()
+                .memory
+        );
+        let upper = descriptor("sqlite", &[("DataSource", "file:data/a.db?MODE=memory")]);
+        assert!(upper.may_share_database(&f1, false));
         // A shared-cache in-memory database is one per process.
         let m1 = descriptor("sqlite", &[("DataSource", "file::memory:?cache=shared")]);
         let m2 = descriptor("sqlite", &[("DataSource", "file::memory:?cache=shared")]);

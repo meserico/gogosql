@@ -2825,9 +2825,11 @@ version = "0.7.0"
 dependencies = [
  "bitflags 2.13.2",
  "chrono",
+ "gogosql-localization",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tracing",
  "uuid",
 ]
 
@@ -2845,6 +2847,7 @@ dependencies = [
  "chrono",
  "directories",
  "gogosql-abstractions",
+ "gogosql-localization",
  "parking_lot",
  "tempfile",
  "tracing",

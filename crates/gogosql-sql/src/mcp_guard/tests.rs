@@ -346,11 +346,6 @@ fn creating_routines_does_not_run_them() {
     assert!(!r.procedure && !r.dynamic, "{r:?}");
     let r = req(SqlServer, "CREATE PROCEDURE p AS BEGIN DELETE FROM t END");
     assert!(!r.procedure && !r.powers.has(P::Delete));
-    let r = req(
-        MySql,
-        "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW BEGIN DELETE FROM u; END",
-    );
-    assert!(!r.powers.has(P::Delete));
     needs(PostgreSql, "CREATE USER bob", P::Security);
     needs(
         SqlServer,
@@ -1688,10 +1683,6 @@ fn cycle_thirteen_statements_after_a_routine_body_are_checked() {
             PostgreSql,
             "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC DELETE FROM t; SELECT 1; END",
         ),
-        (
-            Sqlite,
-            "CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM x; END",
-        ),
     ] {
         let r = req(engine, sql);
         assert!(
@@ -1699,4 +1690,176 @@ fn cycle_thirteen_statements_after_a_routine_body_are_checked() {
             "{engine:?}: {sql}"
         );
     }
+}
+
+#[test]
+fn server_run_bodies_count_as_run_now() {
+    // Plain bodies are read as statements run now.
+    for (engine, sql, power) in [
+        (
+            MySql,
+            "CREATE EVENT e ON SCHEDULE AT CURRENT_TIMESTAMP DO DROP DATABASE prod",
+            P::MyDropDatabase,
+        ),
+        (
+            MySql,
+            "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO DELETE FROM t",
+            P::Delete,
+        ),
+        (MySql, "ALTER EVENT e DO GRANT ALL ON *.* TO x", P::Security),
+        (
+            MySql,
+            "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW DELETE FROM u",
+            P::Delete,
+        ),
+        (
+            Sqlite,
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM x; END",
+            P::Delete,
+        ),
+        (
+            SqlServer,
+            "CREATE TRIGGER tr ON t AFTER INSERT AS DELETE FROM u",
+            P::Delete,
+        ),
+        (
+            SqlServer,
+            "CREATE TRIGGER d ON DATABASE FOR CREATE_TABLE AS BEGIN DROP DATABASE prod END",
+            P::MsDropDatabase,
+        ),
+        (
+            PostgreSql,
+            "CREATE RULE r AS ON INSERT TO t DO ALSO DELETE FROM u",
+            P::Delete,
+        ),
+        (
+            PostgreSql,
+            "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()",
+            P::ExecuteFunctions,
+        ),
+    ] {
+        needs(engine, sql, power);
+    }
+    let r = req(
+        SqlServer,
+        "CREATE TRIGGER tr ON t AFTER INSERT AS EXEC xp_cmdshell 'dir'",
+    );
+    assert!(r.procedure && r.powers.has(P::MsXpCmdshell), "{r:?}");
+    // Procedural bodies are anonymous blocks.
+    for (engine, sql) in [
+        (
+            Oracle,
+            "CREATE OR REPLACE TRIGGER tr AFTER INSERT ON t BEGIN DELETE FROM u; END;",
+        ),
+        (
+            PostgreSql,
+            "CREATE RULE r AS ON INSERT TO t DO (DELETE FROM u; DELETE FROM v)",
+        ),
+    ] {
+        let r = req(engine, sql);
+        assert!(r.procedure && r.dynamic, "{engine:?}: {sql}");
+    }
+    // A compound body needs only the powers of its statements; its header names events.
+    for (engine, sql) in [
+        (
+            MySql,
+            "CREATE EVENT e ON SCHEDULE AT CURRENT_TIMESTAMP DO BEGIN DELETE FROM t; END",
+        ),
+        (
+            MySql,
+            "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW BEGIN DELETE FROM u; END",
+        ),
+        (
+            MySql,
+            "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW l: BEGIN DECLARE x INT; DELETE FROM u; END l",
+        ),
+        (
+            Sqlite,
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM x; END",
+        ),
+    ] {
+        let r = req(engine, sql);
+        assert!(r.powers.has(P::Delete), "{engine:?}: {sql} {r:?}");
+        assert!(
+            !r.procedure
+                && !r.dynamic
+                && r.unrecognised.is_none()
+                && !r.powers.has(P::Insert)
+                && !r.powers.has(P::Transactions),
+            "{engine:?}: {sql} {r:?}"
+        );
+    }
+    // The first body statement is read as itself, not as part of the header.
+    needs(
+        MySql,
+        "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW REPLACE INTO u VALUES (1)",
+        P::Delete,
+    );
+    needs(
+        Sqlite,
+        "CREATE TRIGGER g AFTER UPDATE ON t BEGIN REPLACE INTO u VALUES (1); END",
+        P::Delete,
+    );
+    needs(
+        MySql,
+        "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW SELECT a INTO OUTFILE '/tmp/x' FROM t",
+        P::Files,
+    );
+    // Flow control in a compound body fails closed; what follows the body is still read.
+    let r = req(
+        MySql,
+        "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW BEGIN IF NEW.a THEN DELETE FROM u; END IF; END",
+    );
+    assert!(r.unrecognised.is_some(), "{r:?}");
+    needs(
+        MySql,
+        "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW BEGIN SET @x = 1; END; DROP TABLE v",
+        P::Drop,
+    );
+    // No body: only the object changes.
+    for (engine, sql) in [
+        (Oracle, "ALTER TRIGGER tr DISABLE"),
+        (MySql, "ALTER EVENT e DISABLE"),
+        (
+            PostgreSql,
+            "CREATE RULE r AS ON INSERT TO t DO INSTEAD NOTHING",
+        ),
+        (PostgreSql, "ALTER TRIGGER tr ON t RENAME TO tr2"),
+    ] {
+        let r = req(engine, sql);
+        assert!(
+            !r.procedure && !r.powers.has(P::Delete),
+            "{engine:?}: {sql} {r:?}"
+        );
+    }
+    // Called routines stay stored.
+    let r = req(MySql, "CREATE PROCEDURE p() BEGIN DELETE FROM t; END");
+    assert!(!r.procedure && !r.powers.has(P::Delete));
+}
+
+#[test]
+fn tsql_event_sessions_have_no_body() {
+    let r = req(
+        SqlServer,
+        "ALTER EVENT SESSION s ON SERVER STATE = START DROP TABLE t",
+    );
+    assert!(
+        r.powers.has(P::Drop) && r.powers.has(P::ServerConfig),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn duckdb_pivot_is_a_read() {
+    ok(
+        DuckDb,
+        McpMode::ReadOnly,
+        "PIVOT cities ON year USING sum(population)",
+    );
+    ok(
+        DuckDb,
+        McpMode::ReadOnly,
+        "UNPIVOT t ON a, b INTO NAME k VALUE v",
+    );
+    needs(DuckDb, "PIVOT 'data.csv' ON year USING count(*)", P::Files);
 }

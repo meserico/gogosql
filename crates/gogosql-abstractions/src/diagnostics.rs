@@ -70,6 +70,13 @@ impl ErrorDetail {
         self.message_arguments.push(value.to_string());
         self
     }
+    /// An argument that is a localization key, translated when the message is shown
+    /// ([`gogosql_localization::key_argument`]).
+    pub fn arg_key(mut self, key: &str) -> Self {
+        self.message_arguments
+            .push(gogosql_localization::key_argument(key));
+        self
+    }
     pub fn code(mut self, code: impl Into<String>) -> Self {
         self.code = Some(code.into());
         self

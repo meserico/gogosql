@@ -2119,7 +2119,8 @@ impl Overlay for SchemaCompare {
                     .category(BackgroundTaskCategory::Export);
                 self.error = None;
                 self.saving = Some(state.spawn(descriptor, move |_, _| {
-                    std::fs::write(&path, sql).map_err(gogosql_abstractions::GgsError::from)
+                    gogosql_persistence::write_atomic(&path, sql.as_bytes())
+                        .map_err(gogosql_abstractions::GgsError::from)
                 }));
             }
         }

@@ -111,6 +111,18 @@ impl ErrorReporter {
         fallback_key: &str,
         correlation: CorrelationId,
     ) -> ErrorDetail {
+        self.translate_with_args(error, fallback_key, &[], correlation)
+    }
+
+    /// [`Self::translate`] whose fallback message takes `fallback_args` (already formatted as
+    /// arguments, key arguments marked with `gogosql_localization::key_argument`).
+    pub fn translate_with_args(
+        &self,
+        error: &GgsError,
+        fallback_key: &str,
+        fallback_args: &[String],
+        correlation: CorrelationId,
+    ) -> ErrorDetail {
         if let Some(detail) = self.try_translate(error, correlation) {
             return detail;
         }
@@ -120,7 +132,9 @@ impl ErrorReporter {
             GgsError::Io { .. } => FALLBACK_IO_CODE,
             _ => FALLBACK_CODE,
         };
-        let mut detail = ErrorDetail::new(fallback_key)
+        let mut detail = ErrorDetail::new(fallback_key);
+        detail.message_arguments = fallback_args.to_vec();
+        let mut detail = detail
             .code(code)
             .severity(ErrorSeverity::Error)
             .technical(error.to_string());

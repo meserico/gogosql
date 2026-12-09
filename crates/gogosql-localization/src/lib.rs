@@ -163,9 +163,8 @@ pub fn key_exists(key: &str) -> bool {
 /// Resolves a key and formats it with the composite format rules (`{0}`, `{1:N0}`,
 /// `{0:0.##}`, `{0,8}`, `{{`/`}}`) using the current culture's number separators.
 ///
-/// An argument that is itself a localization key — a failed task names the task by the key of
-/// its title — is translated first; every other argument, such as an engine's message, is
-/// borrowed as it is. A malformed template never fails: the raw template is returned instead.
+/// An argument marked by [`key_argument`] is translated first; every other argument, such as
+/// an engine's message or an object name, is borrowed as it is. A malformed template never fails: the raw template is returned instead.
 pub fn trf<S: AsRef<str>>(key: &str, args: &[S]) -> String {
     let template = tr(key);
     if args.is_empty() {
@@ -179,26 +178,25 @@ pub fn trf<S: AsRef<str>>(key: &str, args: &[S]) -> String {
         .unwrap_or_else(|| template.into_owned())
 }
 
-/// Translates an argument that names a resource key; anything else is returned as it came.
-/// What looks like a key: short, no spaces, contains an underscore.
+/// Starts an argument that is a localization key rather than text: see [`key_argument`].
+pub const KEY_ARGUMENT_MARK: char = '\u{1}';
+
+/// Marks `key` as an argument to translate when the message is shown (a failed task names the
+/// task by the key of its title). Only marked arguments are translated, so an object or file
+/// name that happens to spell a key is shown as it is.
+pub fn key_argument(key: &str) -> String {
+    let mut marked = String::with_capacity(key.len() + 1);
+    marked.push(KEY_ARGUMENT_MARK);
+    marked.push_str(key);
+    marked
+}
+
+/// Translates an argument made by [`key_argument`] (an unknown key shows as the key itself);
+/// any other argument is returned as it came.
 pub fn localize_argument(argument: &str) -> &str {
-    if argument.is_empty()
-        || argument.len() >= 320
-        || argument.chars().count() >= 80
-        || argument.contains(' ')
-        || !argument.contains('_')
-    {
-        return argument;
-    }
-    match lookup(argument) {
-        Some(translated)
-            if !translated.is_empty()
-                && translated != argument
-                && !translated.contains(argument) =>
-        {
-            translated
-        }
-        _ => argument,
+    match argument.strip_prefix(KEY_ARGUMENT_MARK) {
+        Some(key) => lookup(key).unwrap_or(key),
+        None => argument,
     }
 }
 
@@ -470,8 +468,12 @@ mod tests {
         assert!(version() > before);
         assert_eq!(tr("About_System"), "Sistema");
 
-        // A key argument is translated; free text is left alone.
-        assert_eq!(localize_argument("About_System"), "Sistema");
+        // A marked key argument is translated; free text is left alone, even when it spells
+        // a key (a table named like one).
+        assert_eq!(localize_argument(&key_argument("About_System")), "Sistema");
+        assert_eq!(localize_argument("About_System"), "About_System");
+        assert!(trf("Error_BackgroundTaskFailed", &["About_System"]).contains("About_System"));
+        assert_eq!(localize_argument(&key_argument("Not_A_Key")), "Not_A_Key");
         assert_eq!(localize_argument("near \"FROM\""), "near \"FROM\"");
         assert_eq!(localize_argument("Not_A_Key"), "Not_A_Key");
 

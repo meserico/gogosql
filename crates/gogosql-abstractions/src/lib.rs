@@ -6,6 +6,7 @@
 //!
 //! The *closed sets* (statement outcomes, export sources) are enums, which turns the "the UI picks a view per concrete type" rule into an exhaustive `match`.
 
+pub mod atomic_file;
 pub mod connection;
 pub mod connection_options;
 pub mod design;

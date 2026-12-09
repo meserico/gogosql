@@ -312,6 +312,45 @@ struct Ctx<'a> {
     /// ends it ([`Statement::body_end`]).
     body: bool,
     body_until: usize,
+    /// A body the server runs by itself (a trigger, an event, a rule) starts here: it is read
+    /// as statements run now, from a fresh statement.
+    run_from: Option<usize>,
+}
+
+/// What kind of routine an object keyword creates, and so how its body is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Routine {
+    /// Stored, run only by an explicit call, which is classified where it is made.
+    Called,
+    /// Run by the server itself, with no call to gate it (a trigger, a scheduled event, a
+    /// rewrite rule): its body counts as run now.
+    ServerRun,
+}
+
+/// The one table of routine kinds, for CREATE and ALTER alike. Under T-SQL batch rules `EVENT`
+/// is an event session and `RULE` a bound constraint: neither has a body.
+fn routine_kind(object: &str, tsql: bool) -> Option<Routine> {
+    match object {
+        "PROCEDURE" | "PROC" | "FUNCTION" => Some(Routine::Called),
+        "TRIGGER" => Some(Routine::ServerRun),
+        "PACKAGE" | "TYPE" | "LIBRARY" | "JAVA" | "MACRO" if !tsql => Some(Routine::Called),
+        "EVENT" | "RULE" if !tsql => Some(Routine::ServerRun),
+        _ => None,
+    }
+}
+
+/// Where a server-run body starts, as far as it can be read for certain.
+enum RunBody {
+    /// The statement has no body (`ALTER TRIGGER t DISABLE`, `DO NOTHING`).
+    Absent,
+    /// Plain statements from this token on.
+    At(usize),
+    /// A compound `BEGIN … END` opened at this token (a SQLite trigger, a MySQL trigger or
+    /// event): the statements inside, up to the matching END.
+    Compound(usize),
+    /// A procedural body (PL/SQL, a compound `BEGIN … END`) or one the header does not show:
+    /// read as an anonymous block.
+    Opaque,
 }
 
 /// Words that start a statement inside another one (a T-SQL batch, a CTE, EXPLAIN ANALYZE).
@@ -519,7 +558,7 @@ impl<'a> Statement<'a, '_> {
             if ctx.body && k >= ctx.body_until {
                 ctx = Ctx::default();
             }
-            if self.starts_statement(k, &ctx) {
+            if ctx.run_from == Some(k) || self.starts_statement(k, &ctx) {
                 ctx = self.lead(k);
             } else {
                 self.token(k, &mut ctx);
@@ -650,7 +689,10 @@ impl<'a> Statement<'a, '_> {
         let mut ctx = Ctx {
             word,
             from_list: self.on(McpEngine::DuckDb)
-                && matches!(word, "FROM" | "DESCRIBE" | "SUMMARIZE" | "SHOW"),
+                && matches!(
+                    word,
+                    "FROM" | "DESCRIBE" | "SUMMARIZE" | "SHOW" | "PIVOT" | "UNPIVOT"
+                ),
             ..Ctx::default()
         };
         let has_into = self.has_word(i, "INTO");
@@ -659,6 +701,8 @@ impl<'a> Statement<'a, '_> {
             "SELECT" | "WITH" | "VALUES" | "TABLE" | "FROM" | "SUMMARIZE" | "EXPLAIN" => {
                 self.req.need(&[P::ReadData]);
             }
+            // DuckDB's `PIVOT t ON …` / `UNPIVOT t ON …` statements are queries.
+            "PIVOT" | "UNPIVOT" if self.on(McpEngine::DuckDb) => self.req.need(&[P::ReadData]),
             "SHOW" | "DESCRIBE" | "DESC" | "HELP" => self.req.need(&[P::ReadMetadata]),
             "PRAGMA" => self.pragma(i),
             "INSERT" => self.req.need(&[P::Insert]),
@@ -1013,7 +1057,7 @@ impl<'a> Statement<'a, '_> {
         };
         file && (matches!(
             self.wb(i, 1),
-            "FROM" | "JOIN" | "DESCRIBE" | "SUMMARIZE" | "SHOW"
+            "FROM" | "JOIN" | "DESCRIBE" | "SUMMARIZE" | "SHOW" | "PIVOT" | "UNPIVOT"
         ) || i.checked_sub(1).is_some_and(|k| self.punct(k, ",")))
     }
 
@@ -1423,10 +1467,7 @@ impl<'a> Statement<'a, '_> {
         match obj {
             // Routine bodies: stored, run later by whoever calls them. On T-SQL they run to the
             // end of the batch (the server's own rule).
-            "PROCEDURE" | "PROC" | "FUNCTION" | "TRIGGER" => self.body(j, ctx),
-            "PACKAGE" | "TYPE" | "EVENT" | "RULE" | "LIBRARY" | "JAVA" | "MACRO" if !tsql => {
-                self.body(j, ctx)
-            }
+            o if routine_kind(o, tsql).is_some() => self.routine(j, false, ctx),
             // SQL Server event sessions write their targets to server files.
             "EVENT" => self.req.need(&[P::ServerConfig, P::Files]),
             "DATABASE" if self.w(j + 1) == "SCOPED" => self.req.need(&[P::Security]),
@@ -1468,6 +1509,115 @@ impl<'a> Statement<'a, '_> {
             && let Some(f) = (j..self.tokens.len()).find(|&k| self.w(k) == "FOR")
         {
             self.claim(f + 1..f + 2, true, false);
+        }
+    }
+
+    /// A routine's body (object keyword at `j`), by the table of routine kinds: a called one is
+    /// stored; a server-run one is read as statements run now, or as an anonymous block when it
+    /// cannot be read for certain.
+    fn routine(&mut self, j: usize, alter: bool, ctx: &mut Ctx<'a>) {
+        if routine_kind(self.w(j), self.tsql()) == Some(Routine::Called) {
+            return self.body(j, ctx);
+        }
+        match self.run_body(j, alter) {
+            RunBody::Absent => {}
+            RunBody::At(k) => self.run_from(j, k, ctx),
+            RunBody::Compound(b) => {
+                // The closing `END [label]` ends the body, it is no statement.
+                let end = self.body_end(j);
+                if let Some(e) = (b + 1..end).rev().take(2).find(|&e| self.w(e) == "END") {
+                    self.claim(e..end, true, false);
+                }
+                self.run_from(j, b + 1, ctx);
+            }
+            RunBody::Opaque => {
+                self.block();
+                self.body(j, ctx);
+            }
+        }
+    }
+
+    /// The body of the routine at `j` runs from `k`: the header between them (`AFTER INSERT`,
+    /// `ON INSERT TO t`) names events and starts no statement of its own.
+    fn run_from(&mut self, j: usize, k: usize, ctx: &mut Ctx<'a>) {
+        self.claim(j + 1..k, true, false);
+        ctx.run_from = Some(k);
+    }
+
+    /// Where the server-run body of the routine at `j` starts, by each engine's grammar.
+    fn run_body(&mut self, j: usize, alter: bool) -> RunBody {
+        let n = self.tokens.len();
+        let top = |s: &Self, w: &str| (j..n).find(|&k| s.w(k) == w && s.depth(k) == 0);
+        // A missing marker: ALTER without a body changes only the object's state.
+        let missing = if alter {
+            RunBody::Absent
+        } else {
+            RunBody::Opaque
+        };
+        let plain = |s: &Self, k: usize| {
+            let compound = s.w(k) == "BEGIN" || (s.is_name(k) && s.punct(k + 1, ":"));
+            if s.w(k).is_empty() || compound {
+                RunBody::Opaque
+            } else {
+                RunBody::At(k)
+            }
+        };
+        if self.rules.any {
+            return RunBody::Opaque;
+        }
+        if self.rules.mssql {
+            // `CREATE TRIGGER t ON x AFTER INSERT AS <batch>`: read with the batch rules, which
+            // read a `BEGIN … END` block statement by statement.
+            let as_ = (j..n)
+                .find(|&k| self.w(k) == "AS" && self.depth(k) == 0 && self.wb(k, 1) != "EXECUTE");
+            return as_.map_or(missing, |k| {
+                if self.w(k + 1).is_empty() {
+                    RunBody::Opaque
+                } else {
+                    RunBody::At(k + 1)
+                }
+            });
+        }
+        match self.rules.engine {
+            McpEngine::PostgreSql if self.w(j) == "RULE" => {
+                let Some(d) = top(self, "DO") else {
+                    return missing;
+                };
+                let k = if matches!(self.w(d + 1), "ALSO" | "INSTEAD") {
+                    d + 2
+                } else {
+                    d + 1
+                };
+                if self.w(k) == "NOTHING" {
+                    RunBody::Absent
+                } else {
+                    plain(self, k)
+                }
+            }
+            // A trigger or event trigger runs a function, as a call of it would.
+            McpEngine::PostgreSql => {
+                let Some(e) = top(self, "EXECUTE")
+                    .filter(|&e| matches!(self.w(e + 1), "FUNCTION" | "PROCEDURE"))
+                else {
+                    return missing;
+                };
+                let name = crate::callee::name_at(self.tokens, e + 2).0.join(".");
+                self.req.need(&[P::ExecuteFunctions]);
+                if !self.req.functions.contains(&name) {
+                    self.req.functions.push(name);
+                }
+                self.claim(e..e + 1, true, false);
+                RunBody::Absent
+            }
+            // A single statement, or `[label:] BEGIN stmt; stmt; END`: flow control inside a
+            // compound body (IF, WHILE, CASE, LOOP) is an unrecognised statement, refused.
+            McpEngine::MySql | McpEngine::Sqlite => match self.compound_body_start(j) {
+                Some(b) if self.w(b + 1).is_empty() => RunBody::Opaque,
+                Some(b) => RunBody::Compound(b),
+                None => self.mysql_body_start(j).map_or(missing, |k| plain(self, k)),
+            },
+            McpEngine::Oracle if alter => RunBody::Absent,
+            _ => RunBody::Opaque,
         }
     }
 
@@ -1552,10 +1702,22 @@ impl<'a> Statement<'a, '_> {
             let on = (j..n).find(|&k| self.w(k) == "ON" && self.depth(k) == 0)?;
             return first_begin(on + 1);
         }
+        let mut k = self.mysql_body_start(j)?;
+        // `[label:] BEGIN`.
+        if self.is_name(k) && self.punct(k + 1, ":") {
+            k += 2;
+        }
+        (self.w(k) == "BEGIN").then_some(k)
+    }
+
+    /// MySQL: where the body of the routine at `j` starts, past its header and characteristics
+    /// (`None` when the header is not understood).
+    fn mysql_body_start(&self, j: usize) -> Option<usize> {
+        let n = self.tokens.len();
         if !self.on(McpEngine::MySql) {
             return None;
         }
-        let mut k = match obj {
+        let mut k = match self.w(j) {
             "PROCEDURE" | "FUNCTION" => {
                 let mut k = j + 1;
                 if self.w(k) == "IF" {
@@ -1603,11 +1765,7 @@ impl<'a> Statement<'a, '_> {
                 _ => break,
             }
         }
-        // `[label:] BEGIN`.
-        if self.is_name(k) && self.punct(k + 1, ":") {
-            k += 2;
-        }
-        (self.w(k) == "BEGIN").then_some(k)
+        Some(k)
     }
 
     /// The token where the query of `CREATE TABLE … AS`, a view or a materialized view starts:
@@ -1670,10 +1828,12 @@ impl<'a> Statement<'a, '_> {
                 }
             }
             o if SECURITY_OBJECTS.contains(&o) => self.req.need(&[P::Security]),
-            "PROCEDURE" | "PROC" | "FUNCTION" | "TRIGGER" | "PACKAGE" | "TYPE" | "EVENT" => {
+            o if routine_kind(o, self.tsql()).is_some() => {
                 self.req.need(&[P::Alter]);
-                self.body(j, ctx);
+                self.routine(j, true, ctx);
             }
+            // SQL Server event sessions write their targets to server files.
+            "EVENT" => self.req.need(&[P::Alter, P::ServerConfig, P::Files]),
             "SERVER" => {
                 self.req.need(&[P::Alter, P::ServerConfig]);
                 if self.w(j + 1) == "ROLE" {
