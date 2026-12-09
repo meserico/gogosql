@@ -574,59 +574,64 @@ impl ExplorerTool {
                 .explorer_session
                 .and_then(|id| sessions.iter().find(|s| s.id() == id))
                 .cloned();
-            let label = current
-                .as_ref()
-                .map(|s| crate::workspace::connection_name(s.descriptor()))
-                .unwrap_or_else(|| t("Connection_None").to_string());
-            let combo = egui::ComboBox::from_id_salt("explorer_session")
-                .selected_text(format!("{}  {label}", icons::DATABASE))
-                .width((ui.available_width() - 70.0).max(80.0))
-                .show_ui(ui, |ui| {
-                    for s in sessions {
-                        let selected = Some(s.id()) == state.explorer_session;
-                        if ui
-                            .selectable_label(
-                                selected,
-                                crate::workspace::connection_name(s.descriptor()),
-                            )
-                            .clicked()
-                        {
-                            state.explorer_session = Some(s.id());
+            // The buttons are laid out first, from the right edge, so the picker takes only the
+            // width they leave and the toolbar never runs past the panel.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        IconButton::new(icons::MONITOR, t("Admin_MultiQuery"))
+                            .enabled(!sessions.is_empty()),
+                    )
+                    .clicked()
+                {
+                    state.send(AppCommand::ShowOverlay(Box::new(
+                        crate::admin::multi_query::MultiQuery::new(current.clone()),
+                    )));
+                }
+                let conn_key = current.as_ref().map(|s| s.descriptor().id.to_string());
+                self.view_menu(ui, state, conn_key);
+                if ui
+                    .add(IconButton::new(
+                        icons::DATABASE_ADD,
+                        t("Menu_Database_NewConnection"),
+                    ))
+                    .clicked()
+                {
+                    state.send(AppCommand::NewConnection);
+                }
+                if ui
+                    .add(
+                        IconButton::new(icons::REFRESH, t("Menu_Database_Refresh"))
+                            .enabled(current.is_some()),
+                    )
+                    .clicked()
+                {
+                    refresh = true;
+                }
+                let label = current
+                    .as_ref()
+                    .map(|s| crate::workspace::connection_name(s.descriptor()))
+                    .unwrap_or_else(|| t("Connection_None").to_string());
+                let combo = egui::ComboBox::from_id_salt("explorer_session")
+                    .selected_text(format!("{}  {label}", icons::DATABASE))
+                    .width(ui.available_width().max(40.0))
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for s in sessions {
+                            let selected = Some(s.id()) == state.explorer_session;
+                            if ui
+                                .selectable_label(
+                                    selected,
+                                    crate::workspace::connection_name(s.descriptor()),
+                                )
+                                .clicked()
+                            {
+                                state.explorer_session = Some(s.id());
+                            }
                         }
-                    }
-                });
-            crate::widgets::name_combo(&combo.response, t("Explorer_ConnectionPicker"));
-            if ui
-                .add(
-                    IconButton::new(icons::REFRESH, t("Menu_Database_Refresh"))
-                        .enabled(current.is_some()),
-                )
-                .clicked()
-            {
-                refresh = true;
-            }
-            if ui
-                .add(IconButton::new(
-                    icons::DATABASE_ADD,
-                    t("Menu_Database_NewConnection"),
-                ))
-                .clicked()
-            {
-                state.send(AppCommand::NewConnection);
-            }
-            let conn_key = current.as_ref().map(|s| s.descriptor().id.to_string());
-            self.view_menu(ui, state, conn_key);
-            if ui
-                .add(
-                    IconButton::new(icons::MONITOR, t("Admin_MultiQuery"))
-                        .enabled(!sessions.is_empty()),
-                )
-                .clicked()
-            {
-                state.send(AppCommand::ShowOverlay(Box::new(
-                    crate::admin::multi_query::MultiQuery::new(current.clone()),
-                )));
-            }
+                    });
+                crate::widgets::name_combo(&combo.response, t("Explorer_ConnectionPicker"));
+            });
         });
         let Some(session) = state
             .explorer_session

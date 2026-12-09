@@ -594,18 +594,25 @@ impl ConnectionEditor {
                 match pair {
                     Some((b, ratio)) => {
                         ui.horizontal_top(|ui| {
+                            // The gap is the only space between the two fields: no item
+                            // spacing and nothing after the second, so the row fits the card.
+                            ui.spacing_mut().item_spacing.x = 0.0;
                             let gap = 14.0;
-                            let width = ui.available_width() - gap;
-                            for (param, w) in [(a, width * ratio), (b, width * (1.0 - ratio))] {
+                            let width = (ui.available_width() - gap).max(0.0);
+                            let halves = [(a, width * ratio), (b, width * (1.0 - ratio))];
+                            for (n, (param, w)) in halves.into_iter().enumerate() {
+                                if n > 0 {
+                                    ui.add_space(gap);
+                                }
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(w, 0.0),
                                     egui::Layout::top_down(egui::Align::Min),
                                     |ui| {
                                         ui.set_width(w);
+                                        ui.spacing_mut().item_spacing.x = 8.0;
                                         self.field(ui, param);
                                     },
                                 );
-                                ui.add_space(gap);
                             }
                         });
                         i += 2;

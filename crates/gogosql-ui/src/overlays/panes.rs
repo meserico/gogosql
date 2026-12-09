@@ -258,12 +258,17 @@ impl Filter {
     }
 }
 
-/// Whether `text`, lower-cased, contains `needle` (already lower-case), compared character by
-/// character without building a lower-cased copy: it runs for every setting row while a search
-/// is typed.
+/// Whether `text`, lower-cased, contains `needle` (already lower-case): the same answer as
+/// `text.to_lowercase().contains(needle)`. ASCII text (every settings label in English) is
+/// compared character by character without a lower-cased copy, since it runs for every setting
+/// row while a search is typed; other text, whose lowercase may be several characters long
+/// (`İ` → `i̇`), takes the allocating path so a match may start inside such an expansion.
 pub fn contains_folded(text: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
+    }
+    if !text.is_ascii() {
+        return text.to_lowercase().contains(needle);
     }
     text.char_indices().any(|(start, _)| {
         let mut folded = text[start..].chars().flat_map(char::to_lowercase);
@@ -284,6 +289,8 @@ mod tests {
             ("", "a"),
             ("abc", ""),
             ("İstanbul", "i̇st"),
+            ("İstanbul", "\u{307}st"),
+            ("Weiß", "ß"),
         ] {
             let needle = needle.to_lowercase();
             assert_eq!(
@@ -292,5 +299,7 @@ mod tests {
                 "{text} / {needle}"
             );
         }
+        // A match starting inside a multi-character lowercase expansion is found.
+        assert!(contains_folded("İstanbul", "\u{307}st"));
     }
 }

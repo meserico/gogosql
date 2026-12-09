@@ -2038,6 +2038,7 @@
   "Tools_FailedText": "{0}: {1}",
   "Tools_NoProgram": "Esta herramienta no tiene ningún programa.",
   "Tools_SpawnFailed": "No se pudo iniciar {0}.",
+  "Tools_WaitFailed": "{0} se inició, pero no se pudo esperar a que terminara: se detuvo.",
   "Tools_TimedOut": "{0} se detuvo después de {1} s.",
   "Tools_Finished": "Herramienta terminada",
   "Tools_FinishedText": "{0}: {1}",

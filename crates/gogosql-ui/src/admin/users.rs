@@ -18,6 +18,7 @@ use crate::widgets::AccentButton;
 use egui::{RichText, Ui};
 use gogosql_abstractions::{BackgroundTaskCategory, BackgroundTaskDescriptor, MetadataNode};
 use gogosql_data::Session;
+use gogosql_data::admin::written_account;
 use gogosql_data::admin::{AdminView, ColumnGrant};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -725,7 +726,9 @@ impl Overlay for UsersAndRoles {
                             .show_ui(ui, |ui| {
                                 for a in &self.accounts {
                                     if ui.selectable_label(false, a).clicked() {
-                                        self.name = a.clone();
+                                        // Catalogue names are exact: written so they never fold.
+                                        self.name =
+                                            written_account(self.session.dialect().as_ref(), a);
                                     }
                                 }
                             });
@@ -766,7 +769,8 @@ impl Overlay for UsersAndRoles {
                                 .show_ui(ui, |ui| {
                                     for a in &self.accounts {
                                         if ui.selectable_label(false, a).clicked() {
-                                            self.role = a.clone();
+                                            self.role =
+                                                written_account(self.session.dialect().as_ref(), a);
                                         }
                                     }
                                 });

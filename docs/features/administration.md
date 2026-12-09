@@ -106,8 +106,10 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 - **How:** pick an action: Create user, Create role, Change password, Drop user, Grant
   privileges, Revoke privileges, Grant role, Copy user (the new account is granted the roles another account is a member of: they are read
   from the server and listed as "Roles granted to the new account: …" before the preview; the
-  source account itself is never granted. The account name is matched as the engine stores it
-  (an unquoted name is folded to lower case on PostgreSQL and upper case on Oracle); MariaDB
+  source account itself is never granted. Every action reads account and role names one way: a typed
+  unquoted name is folded as the engine stores it (lower case on PostgreSQL, upper case on
+  Oracle), a quoted one is kept exactly, and a name picked from the server's list is written
+  quoted when folding would change it, so `"Bob"` is never taken for `bob`; MariaDB
   reads its roles from `mysql.roles_mapping` and grants a role by its bare name, MySQL from
   `mysql.role_edges` as `role@host`. On Oracle the roles come from `dba_role_privs`, or, for a
   user who cannot read it copying their own account, from `user_role_privs`; otherwise the

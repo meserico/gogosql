@@ -236,3 +236,10 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 |---|---|---|---|---|
 | [Interface: regressions from cycles 23 to 25 (cycle 26)](2026-12-09-c26-ui-regressions.md) | 0 | 1 | 4 | Fixed |
 | [Data and transfer: regressions from cycles 23 to 25 (cycle 26)](2026-12-09-c26-backend-regressions.md) | 1 | 2 | 2 | Fixed |
+
+## Cycle 27 (2026-12-09)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Interface: remaining regressions from cycles 23 to 25 (cycle 27)](2026-12-09-c27-ui-regressions-coverage.md) | 0 | 0 | 3 | Fixed |
+| [Data and transfer: regressions from cycle 26 (cycle 27)](2026-12-09-c27-cycle26-regressions.md) | 1 | 2 | 3 | Fixed |

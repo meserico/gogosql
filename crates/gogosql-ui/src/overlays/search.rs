@@ -224,8 +224,7 @@ pub fn walk_source(
     cancel: &gogosql_abstractions::CancellationToken,
 ) -> GgsResult<()> {
     cancel.check()?;
-    if found.len() >= SOURCE_OBJECT_CAP {
-        *cut = true;
+    if *cut {
         return Ok(());
     }
     match node.kind {
@@ -234,6 +233,11 @@ pub fn walk_source(
         | MetadataNodeKind::Procedure
         | MetadataNodeKind::Function
         | MetadataNodeKind::Trigger => {
+            // Cut only when an object is actually left out, never on reaching the cap.
+            if found.len() >= SOURCE_OBJECT_CAP {
+                *cut = true;
+                return Ok(());
+            }
             found.push(node.clone());
             if node.has_children && depth < 5 {
                 for child in children(node).unwrap_or_default() {
@@ -671,5 +675,25 @@ mod tests {
         super::walk_source(&mut children, &root, None, &mut found, &mut cut, 0, &cancel).unwrap();
         assert_eq!(found.len(), super::SOURCE_OBJECT_CAP);
         assert!(cut, "a cut search says so");
+        // Exactly the cap, followed by containers and skipped schemas: nothing left out.
+        let exact = super::SOURCE_OBJECT_CAP;
+        let mut children =
+            |n: &MetadataNode| -> gogosql_abstractions::GgsResult<Vec<MetadataNode>> {
+                Ok(match n.id.as_str() {
+                    "db" => vec![
+                        node("aaa", K::Schema, None),
+                        node("empty", K::Schema, None),
+                        node("t", K::Table, Some("x")),
+                    ],
+                    "aaa" => (0..exact)
+                        .map(|i| node(&format!("v{i}"), K::View, Some("aaa")))
+                        .collect(),
+                    _ => Vec::new(),
+                })
+            };
+        let (mut found, mut cut) = (Vec::new(), false);
+        super::walk_source(&mut children, &root, None, &mut found, &mut cut, 0, &cancel).unwrap();
+        assert_eq!(found.len(), exact);
+        assert!(!cut, "nothing was left out");
     }
 }

@@ -532,6 +532,9 @@ pub trait ObjectAdmin: Send + Sync {
     /// show; `create_user` and `change_password` answer `None` for such a password rather than
     /// silently change it.
     fn password_refusal(&self, password: &str) -> Option<&'static str>;
+    /// Account and role names below are as the user wrote them: an unquoted name folds as the
+    /// engine folds identifiers, a quoted one is exact (one rule with
+    /// [`ObjectAdmin::read_role_memberships`]; [`written_account`] spells a catalogue name).
     fn create_user(&self, dialect: &dyn Dialect, name: &str, password: &str) -> Option<String>;
     fn drop_user(&self, dialect: &dyn Dialect, name: &str) -> Option<String>;
     fn create_role(&self, dialect: &dyn Dialect, name: &str) -> Option<String>;
@@ -2293,7 +2296,7 @@ impl ObjectAdmin for EngineAdmin {
     }
 
     fn create_user(&self, d: &dyn Dialect, name: &str, password: &str) -> Option<String> {
-        let n = d.quote_identifier(name.trim());
+        let n = account_identifier(d, name);
         let p = d.escape_literal(password);
         Some(match self.0 {
             Engine::PostgreSql => format!("CREATE ROLE {n} LOGIN PASSWORD {p}"),
@@ -2313,7 +2316,7 @@ impl ObjectAdmin for EngineAdmin {
     }
 
     fn drop_user(&self, d: &dyn Dialect, name: &str) -> Option<String> {
-        let n = d.quote_identifier(name);
+        let n = account_identifier(d, name);
         Some(match self.0 {
             Engine::PostgreSql => format!("DROP ROLE {n}"),
             Engine::MySql => format!("DROP USER {}", mysql_account(d, name)),
@@ -2324,7 +2327,7 @@ impl ObjectAdmin for EngineAdmin {
     }
 
     fn create_role(&self, d: &dyn Dialect, name: &str) -> Option<String> {
-        let n = d.quote_identifier(name.trim());
+        let n = account_identifier(d, name);
         match self.0 {
             Engine::PostgreSql => Some(format!("CREATE ROLE {n} NOLOGIN")),
             Engine::MySql => Some(format!("CREATE ROLE {}", d.escape_literal(name.trim()))),
@@ -2334,7 +2337,7 @@ impl ObjectAdmin for EngineAdmin {
     }
 
     fn change_password(&self, d: &dyn Dialect, name: &str, password: &str) -> Option<String> {
-        let n = d.quote_identifier(name);
+        let n = account_identifier(d, name);
         let p = d.escape_literal(password);
         Some(match self.0 {
             Engine::PostgreSql => format!("ALTER ROLE {n} PASSWORD {p}"),
@@ -2401,7 +2404,7 @@ impl ObjectAdmin for EngineAdmin {
         let who = self.grantee(d, grantee);
         match self.0 {
             Engine::PostgreSql | Engine::Oracle => {
-                Some(format!("GRANT {} TO {who}", d.quote_identifier(role)))
+                Some(format!("GRANT {} TO {who}", account_identifier(d, role)))
             }
             // MariaDB roles have no host: the bare name.
             Engine::MySql if is_mariadb(d) => Some(format!(
@@ -2412,7 +2415,7 @@ impl ObjectAdmin for EngineAdmin {
             Engine::MySql => Some(format!("GRANT {} TO {who}", mysql_account(d, role))),
             Engine::SqlServer => Some(format!(
                 "ALTER ROLE {} ADD MEMBER {who}",
-                d.quote_identifier(role)
+                account_identifier(d, role)
             )),
             _ => None,
         }
@@ -2438,19 +2441,29 @@ impl ObjectAdmin for EngineAdmin {
             ));
         };
         let first = match c.query_strings(&query.primary, &[]) {
-            Ok(roles) => return Ok(roles),
+            Ok(roles) => return Ok(query.written(d, roles)),
             Err(e) if e.is_cancelled() => return Err(e),
             Err(e) => e,
         };
         // The wide view is not visible to this user: the own-roles view answers only for the
         // connected account itself, so it is used just when that is the account asked for.
+        let unreadable = |e: gogosql_abstractions::GgsError| {
+            if e.is_cancelled() {
+                e
+            } else {
+                crate::errors::role_memberships_unreadable(account, e)
+            }
+        };
         if let Some(own) = &query.own_fallback {
-            let current = c.query_strings(own.current_user, &[])?;
+            let current = c.query_strings(own.current_user, &[]).map_err(unreadable)?;
             if current.first().is_some_and(|u| u == &query.stored) {
-                return c.query_strings(&own.query, &[]);
+                return c
+                    .query_strings(&own.query, &[])
+                    .map(|roles| query.written(d, roles))
+                    .map_err(unreadable);
             }
         }
-        Err(crate::errors::role_memberships_unreadable(account, first))
+        Err(unreadable(first))
     }
 
     fn backup(&self, desc: &ConnectionDescriptor, o: &BackupOptions) -> Option<BackupPlan> {
@@ -2812,8 +2825,28 @@ impl EngineAdmin {
     fn grantee(&self, d: &dyn Dialect, grantee: &str) -> String {
         match self.0 {
             Engine::MySql => mysql_account(d, grantee),
-            _ => d.quote_identifier(grantee.trim()),
+            _ => account_identifier(d, grantee),
         }
+    }
+}
+
+/// An account or role name as the user wrote it in the users dialog, quoted for a statement:
+/// the one rule of every account statement and of the role read. An unquoted name is folded
+/// as the engine folds identifiers ([`gogosql_sql::identifiers::IdentifierRules::stored`]), a
+/// quoted one is kept exactly; a name picked from the catalogue is written through
+/// [`written_account`], so it is never folded into another account.
+fn account_identifier(d: &dyn Dialect, written: &str) -> String {
+    d.quote_identifier(&d.identifier_rules().stored(written))
+}
+
+/// How to write the stored account or role name `stored` so the users dialog reaches exactly
+/// it: as it is where folding keeps it, quoted where folding would change it (`Bob` on
+/// PostgreSQL, `scott` on Oracle). MySQL accounts (`user@host`) are never folded.
+pub fn written_account(d: &dyn Dialect, stored: &str) -> String {
+    if d.identifier_rules().stored(stored) == stored {
+        stored.to_string()
+    } else {
+        d.quote_identifier(stored)
     }
 }
 
@@ -2828,8 +2861,6 @@ fn engine_literal(engine: Engine, value: &str) -> String {
     }
 }
 
-/// A MySQL text literal that reads the same with or without `NO_BACKSLASH_ESCAPES`: text
-/// holding a backslash becomes a hex string, any other the standard quoted literal.
 /// Whether the dialect is a MariaDB session's (MySQL provider, MariaDB server).
 fn is_mariadb(d: &dyn Dialect) -> bool {
     d.server_flavour() == Some(gogosql_sql::MARIADB_FLAVOUR)
@@ -2843,6 +2874,15 @@ struct RoleMembershipsQuery {
     stored: String,
     primary: String,
     own_fallback: Option<OwnRolesQuery>,
+}
+
+impl RoleMembershipsQuery {
+    /// The roles read, spelled as [`ObjectAdmin::grant_role`] takes them: catalogue names are
+    /// exact, so one folding would change is quoted ([`written_account`]). MySQL's
+    /// `role@host` and MariaDB's bare role are never folded.
+    fn written(&self, d: &dyn Dialect, roles: Vec<String>) -> Vec<String> {
+        roles.iter().map(|role| written_account(d, role)).collect()
+    }
 }
 
 #[derive(Debug)]
@@ -2895,7 +2935,7 @@ fn role_memberships_query(
             (user.to_string(), q, None)
         }
         Engine::SqlServer => {
-            let stored = account.to_string();
+            let stored = folded(account);
             let q = format!(
                 "SELECT r.name FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id JOIN sys.database_principals u ON u.principal_id = m.member_principal_id WHERE u.name = N{} ORDER BY 1",
                 lit(&stored)
@@ -2926,6 +2966,8 @@ fn role_memberships_query(
     })
 }
 
+/// A MySQL text literal that reads the same with or without `NO_BACKSLASH_ESCAPES`: text
+/// holding a backslash becomes a hex string, any other the standard quoted literal.
 pub(crate) fn mysql_text_literal(value: &str) -> String {
     if value.contains('\\') {
         let hex: String = value.bytes().map(|b| format!("{b:02X}")).collect();
@@ -3270,6 +3312,37 @@ mod tests {
     }
 
     #[test]
+    fn one_account_name_rule_for_typed_and_picked_names() {
+        use gogosql_sql::identifiers::IdentifierRules as R;
+        let pg = Flavoured(R::FOLD_LOWER, None);
+        let admin = EngineAdmin(Engine::PostgreSql);
+        // Typed unquoted folds, typed quoted is exact: in every statement alike.
+        assert_eq!(
+            admin.drop_user(&pg, "Bob").as_deref(),
+            Some("DROP ROLE \"bob\"")
+        );
+        assert_eq!(
+            admin.drop_user(&pg, "\"Bob\"").as_deref(),
+            Some("DROP ROLE \"Bob\"")
+        );
+        assert_eq!(
+            admin.grant_role(&pg, "Readers", "\"Bob\"").as_deref(),
+            Some("GRANT \"readers\" TO \"Bob\"")
+        );
+        // A catalogue name is written so it reaches exactly that account.
+        assert_eq!(written_account(&pg, "Bob"), "\"Bob\"");
+        assert_eq!(written_account(&pg, "bob"), "bob");
+        let picked = written_account(&pg, "Bob");
+        assert!(primary(Engine::PostgreSql, &pg, &picked).contains("u.rolname = 'Bob'"));
+        let ora = Flavoured(R::FOLD_UPPER, None);
+        assert_eq!(written_account(&ora, "scott"), "\"scott\"");
+        assert_eq!(written_account(&ora, "SCOTT"), "SCOTT");
+        // MySQL accounts are never folded or quoted.
+        let my = Flavoured(R::EXACT, None);
+        assert_eq!(written_account(&my, "Bob@%"), "Bob@%");
+    }
+
+    #[test]
     fn a_role_is_granted_as_each_server_spells_it() {
         let admin = EngineAdmin(Engine::MySql);
         // A MySQL role read back as `role@host` is granted as that account.
@@ -3330,6 +3403,22 @@ mod tests {
             .read_role_memberships(&mut c, &ora, "hr")
             .expect_err("unreadable");
         let gogosql_abstractions::GgsError::Detailed(detail) = e else {
+            panic!("{e}");
+        };
+        assert_eq!(detail.code.as_deref(), Some("GGS-ADM-0201"));
+    }
+
+    #[test]
+    fn oracle_fallback_failures_are_reported_as_unreadable_roles() {
+        use gogosql_abstractions::GgsError;
+        let ora = Flavoured(gogosql_sql::identifiers::IdentifierRules::FOLD_UPPER, None);
+        let server = crate::testing::FakeServer::new();
+        server.respond(|_, _| Err(GgsError::database("ORA-01031: insufficient privileges")));
+        let mut c = crate::testing::FakeConnection { server };
+        let e = EngineAdmin(Engine::Oracle)
+            .read_role_memberships(&mut c, &ora, "scott")
+            .expect_err("unreadable");
+        let GgsError::Detailed(detail) = e else {
             panic!("{e}");
         };
         assert_eq!(detail.code.as_deref(), Some("GGS-ADM-0201"));

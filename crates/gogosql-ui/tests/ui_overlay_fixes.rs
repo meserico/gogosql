@@ -305,3 +305,46 @@ fn dialog_sidebars_and_environment_segments_are_named() {
         );
     }
 }
+
+/// Two fields side by side (Host and Port, User name and Password) end inside the card, at the
+/// same right edge as the single-field rows above them.
+#[test]
+fn paired_connection_fields_fit_the_card() {
+    let mut h = harness(
+        Box::new(|_| {}),
+        Box::new(|app| {
+            let d = ConnectionDescriptor {
+                id: uuid::Uuid::new_v4(),
+                display_name: "server".into(),
+                provider_id: ProviderId::new("sqlserver"),
+                parameters: Default::default(),
+                environment: Default::default(),
+                is_read_only: false,
+            };
+            Box::new(
+                gogosql_ui::overlays::connection_editor::ConnectionEditor::from_descriptor(
+                    app, &d, false,
+                ),
+            )
+        }),
+    );
+    h.run_steps(4);
+    let edge = h
+        .query_all_by_label("Connection name")
+        .filter(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput)
+        .map(|n| n.rect().right())
+        .next()
+        .expect("the name field");
+    for label in ["Host", "Port", "User name", "Password"] {
+        for n in h
+            .query_all_by_label(label)
+            .filter(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput)
+        {
+            let right = n.rect().right();
+            assert!(
+                right <= edge + 0.5,
+                "`{label}` ends at {right}, past the name field's edge at {edge}"
+            );
+        }
+    }
+}

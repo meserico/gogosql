@@ -235,8 +235,7 @@ fn execute(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() > TIME_LIMIT => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child);
                 return Err(tool_error(
                     "Tools_TimedOut",
                     "GGS-EXT-0003",
@@ -246,12 +245,9 @@ fn execute(
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => {
-                return Err(tool_error(
-                    "Tools_SpawnFailed",
-                    "GGS-EXT-0002",
-                    &[program],
-                    Some(&e),
-                ));
+                // The process started: it is stopped and reaped, never left running.
+                stop(&mut child);
+                return Err(wait_error(program, &e));
             }
         }
     };
@@ -273,6 +269,17 @@ fn execute(
             if err.trim().is_empty() { out } else { err }
         ))
     }
+}
+
+/// Kills a child process and reaps it.
+fn stop(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Waiting for a started tool failed: the tool did start, so the message says so.
+fn wait_error(program: &str, error: &std::io::Error) -> String {
+    tool_error("Tools_WaitFailed", "GGS-EXT-0004", &[program], Some(error))
 }
 
 /// A failure to run an external tool: coded, localized, the system's own words as the detail.
@@ -779,6 +786,9 @@ mod tests {
         );
         let missing = execute("gogosql-no-such-program-xyz", &[], "", None).unwrap_err();
         assert!(missing.contains("GGS-EXT-0002"), "{missing}");
+        let waited = wait_error("tool", &std::io::Error::other("lost"));
+        assert!(waited.contains("GGS-EXT-0004"), "{waited}");
+        assert!(!waited.contains("could not be started"), "{waited}");
     }
 
     #[test]

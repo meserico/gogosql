@@ -240,7 +240,8 @@ pub fn private_text(state: &crate::state::AppState, text: &str) -> String {
 }
 
 /// A bookmark's label and connection name as the interface may show them (both masked in
-/// privacy mode, the connection with its id tag like [`connection_name`]): the one rule the bookmarks panel and Open Anything share.
+/// privacy mode, the connection with its id tag like [`connection_name`]): the one rule the
+/// bookmarks panel and Open Anything share.
 pub fn bookmark_names(
     state: &crate::state::AppState,
     bookmark: &gogosql_persistence::Bookmark,

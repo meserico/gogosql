@@ -1118,3 +1118,67 @@ fn admin_copy_user_grants_the_source_roles() {
     clean(&s);
     failures.assert_none("PostgreSQL copy user");
 }
+
+/// A mixed-case account picked from the catalogue (`"Bob"`) is never folded into its
+/// lower-case neighbour (`bob`): "Copy user" reads and grants the roles of the account picked.
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn admin_copy_user_keeps_a_mixed_case_account_apart() {
+    let s = session();
+    let admin = s.provider().admin();
+    let d = s.dialect();
+    let clean = |s: &Session| {
+        for name in [
+            "\"Bob\"",
+            "bob",
+            "it_case_dst",
+            "it_case_upper",
+            "it_case_lower",
+        ] {
+            try_raw(s, &format!("DROP ROLE IF EXISTS {name}"));
+        }
+    };
+    clean(&s);
+    for sql in [
+        "CREATE ROLE \"Bob\" LOGIN",
+        "CREATE ROLE bob LOGIN",
+        "CREATE ROLE it_case_dst LOGIN",
+        "CREATE ROLE it_case_upper NOLOGIN",
+        "CREATE ROLE it_case_lower NOLOGIN",
+        "GRANT it_case_upper TO \"Bob\"",
+        "GRANT it_case_lower TO bob",
+    ] {
+        exec_raw(&s, sql);
+    }
+    let mut failures = Failures::default();
+    let picked = gogosql_data::admin::written_account(d.as_ref(), "Bob");
+    let roles = s
+        .with_connection(|c| admin.read_role_memberships(c, d.as_ref(), &picked))
+        .expect("roles of \"Bob\"");
+    failures.check(
+        "the picked account's roles, not bob's",
+        roles == ["it_case_upper"],
+        &roles,
+    );
+    let typed = s
+        .with_connection(|c| admin.read_role_memberships(c, d.as_ref(), "Bob"))
+        .expect("roles of bob");
+    failures.check(
+        "typed unquoted folds to bob",
+        typed == ["it_case_lower"],
+        &typed,
+    );
+    for r in &roles {
+        exec_raw(&s, &admin.grant_role(d.as_ref(), r, "it_case_dst").unwrap());
+    }
+    let copied = s
+        .with_connection(|c| admin.read_role_memberships(c, d.as_ref(), "it_case_dst"))
+        .expect("roles of the copy");
+    failures.check(
+        "the copy has Bob's roles",
+        copied == roles,
+        (&copied, &roles),
+    );
+    clean(&s);
+    failures.assert_none("PostgreSQL mixed-case copy user");
+}

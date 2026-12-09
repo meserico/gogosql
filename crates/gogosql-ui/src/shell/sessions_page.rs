@@ -30,6 +30,9 @@ pub struct SessionsPage {
     /// The active session's card still has to take the keyboard focus (once, when the page
     /// opens), so Enter opens the last session.
     preselect: bool,
+    /// The keyboard has moved through the cards: only then is the focus ring drawn, so the
+    /// preselected card does not open with a second outline around it.
+    keyboard: bool,
 }
 
 impl SessionsPage {
@@ -68,6 +71,19 @@ impl SessionsPage {
         let p = Palette::of(ui.ctx());
         ui.painter()
             .rect_filled(ui.max_rect(), CornerRadius::ZERO, p.workbench);
+        if ui.input(|i| {
+            [
+                egui::Key::Tab,
+                egui::Key::ArrowLeft,
+                egui::Key::ArrowRight,
+                egui::Key::ArrowUp,
+                egui::Key::ArrowDown,
+            ]
+            .iter()
+            .any(|k| i.key_pressed(*k))
+        }) {
+            self.keyboard = true;
+        }
         // Escape closes the innermost open mode: a pending deletion is cancelled before the
         // page itself is left (renaming and creating handle Escape in their own fields).
         if self.renaming.is_none()
@@ -139,7 +155,7 @@ impl SessionsPage {
         );
         let label = s.name.clone();
         card.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-        let painter = ui.painter_at(rect.expand(3.0));
+        let painter = ui.painter_at(rect.expand(6.0));
         let radius = CornerRadius::same(theme::CARD_RADIUS);
         // Hover: the fill fades and the card lifts on a soft shadow ([`crate::motion`]).
         let lift = crate::motion::toggle(
@@ -166,8 +182,9 @@ impl SessionsPage {
             radius,
             crate::theme::lerp_color(p.card, p.hover, lift),
         );
+        // One outline: the session's colour for the current session, the plain border otherwise.
         let border = if s.active {
-            Stroke::new(2.0, color)
+            Stroke::new(1.5, color)
         } else {
             Stroke::new(1.0, p.border)
         };
@@ -177,25 +194,14 @@ impl SessionsPage {
             card.request_focus();
             card.scroll_to_me(None);
         }
-        if card.has_focus() {
+        if self.keyboard && card.has_focus() {
             painter.rect_stroke(
-                rect.expand(2.0),
-                radius,
+                rect.expand(3.0),
+                CornerRadius::same(theme::CARD_RADIUS + 3),
                 Stroke::new(2.0, p.accent),
                 egui::StrokeKind::Outside,
             );
         }
-        // The colour band along the top.
-        painter.rect_filled(
-            egui::Rect::from_min_size(rect.min, Vec2::new(rect.width(), 6.0)),
-            CornerRadius {
-                nw: theme::CARD_RADIUS,
-                ne: theme::CARD_RADIUS,
-                sw: 0,
-                se: 0,
-            },
-            color,
-        );
         if card.clicked() && !editing && !confirming {
             state.send(wb(W::SwitchWorkSession(s.id)));
         }
@@ -346,7 +352,7 @@ impl SessionsPage {
             let r = ui.interact(rect, ui.scope_id().with("new_session_card"), Sense::click());
             let label = t("Sessions_New");
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-            let painter = ui.painter_at(rect.expand(3.0));
+            let painter = ui.painter_at(rect.expand(6.0));
             painter.rect_filled(
                 rect,
                 radius,
@@ -358,7 +364,7 @@ impl SessionsPage {
                 Stroke::new(1.0, p.border),
                 egui::StrokeKind::Inside,
             );
-            if r.has_focus() {
+            if self.keyboard && r.has_focus() {
                 painter.rect_stroke(
                     rect.expand(2.0),
                     radius,

@@ -268,10 +268,15 @@ Copies tables from one connection to another, of the same engine or a different 
   dialog with the connection they were dropped on as the target (and the schema, when dropped on
   a schema); a saved connection that is not open is connected first. Read-only connections and
   the tables' own connection take no drop. A table that would be copied into itself (the
-  target reaches the source's database, through the same connection or another one with the
-  same engine, host, port, database, service or file, and names the same table in the same
-  schema, matched by the target engine's identifier rules; with no schema typed, the target
-  connection's default schema when it sets one, otherwise the source's) disables Run with the reason ("… would be copied into itself: choose another
+  target may reach the source's database, through the same connection or another one of the
+  same engine whose host, port, database, service, alias, data source name, connection string
+  or file (compared made absolute, `.` and `..` resolved, without case) cannot be told apart: a
+  value set on one side only, or an endpoint spelled another way, counts as possibly the same;
+  on MySQL and MariaDB the database is a schema of one server and is not compared; an
+  in-memory database private to its connection is never shared, a shared-cache one is. It
+  names the same table in the same schema, matched by the target engine's identifier rules;
+  with no schema typed, the target connection's default schema option, else MySQL's default
+  database or Oracle's user, otherwise the source's) disables Run with the reason ("… would be copied into itself: choose another
   connection, schema or table name."), and the copy refuses it too (`GGS-TRF-0038`), so Empty
   first or Drop and create never empty the table being read.
 

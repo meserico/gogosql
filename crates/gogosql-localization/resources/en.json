@@ -2038,6 +2038,7 @@
   "Tools_FailedText": "{0}: {1}",
   "Tools_NoProgram": "No program is set for this tool.",
   "Tools_SpawnFailed": "{0} could not be started.",
+  "Tools_WaitFailed": "{0} started, but waiting for it failed: it was stopped.",
   "Tools_TimedOut": "{0} was stopped after {1} s.",
   "Tools_Finished": "Tool finished",
   "Tools_FinishedText": "{0}: {1}",

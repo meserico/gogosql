@@ -685,30 +685,29 @@ impl<'a> ConstraintGuard<'a> {
 /// database ([`gogosql_abstractions::ConnectionDescriptor::may_share_database`]: the same
 /// profile, or two profiles with the same endpoint) and the target names the source table under
 /// the target dialect's identifier rules. An unqualified target lands in the target
-/// connection's default schema when its profile sets one, and is otherwise taken to be the
-/// source's (refusing rather than guessing). The one rule of every copy path ([`copy_table`]
+/// connection's default schema when its profile says
+/// ([`gogosql_abstractions::ConnectionDescriptor::default_schema`]: the option, MySQL's
+/// database, Oracle's user), and is otherwise taken to be the source's (refusing rather than
+/// guessing). The one rule of every copy path ([`copy_table`]
 /// refuses it; the dialog disables Run with the reason): emptying, dropping or appending to the
 /// table being read loses or loops its rows.
 pub fn copies_into_source(source: &Session, target: &Session, map: &TableMap) -> bool {
-    let target_descriptor = target.descriptor();
-    if !source.descriptor().may_share_database(target_descriptor) {
+    let (source_descriptor, target_descriptor) = (source.descriptor(), target.descriptor());
+    let per_connection = source
+        .provider()
+        .database_is_per_connection(source_descriptor)
+        || target
+            .provider()
+            .database_is_per_connection(target_descriptor);
+    if !source_descriptor.may_share_database(target_descriptor, per_connection) {
         return false;
     }
-    map.names_source(
-        target.dialect().identifier_rules(),
-        session_default_schema(target_descriptor).as_deref(),
-    )
-}
-
-/// The schema an unqualified name falls into on a connection whose profile sets one. SQL
-/// Server's option names the default database instead, so it gives no schema.
-fn session_default_schema(d: &gogosql_abstractions::ConnectionDescriptor) -> Option<String> {
-    if d.provider_id.as_str().eq_ignore_ascii_case("sqlserver") {
-        return None;
-    }
-    let schema = d.parameter(gogosql_abstractions::connection_options::DEFAULT_SCHEMA, "");
-    let schema = schema.trim();
-    (!schema.is_empty()).then(|| schema.to_string())
+    let rules = target.dialect().identifier_rules();
+    // The profile spells its default schema as the engine reads it unquoted: fold it.
+    let default_schema = target_descriptor
+        .default_schema()
+        .map(|schema| rules.stored(&schema));
+    map.names_source(rules, default_schema.as_deref())
 }
 
 impl TableMap {
@@ -1096,6 +1095,18 @@ mod tests {
         map.target_name = "Orders".into();
         assert!(!map.names_source(R::FOLD_LOWER, Some("archive")));
         assert!(map.names_source(R::FOLD_LOWER, Some("public")));
+        // MySQL, two profiles of one server: the typed database is the real target, else the
+        // profile's default one.
+        map.source_definition.schema_name = Some("shop".into());
+        map.target_schema = Some("shop".into());
+        assert!(map.names_source(R::EXACT, Some("crm")));
+        map.target_schema = None;
+        assert!(!map.names_source(R::EXACT, Some("crm")));
+        // Oracle: an unqualified target lands in the profile user's schema, folded.
+        map.source_definition.schema_name = Some("SCOTT".into());
+        let scott = R::FOLD_UPPER.stored("scott");
+        assert!(map.names_source(R::FOLD_UPPER, Some(&scott)));
+        assert!(!map.names_source(R::FOLD_UPPER, Some(&R::FOLD_UPPER.stored("hr"))));
     }
 
     #[test]

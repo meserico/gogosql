@@ -2038,6 +2038,7 @@
   "Tools_FailedText": "{0} : {1}",
   "Tools_NoProgram": "Aucun programme n'est défini pour cet outil.",
   "Tools_SpawnFailed": "Impossible de démarrer {0}.",
+  "Tools_WaitFailed": "{0} a démarré, mais son attente a échoué : il a été arrêté.",
   "Tools_TimedOut": "{0} a été arrêté après {1} s.",
   "Tools_Finished": "Outil terminé",
   "Tools_FinishedText": "{0} : {1}",

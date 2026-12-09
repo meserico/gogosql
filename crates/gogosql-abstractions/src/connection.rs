@@ -347,46 +347,71 @@ impl ConnectionDescriptor {
     }
 
     /// Whether two connections may reach the same database: the same profile, or the same
-    /// engine with matching endpoint parameters (host, port, database, service, file, data
-    /// source name, connection string). Conservative: a parameter set on one side only matches
-    /// anything, since the engine fills it with its default; a private in-memory database is
-    /// never shared between two profiles.
-    pub fn may_share_database(&self, other: &Self) -> bool {
+    /// engine with endpoints that cannot be told apart. Conservative: only a parameter set on
+    /// both sides with different values proves two databases different; one set on a single
+    /// side, or two profiles spelling the endpoint differently (a TNS alias against host and
+    /// service, a data source name against a connection string), may still meet. On MySQL and
+    /// MariaDB the database is only the default schema of one server, so it is not compared
+    /// (see [`ConnectionDescriptor::default_schema`]). A database private to its connection
+    /// (`per_connection`, as the provider says) is never shared between two profiles.
+    pub fn may_share_database(&self, other: &Self, per_connection: bool) -> bool {
         if self.id == other.id {
             return true;
         }
-        if !self
-            .provider_id
-            .as_str()
-            .eq_ignore_ascii_case(other.provider_id.as_str())
-            || self.is_private_memory()
-            || other.is_private_memory()
+        if per_connection
+            || !self
+                .provider_id
+                .as_str()
+                .eq_ignore_ascii_case(other.provider_id.as_str())
         {
             return false;
         }
-        let mut any = false;
-        for key in ENDPOINT_PARAMETERS {
-            let (a, b) = (self.parameter(key, ""), other.parameter(key, ""));
-            let (a, b) = (a.trim(), b.trim());
-            if a.is_empty() || b.is_empty() {
-                continue;
-            }
-            any = true;
-            let same = match *key {
-                "Host" => normal_host(a) == normal_host(b),
-                "DataSource" => normal_path(a) == normal_path(b),
-                _ => a.eq_ignore_ascii_case(b),
-            };
-            if !same {
-                return false;
-            }
-        }
-        any
+        let database_is_schema = self.database_is_schema();
+        ENDPOINT_PARAMETERS
+            .iter()
+            .filter(|key| !(database_is_schema && **key == "Database"))
+            .all(|key| {
+                let (a, b) = (self.parameter(key, ""), other.parameter(key, ""));
+                let (a, b) = (a.trim(), b.trim());
+                a.is_empty()
+                    || b.is_empty()
+                    || match *key {
+                        "Host" => normal_host(a) == normal_host(b),
+                        "DataSource" => normal_path(a) == normal_path(b),
+                        _ => a.eq_ignore_ascii_case(b),
+                    }
+            })
     }
 
-    fn is_private_memory(&self) -> bool {
-        self.parameter("Mode", "").eq_ignore_ascii_case("memory")
-            || self.parameter("DataSource", "").contains(":memory:")
+    /// Whether the engine's `Database` parameter names only a default schema of one server
+    /// (MySQL and MariaDB), not a database of its own.
+    fn database_is_schema(&self) -> bool {
+        self.provider_id.as_str().eq_ignore_ascii_case("mysql")
+    }
+
+    /// The schema an unqualified name falls into on this connection, as the profile spells it
+    /// (unfolded), when the profile says: the session's default schema option; else, on MySQL
+    /// and MariaDB, the default database; on Oracle, the user's own schema. SQL Server's option
+    /// names the default database, so it gives none there.
+    pub fn default_schema(&self) -> Option<String> {
+        let provider = self.provider_id.as_str();
+        if provider.eq_ignore_ascii_case("sqlserver") {
+            return None;
+        }
+        let set = |key: &str| {
+            let value = self.parameter(key, "");
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_string())
+        };
+        set(crate::connection_options::DEFAULT_SCHEMA).or_else(|| {
+            if self.database_is_schema() {
+                set("Database")
+            } else if provider.eq_ignore_ascii_case("oracle") {
+                set("Username")
+            } else {
+                None
+            }
+        })
     }
 }
 
@@ -412,12 +437,24 @@ fn normal_host(host: &str) -> String {
 }
 
 /// A file path compared lexically (no file system access: this runs on the interface thread):
-/// `.` parts and repeated separators dropped.
-fn normal_path(path: &str) -> std::path::PathBuf {
-    std::path::Path::new(path)
-        .components()
-        .filter(|c| !matches!(c, std::path::Component::CurDir))
-        .collect()
+/// made absolute against the working directory, `.` and `..` parts resolved, repeated
+/// separators dropped, and compared without case (a case-insensitive file system may hold the
+/// same file under both spellings: refusing beats guessing).
+fn normal_path(path: &str) -> String {
+    use std::path::{Component, Path, PathBuf};
+    let path = Path::new(path);
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out.to_string_lossy().to_lowercase()
 }
 
 /// The editor a connection parameter is rendered with.
@@ -728,7 +765,10 @@ mod endpoint_tests {
     #[test]
     fn two_profiles_of_one_database_are_recognised() {
         let a = descriptor("postgresql", &[("Host", "localhost"), ("Database", "shop")]);
-        assert!(a.may_share_database(&a.clone()));
+        assert!(
+            a.may_share_database(&a.clone(), true),
+            "one profile is one database"
+        );
         let b = descriptor(
             "postgresql",
             &[
@@ -737,18 +777,67 @@ mod endpoint_tests {
                 ("Database", "shop"),
             ],
         );
-        assert!(a.may_share_database(&b));
+        assert!(a.may_share_database(&b, false));
         let other_db = descriptor("postgresql", &[("Host", "localhost"), ("Database", "crm")]);
-        assert!(!a.may_share_database(&other_db));
+        assert!(!a.may_share_database(&other_db, false));
         let other_engine = descriptor("mysql", &[("Host", "localhost"), ("Database", "shop")]);
-        assert!(!a.may_share_database(&other_engine));
-        let f1 = descriptor("sqlite", &[("DataSource", "/data/./a.db")]);
-        let f2 = descriptor("sqlite", &[("DataSource", "/data/a.db")]);
-        assert!(f1.may_share_database(&f2));
-        let m1 = descriptor("sqlite", &[("DataSource", ":memory:")]);
-        let m2 = descriptor("sqlite", &[("DataSource", ":memory:")]);
-        assert!(!m1.may_share_database(&m2));
-        // Nothing to compare: not taken for the same database.
-        assert!(!descriptor("odbc", &[]).may_share_database(&descriptor("odbc", &[])));
+        assert!(!a.may_share_database(&other_engine, false));
+        // A database private to its connection is never shared between two profiles.
+        assert!(!a.may_share_database(&b, true));
+    }
+
+    #[test]
+    fn a_mysql_database_is_a_schema_of_one_server() {
+        let shop = descriptor("mysql", &[("Host", "db"), ("Database", "shop")]);
+        let crm = descriptor("mysql", &[("Host", "db"), ("Database", "crm")]);
+        assert!(shop.may_share_database(&crm, false));
+        assert_eq!(crm.default_schema().as_deref(), Some("crm"));
+        let other_server = descriptor("mysql", &[("Host", "db2"), ("Database", "shop")]);
+        assert!(!shop.may_share_database(&other_server, false));
+        // SQL Server databases are separate, and its option names no schema.
+        let s1 = descriptor("sqlserver", &[("Host", "db"), ("Database", "shop")]);
+        let s2 = descriptor("sqlserver", &[("Host", "db"), ("Database", "crm")]);
+        assert!(!s1.may_share_database(&s2, false));
+        assert_eq!(s1.default_schema(), None);
+    }
+
+    #[test]
+    fn oracle_unqualified_names_land_in_the_users_schema() {
+        let scott = descriptor("oracle", &[("Username", "scott")]);
+        assert_eq!(scott.default_schema().as_deref(), Some("scott"));
+        let set = descriptor(
+            "oracle",
+            &[
+                ("Username", "scott"),
+                (crate::connection_options::DEFAULT_SCHEMA, "hr"),
+            ],
+        );
+        assert_eq!(set.default_schema().as_deref(), Some("hr"));
+        assert_eq!(descriptor("postgresql", &[]).default_schema(), None);
+    }
+
+    #[test]
+    fn endpoints_spelled_differently_may_meet() {
+        let tns = descriptor("oracle", &[("TnsAlias", "PROD")]);
+        let direct = descriptor("oracle", &[("Host", "db"), ("ServiceName", "PROD")]);
+        assert!(tns.may_share_database(&direct, false));
+        let other_service = descriptor("oracle", &[("Host", "db"), ("ServiceName", "TEST")]);
+        assert!(!direct.may_share_database(&other_service, false));
+        let dsn = descriptor("odbc", &[("Dsn", "Shop")]);
+        let string = descriptor("odbc", &[("ConnectionString", "DSN=Shop;UID=x")]);
+        assert!(dsn.may_share_database(&string, false));
+        assert!(descriptor("odbc", &[]).may_share_database(&descriptor("odbc", &[]), false));
+        // Paths are compared made absolute, `.` and `..` resolved, without case.
+        let cwd = std::env::current_dir().unwrap();
+        let absolute = cwd.join("data").join("A.db");
+        let f1 = descriptor("sqlite", &[("DataSource", "./data/sub/../a.db")]);
+        let f2 = descriptor("sqlite", &[("DataSource", &absolute.to_string_lossy())]);
+        assert!(f1.may_share_database(&f2, false));
+        let f3 = descriptor("sqlite", &[("DataSource", "./data/b.db")]);
+        assert!(!f1.may_share_database(&f3, false));
+        // A shared-cache in-memory database is one per process.
+        let m1 = descriptor("sqlite", &[("DataSource", "file::memory:?cache=shared")]);
+        let m2 = descriptor("sqlite", &[("DataSource", "file::memory:?cache=shared")]);
+        assert!(m1.may_share_database(&m2, false));
     }
 }
