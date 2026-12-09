@@ -104,7 +104,9 @@ claude mcp add --transport http gogosql http://127.0.0.1:7431/mcp \
 ```
 
 Here the tools use the connections **open in the app**, and every statement that writes waits
-for you to click **Run it** in an approval window; it is refused after five minutes. Only one
+for you to click **Run it** in an approval window; it is refused after five minutes, and the
+window closes by itself as soon as the call stops (its time limit passed or the client
+disconnected). Only one
 approval window is shown at a time, the oldest request first; when several wait it says
 "Request 1 of N", and the next appears once this one is answered.
 
@@ -128,7 +130,9 @@ its target, and refused when:
   `\\.\…`), or it cannot be resolved.
 
 The user approves the access first: the window starts with "Read <path>" or "Write <path>" (the
-resolved path, and whether an existing file is replaced). The activity log records the path.
+resolved path, and whether an existing file is replaced). Once approved, the path is checked
+again just before the tool touches it; if it became a link or now resolves elsewhere, the call
+is refused ("the file changed after it was approved"). The activity log records the path.
 
 ### Time limits
 

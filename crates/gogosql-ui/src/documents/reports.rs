@@ -557,7 +557,13 @@ impl ReportsDocument {
                 self.asked = Some((report, sql, rows));
                 return;
             }
-            crate::workspace::safety::Verdict::Refused => return,
+            crate::workspace::safety::Verdict::Refused => {
+                // Nothing of the earlier run stays under the new choice; the page says why.
+                self.stop();
+                self.error = Some(t("Reports_Refused").to_string());
+                self.selected = Some(report);
+                return;
+            }
         }
         self.asked = None;
         self.stop();

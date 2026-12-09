@@ -55,6 +55,10 @@ impl PrerequisitesDialog {
     }
 
     fn check(&mut self, state: &AppState) {
+        // A check still running is stopped first: only the newest one holds the session.
+        if let Some(previous) = self.checking.take() {
+            previous.cancel();
+        }
         let session = self.session.clone();
         let prerequisites = self.prerequisites.clone();
         let descriptor = BackgroundTaskDescriptor::new("Prereq_Checking")

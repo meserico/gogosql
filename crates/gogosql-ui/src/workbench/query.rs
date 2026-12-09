@@ -58,19 +58,120 @@ pub fn review(
     runs: &[UserRun],
     document: crate::documents::DocumentId,
 ) -> crate::workspace::safety::Verdict {
-    let runs: Vec<(&Arc<Session>, &[StatementInfo])> = runs
-        .iter()
-        .map(|r| (&r.session, r.statements.as_slice()))
-        .collect();
     crate::workspace::safety::review(
         state,
-        &runs,
+        &pairs(runs),
         ExecuteScope::Script,
         AppCommand::ExecuteForced {
             document,
             scope: ExecuteScope::Script,
         },
     )
+}
+
+/// Why a page's timer stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// The user pressed Pause.
+    User,
+    /// A run waits for the user's confirmation; accepting it starts the timer again.
+    Confirming,
+    /// A connection's safety rules refused the run.
+    Refused,
+}
+
+/// **State** (GoF): the timer of a page that runs the user's SQL on its own (a monitor, a
+/// dashboard), and the one place its runs meet the safety rules. A run that asks or is refused
+/// holds the timer, so no tick asks again; accepting the confirmation starts it again, and the
+/// run accepted is let through on the following ticks without asking, as long as it is the same
+/// run (same connections, same statements), until the timer is paused or its interval changes.
+/// A refusal is never lifted.
+#[derive(Debug, Default)]
+pub struct AutoRefresh {
+    hold: Option<Hold>,
+    /// The run the user accepted for this start of the timer ([`crate::workspace::safety::approval_key`]).
+    approved: Option<u64>,
+}
+
+impl AutoRefresh {
+    /// Whether ticks run.
+    pub fn is_running(&self) -> bool {
+        self.hold.is_none()
+    }
+
+    pub fn hold(&self) -> Option<Hold> {
+        self.hold
+    }
+
+    /// Pause / Resume: resuming starts the timer again, so it asks again once.
+    pub fn toggle(&mut self) {
+        self.hold = if self.hold.is_some() {
+            None
+        } else {
+            Some(Hold::User)
+        };
+        self.approved = None;
+    }
+
+    /// The interval changed: a new start of the timer, asked about again.
+    pub fn restart(&mut self) {
+        self.approved = None;
+    }
+
+    /// Reviews `runs` (see [`review`]); `tick` is a run the timer started.
+    pub fn review(
+        &mut self,
+        state: &mut AppState,
+        runs: &[UserRun],
+        document: crate::documents::DocumentId,
+        tick: bool,
+    ) -> crate::workspace::safety::Verdict {
+        use crate::workspace::safety::{self, Verdict};
+        let key = safety::approval_key(&pairs(runs), ExecuteScope::Script);
+        if tick && self.approved == Some(key) {
+            safety::approve_next_run(&state.ctx, key);
+        }
+        let verdict = review(state, runs, document);
+        match verdict {
+            Verdict::Run => {
+                if self.hold == Some(Hold::Confirming) {
+                    // The confirmation was accepted: the timer runs again, this run with it.
+                    self.hold = None;
+                    self.approved = Some(key);
+                }
+            }
+            // A timer the user paused stays paused: only the timer's own stop is lifted.
+            Verdict::Asked if self.hold != Some(Hold::User) => self.hold = Some(Hold::Confirming),
+            Verdict::Refused if self.hold != Some(Hold::User) => {
+                self.hold = Some(Hold::Refused);
+                self.approved = None;
+            }
+            Verdict::Asked | Verdict::Refused => {}
+        }
+        verdict
+    }
+
+    /// "Auto refresh paused: …" with Resume, when the safety rules stopped the timer.
+    pub fn banner(&mut self, ui: &mut egui::Ui) {
+        let key = match self.hold {
+            Some(Hold::Confirming) => "AutoRefresh_PausedConfirm",
+            Some(Hold::Refused) => "AutoRefresh_PausedRefused",
+            _ => return,
+        };
+        let p = crate::theme::Palette::of(ui.ctx());
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(crate::i18n::t(key)).color(p.warning));
+            if ui.button(crate::i18n::t("Dashboard_Resume")).clicked() {
+                self.toggle();
+            }
+        });
+    }
+}
+
+fn pairs(runs: &[UserRun]) -> Vec<(&Arc<Session>, &[StatementInfo])> {
+    runs.iter()
+        .map(|r| (&r.session, r.statements.as_slice()))
+        .collect()
 }
 
 /// Runs `sql` (split by the session's dialect) on the task service; reads up to `max_rows`.

@@ -174,7 +174,7 @@ fn execute(
     stdin: Option<String>,
 ) -> Result<String, String> {
     if program.is_empty() {
-        return Err("No program".into());
+        return Err(tool_error("Tools_NoProgram", "GGS-EXT-0001", &[], None));
     }
     let mut command = Command::new(program);
     command
@@ -195,7 +195,9 @@ fn execute(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = command.spawn().map_err(|e| format!("{program}: {e}"))?;
+    let mut child = command
+        .spawn()
+        .map_err(|e| tool_error("Tools_SpawnFailed", "GGS-EXT-0002", &[program], Some(&e)))?;
     if let (Some(text), Some(mut input)) = (stdin, child.stdin.take()) {
         std::thread::spawn(move || {
             let _ = input.write_all(text.as_bytes());
@@ -235,13 +237,22 @@ fn execute(
             Ok(None) if started.elapsed() > TIME_LIMIT => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!(
-                    "{program}: stopped after {} s",
-                    TIME_LIMIT.as_secs()
+                return Err(tool_error(
+                    "Tools_TimedOut",
+                    "GGS-EXT-0003",
+                    &[program, &TIME_LIMIT.as_secs().to_string()],
+                    None,
                 ));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                return Err(tool_error(
+                    "Tools_SpawnFailed",
+                    "GGS-EXT-0002",
+                    &[program],
+                    Some(&e),
+                ));
+            }
         }
     };
     let deadline = Instant::now() + PIPE_GRACE;
@@ -262,6 +273,23 @@ fn execute(
             if err.trim().is_empty() { out } else { err }
         ))
     }
+}
+
+/// A failure to run an external tool: coded, localized, the system's own words as the detail.
+fn tool_error(
+    key: &str,
+    code: &str,
+    args: &[&str],
+    technical: Option<&dyn std::fmt::Display>,
+) -> String {
+    let mut detail = gogosql_abstractions::ErrorDetail::new(key).code(code);
+    for a in args {
+        detail = detail.arg(a);
+    }
+    if let Some(t) = technical {
+        detail = detail.technical(t.to_string());
+    }
+    crate::results::file_io::error_text(&gogosql_abstractions::GgsError::detailed(detail))
 }
 
 /// Minimal CSV reading (quotes, doubled quotes, commas, semicolons or tabs) for grid output.
@@ -740,6 +768,17 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("powershell"), "{lines:?}");
         assert!(merged_tools(&current, &current).is_none());
+    }
+
+    #[test]
+    fn tool_failures_carry_a_code() {
+        assert!(
+            execute("", &[], "", None)
+                .unwrap_err()
+                .contains("GGS-EXT-0001")
+        );
+        let missing = execute("gogosql-no-such-program-xyz", &[], "", None).unwrap_err();
+        assert!(missing.contains("GGS-EXT-0002"), "{missing}");
     }
 
     #[test]

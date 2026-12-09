@@ -72,6 +72,8 @@ struct Shared {
     cancel: gogosql_abstractions::CancellationToken,
     /// The history's "Don't keep statements with passwords" preference, for the log.
     skip_secrets: AtomicBool,
+    /// Bumped on every new log line: the preferences rebuild their lines only then.
+    log_revision: AtomicU64,
 }
 
 struct Running {
@@ -301,6 +303,16 @@ pub fn status() -> Option<Result<String, String>> {
     })
 }
 
+/// A number that changes whenever the activity log does (and with each server start).
+pub fn log_revision() -> (usize, u64) {
+    SERVER.lock().as_ref().map_or((0, 0), |r| {
+        (
+            Arc::as_ptr(&r.shared) as usize,
+            r.shared.log_revision.load(Ordering::SeqCst),
+        )
+    })
+}
+
 /// How many lines the activity log holds.
 pub fn log_len() -> usize {
     SERVER
@@ -414,6 +426,7 @@ fn start(
         library,
         cancel: gogosql_abstractions::CancellationToken::new(),
         skip_secrets: AtomicBool::new(true),
+        log_revision: AtomicU64::new(0),
     });
     let stop = Arc::new(AtomicBool::new(false));
     let host = if bind.1 { "0.0.0.0" } else { "127.0.0.1" };
@@ -691,6 +704,7 @@ fn record(shared: &Shared, peer: &str, tool: &str, detail: &str, outcome: &str) 
     while log.len() > LOG_LIMIT {
         log.pop_front();
     }
+    shared.log_revision.fetch_add(1, Ordering::SeqCst);
     shared.ctx.request_repaint();
 }
 
@@ -707,7 +721,11 @@ impl super::mcp_tools::McpHost for Shared {
             .map(|s| super::mcp_tools::session_json(s))
             .collect()
     }
-    fn session(&self, key: &str) -> Result<Arc<Session>, String> {
+    fn session(
+        &self,
+        key: &str,
+        _cancel: &gogosql_abstractions::CancellationToken,
+    ) -> Result<Arc<Session>, String> {
         let settings = self.settings();
         let sessions = self.sessions.lock();
         let allowed: Vec<&Arc<Session>> = sessions
@@ -725,19 +743,13 @@ impl super::mcp_tools::McpHost for Shared {
             .map(|s| (*s).clone())
             .ok_or_else(|| format!("No open connection '{key}'. Call list_connections."))
     }
-    fn approve(&self, connection: &str, sql: &str) -> bool {
-        let (tx, rx) = channel();
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        self.approvals.lock().push(Approval {
-            id,
-            connection: connection.to_string(),
-            sql: sql.to_string(),
-            reply: tx,
-        });
-        self.ctx.request_repaint();
-        let approved = rx.recv_timeout(APPROVAL_TIMEOUT).unwrap_or(false);
-        self.approvals.lock().retain(|a| a.id != id);
-        approved
+    fn approve(
+        &self,
+        connection: &str,
+        sql: &str,
+        cancel: &gogosql_abstractions::CancellationToken,
+    ) -> bool {
+        wait_for_approval(self, connection, sql, cancel, APPROVAL_TIMEOUT)
     }
     fn record(&self, peer: &str, tool: &str, detail: &str, outcome: &str) {
         record(self, peer, tool, detail, outcome);
@@ -754,6 +766,48 @@ impl super::mcp_tools::McpHost for Shared {
          anything that writes also needs the user's approval in the app."
     }
 }
+
+/// Queues an approval and waits for the user's answer, `limit` at most. The wait checks the
+/// call's token every [`APPROVAL_POLL`]: once the call is stopped (its deadline, the client gone,
+/// the server stopped) the question leaves the screen and counts as refused.
+fn wait_for_approval(
+    shared: &Shared,
+    connection: &str,
+    sql: &str,
+    cancel: &gogosql_abstractions::CancellationToken,
+    limit: Duration,
+) -> bool {
+    let (tx, rx) = channel();
+    let id = shared.next_id.fetch_add(1, Ordering::SeqCst);
+    shared.approvals.lock().push(Approval {
+        id,
+        connection: connection.to_string(),
+        sql: sql.to_string(),
+        reply: tx,
+    });
+    shared.ctx.request_repaint();
+    let end = std::time::Instant::now() + limit;
+    let approved = loop {
+        if cancel.is_cancelled() {
+            break false;
+        }
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break false;
+        }
+        match rx.recv_timeout(left.min(APPROVAL_POLL)) {
+            Ok(answer) => break answer,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break false,
+        }
+    };
+    shared.approvals.lock().retain(|a| a.id != id);
+    shared.ctx.request_repaint();
+    approved
+}
+
+/// How often a waiting approval looks at its call's token.
+const APPROVAL_POLL: Duration = Duration::from_millis(200);
 
 /// The writes waiting for approval: one window, in front of everything, showing the oldest
 /// request with "1 of N". Only one is ever on screen, so the user always approves the request
@@ -872,6 +926,43 @@ mod tests {
         let mut answer = String::new();
         let _ = s.read_to_string(&mut answer);
         answer
+    }
+
+    #[test]
+    fn a_stopped_call_withdraws_its_approval() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = gogosql_core::AppPaths::with_user_data_dir(dir.path());
+        let running = start(
+            &egui::Context::default(),
+            McpSettings {
+                port: 0,
+                ..McpSettings::default()
+            },
+            (
+                "t".into(),
+                crate::stores::Stores::open(&paths, gogosql_providers::registry()).library(),
+            ),
+        );
+        let shared = running.shared.clone();
+        let cancel = gogosql_abstractions::CancellationToken::new();
+        let waiter = {
+            let (shared, cancel) = (shared.clone(), cancel.clone());
+            std::thread::spawn(move || {
+                wait_for_approval(&shared, "c", "DELETE", &cancel, Duration::from_secs(60))
+            })
+        };
+        let started = std::time::Instant::now();
+        while shared.approvals.lock().is_empty() && started.elapsed().as_secs() < 5 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(shared.approvals.lock().len(), 1);
+        cancel.cancel();
+        assert!(!waiter.join().unwrap(), "a stopped call is refused");
+        assert!(
+            shared.approvals.lock().is_empty(),
+            "the question left the screen"
+        );
+        running.shut_down();
     }
 
     #[test]

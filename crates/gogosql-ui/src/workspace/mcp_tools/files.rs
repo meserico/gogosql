@@ -105,6 +105,25 @@ impl FileRequest {
         Ok(Self { path, access })
     }
 
+    /// Checks the path again, right before the tool touches it: the approval may have taken
+    /// minutes, during which the file or a folder on its way could have become a link or moved
+    /// into a protected place. Refused unless it still resolves to the place approved.
+    pub fn recheck(&self) -> Result<(), String> {
+        self.recheck_with(&LocalGuard::current())
+    }
+
+    fn recheck_with(&self, guard: &LocalGuard) -> Result<(), String> {
+        if self.access.on_server() {
+            return Ok(());
+        }
+        let raw = self.path.to_str().ok_or(CHANGED)?;
+        match guard.resolve(raw, self.access) {
+            Ok(now) if now == self.path => Ok(()),
+            Ok(_) => Err(CHANGED.into()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// What the approval window shows: the verb, the path, whether a local file is replaced,
     /// then the tool's own detail (the SQL, the command, the target table).
     pub fn approval_text(&self, detail: &str) -> String {
@@ -127,6 +146,7 @@ fn is_drive_path(raw: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
 }
 
+const CHANGED: &str = "Refused: the file changed after it was approved.";
 const HIDDEN: &str = "Refused: hidden files and hidden folders of the home folder are off limits.";
 const PROTECTED: &str =
     "Refused: the application's own folders and the system configuration folders are off limits.";
@@ -366,6 +386,22 @@ mod tests {
         assert!(!ok("C:\\backups\\..\\rows.csv", FileAccess::ServerWrite));
         let folder = dir.path().join("export").display().to_string();
         assert!(FileRequest::check_with(&folder, FileAccess::Write, &[""], &g).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_turned_into_a_link_after_the_check_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        let g = guard(&home, &dir.path().join("data"));
+        let out = dir.path().join("out.csv");
+        let r =
+            FileRequest::check_with(&out.display().to_string(), FileAccess::Write, &["csv"], &g)
+                .unwrap();
+        assert!(r.recheck_with(&g).is_ok());
+        std::os::unix::fs::symlink(home.join(".ssh").join("k.csv"), &out).unwrap();
+        assert!(r.recheck_with(&g).is_err());
     }
 
     #[test]

@@ -186,10 +186,15 @@ pub fn extract_sql(answer: &str) -> Option<String> {
     let mut rest = answer;
     while let Some(open) = rest.find("```") {
         let after = &rest[open + 3..];
-        let line_end = after.find('\n')?;
+        // An unterminated fence ends the search; a block found before it still counts.
+        let Some(line_end) = after.find('\n') else {
+            break;
+        };
         let tag = after[..line_end].trim();
         let body = &after[line_end + 1..];
-        let end = body.find("```")?;
+        let Some(end) = body.find("```") else {
+            break;
+        };
         let sql = body[..end].trim();
         if !sql.is_empty() {
             if tag.to_ascii_lowercase().contains("sql") {
@@ -221,6 +226,15 @@ mod tests {
         assert_eq!(
             super::extract_sql("```text\nnote\n```\n```SQL\nSELECT 3\n```").as_deref(),
             Some("SELECT 3")
+        );
+        // A later fence left open does not lose the block before it.
+        assert_eq!(
+            super::extract_sql("```text\nnote\n```\nthen ```").as_deref(),
+            Some("note")
+        );
+        assert_eq!(
+            super::extract_sql("```sql\nSELECT 4\n```\n```sql\nSELECT").as_deref(),
+            Some("SELECT 4")
         );
     }
 }

@@ -40,14 +40,17 @@ pub trait McpHost: Send + Sync {
     fn settings(&self) -> McpSettings;
     /// The connections offered by `list_connections`, already filtered by the allow-list.
     fn connections(&self) -> Vec<Json>;
-    /// The session for a connection id or name, opening it if the transport does that.
-    fn session(&self, key: &str) -> Result<Arc<Session>, String>;
+    /// The session for a connection id or name, opening it if the transport does that; an
+    /// opening stops with `cancel` (the call's deadline).
+    fn session(&self, key: &str, cancel: &CancellationToken) -> Result<Arc<Session>, String>;
     /// Closes a connection the transport opened; the app leaves its own connections alone.
     fn disconnect(&self, _key: &str) -> Result<(), String> {
         Err("Connections open in the GoGoSql window are closed there.".into())
     }
-    /// Asks the user to approve something that is not a read; `false` refuses it.
-    fn approve(&self, connection: &str, sql: &str) -> bool;
+    /// Asks the user to approve something that is not a read; `false` refuses it. The question
+    /// is withdrawn (and refused) as soon as `cancel` is: the call's deadline passed or its
+    /// client went away.
+    fn approve(&self, connection: &str, sql: &str, cancel: &CancellationToken) -> bool;
     /// One line of the activity log.
     fn record(&self, peer: &str, tool: &str, detail: &str, outcome: &str);
     /// Whether statements carrying a password are kept out of the activity log (the
@@ -708,7 +711,7 @@ impl Ctx<'_> {
         }
     }
     pub fn session(&self, key: &str) -> Result<Arc<Session>, String> {
-        self.host.session(&self.arg(key))
+        self.host.session(&self.arg(key), self.cancel())
     }
     /// The filter every tool that returns connection-scoped data from the library (history,
     /// bookmarks, work sessions) goes through: the allow-list of the settings in force
@@ -753,7 +756,7 @@ impl Ctx<'_> {
         }
         if !self
             .host
-            .approve(&crate::workspace::connection_name(d), what)
+            .approve(&crate::workspace::connection_name(d), what, self.cancel())
         {
             return Err(if d.environment == ConnectionEnvironment::Production {
                 "The user did not approve the statement on this Production connection.".into()
@@ -775,11 +778,23 @@ impl Ctx<'_> {
         if self.host.approve(
             &crate::workspace::connection_name(session.descriptor()),
             &file.approval_text(detail),
+            self.cancel(),
         ) {
-            Ok(())
+            file.recheck()
         } else {
             Err("The user did not approve the file access.".into())
         }
+    }
+    /// [`Ctx::approve_write`] for a write that also touches a file: the file is checked again
+    /// once approved.
+    pub fn approve_file_write(
+        &self,
+        session: &Session,
+        file: &files::FileRequest,
+        detail: &str,
+    ) -> Result<(), String> {
+        self.approve_write(session, &file.approval_text(detail))?;
+        file.recheck()
     }
     /// Classifies, checks, approves (when it writes) and runs SQL.
     pub fn run_sql(

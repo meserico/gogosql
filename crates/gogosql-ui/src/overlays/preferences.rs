@@ -222,9 +222,15 @@ impl Overlay for Preferences {
             },
             |ui, (me, _)| {
                 pref_sections::export_import(ui, &mut me.edited, &mut me.more);
+                // Save waits for a PIN still being derived, so it is never dropped.
+                let pin_pending = me.more.pin_pending();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add(AccentButton::new(t("Common_Save")).min_width(90.0))
+                        .add(
+                            AccentButton::new(t("Common_Save"))
+                                .min_width(90.0)
+                                .enabled(!pin_pending),
+                        )
                         .clicked()
                     {
                         return Some(true);

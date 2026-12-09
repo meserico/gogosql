@@ -63,6 +63,25 @@ impl PrefView {
         }
     }
 
+    /// Installs the PIN's hash once its derivation finished.
+    pub fn poll_pin(&mut self, ext: &mut ExtendedSettings) {
+        if let Some(done) = super::file_job::take_finished(&mut self.pin_job) {
+            self.message = Some(match done {
+                Ok(Ok(hash)) => {
+                    ext.lock_pin_hash = hash;
+                    t("Settings_PinSet").to_string()
+                }
+                Ok(Err(error)) => crate::results::file_io::error_text(&error),
+                Err(lost) => lost,
+            });
+        }
+    }
+
+    /// Whether a PIN is still being derived (Save waits for it).
+    pub fn pin_pending(&self) -> bool {
+        self.pin_job.is_some()
+    }
+
     /// The pack import of the Extensions section, as if its file had just been read.
     pub fn receive_pack(&mut self, pack: super::extensions::Pack, tools: &[ExternalTool]) {
         self.extensions.receive_pack(pack, tools);
@@ -210,6 +229,7 @@ impl Section {
                 "Settings_InsertSpaces",
                 "Settings_WordWrap",
                 "Settings_AutoComplete",
+                "Settings_FlagUnknownNames",
             ],
             Self::Results => &[
                 "Settings_RowLimit",
@@ -221,6 +241,9 @@ impl Section {
             ],
             Self::Execution => &["Settings_StatementTimeout", "Settings_WarnUnbounded"],
             Self::Safety => &[
+                "Safety_ConfirmNever",
+                "Safety_ConfirmWrites",
+                "Safety_ConfirmAll",
                 "Settings_ConfirmGrid",
                 "Settings_AutoCommit",
                 "Settings_BlockData",
@@ -275,6 +298,8 @@ pub fn section_ui(
         _ => {}
     }
     let ext: &mut ExtendedSettings = &mut edited.ext;
+    // Picked up whatever section is shown: a PIN set just before moving on is never lost.
+    view.poll_pin(ext);
     match section {
         Section::Appearance => card(ui, None, |ui| {
             f.row(ui, t("Settings_Theme"), |ui| {
@@ -675,16 +700,6 @@ fn privacy(ui: &mut Ui, ext: &mut ExtendedSettings, view: &mut PrefView, f: &mut
                 if view.pin_job.is_some() {
                     ui.add(egui::Spinner::new());
                 }
-                if let Some(done) = super::file_job::take_finished(&mut view.pin_job) {
-                    view.message = Some(match done {
-                        Ok(Ok(hash)) => {
-                            ext.lock_pin_hash = hash;
-                            t("Settings_PinSet").to_string()
-                        }
-                        Ok(Err(error)) => crate::results::file_io::error_text(&error),
-                        Err(lost) => lost,
-                    });
-                }
                 if !ext.lock_pin_hash.is_empty() && ui.button(t("Settings_ClearPin")).clicked() {
                     ext.lock_pin_hash.clear();
                 }
@@ -1012,6 +1027,26 @@ pub fn export_import(ui: &mut Ui, edited: &mut UserSettings, view: &mut PrefView
     }
     if let Some(m) = &view.message {
         crate::widgets::hint(ui, m.clone());
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    #[test]
+    fn every_drawn_label_is_searchable() {
+        use super::Section;
+        assert!(
+            Section::Editor
+                .label_keys()
+                .contains(&"Settings_FlagUnknownNames")
+        );
+        for c in gogosql_abstractions::ConfirmStatements::ALL {
+            assert!(
+                Section::Safety.label_keys().contains(&c.key()),
+                "{}",
+                c.key()
+            );
+        }
     }
 }
 

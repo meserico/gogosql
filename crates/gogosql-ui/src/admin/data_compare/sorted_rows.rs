@@ -76,25 +76,26 @@ pub(crate) fn canonical(s: &str) -> Option<String> {
         return None;
     }
     let digits: String = int.chars().chain(frac.chars()).collect();
-    let mut exponent = exponent.checked_sub(frac.len() as i64)?;
     let digits = digits.trim_start_matches('0');
     let trimmed = digits.trim_end_matches('0');
-    exponent += (digits.len() - trimmed.len()) as i64;
     if trimmed.is_empty() {
         return Some("0".into());
     }
+    // Checked throughout: an exponent near `i64::MIN`/`MAX` is data, never a reason to panic.
+    let exponent = exponent
+        .checked_sub(i64::try_from(frac.len()).ok()?)?
+        .checked_add(i64::try_from(digits.len() - trimmed.len()).ok()?)?;
     let sign = if negative { "-" } else { "" };
-    let len = trimmed.len() as i64;
+    let len = i64::try_from(trimmed.len()).ok()?;
+    // How many digits the point moves left, when it does.
+    let left = exponent.checked_neg().filter(|n| *n > 0);
     Some(if (0..=30).contains(&exponent) {
         format!("{sign}{trimmed}{}", "0".repeat(exponent as usize))
-    } else if exponent < 0 && -exponent < len {
-        let point = (len + exponent) as usize;
+    } else if let Some(left) = left.filter(|l| *l < len) {
+        let point = (len - left) as usize;
         format!("{sign}{}.{}", &trimmed[..point], &trimmed[point..])
-    } else if exponent < 0 && -exponent - len <= 30 {
-        format!(
-            "{sign}0.{}{trimmed}",
-            "0".repeat((-exponent - len) as usize)
-        )
+    } else if let Some(zeros) = left.map(|l| l - len).filter(|z| *z <= 30) {
+        format!("{sign}0.{}{trimmed}", "0".repeat(zeros as usize))
     } else {
         format!("{sign}{trimmed}e{exponent}")
     })
@@ -471,6 +472,19 @@ mod tests {
         }
         assert_eq!(canonical("abc"), None);
         assert_eq!(canonical("1.2.3"), None);
+        // Exponents at the edge of `i64` never panic.
+        for raw in [
+            "1e-9223372036854775808",
+            "1.5e-9223372036854775807",
+            "10e9223372036854775807",
+        ] {
+            let _ = canonical(raw);
+            let _ = KeyPart::of(&Value::Text(raw.into()));
+        }
+        assert_eq!(
+            canonical("1e-9223372036854775807").as_deref(),
+            Some("1e-9223372036854775807")
+        );
     }
 
     #[test]

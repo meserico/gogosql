@@ -207,3 +207,10 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [Interface: regressions from cycles 20 and 21 (cycle 22)](2026-12-08-c22-ui-regressions.md) | 0 | 2 | 3 | Fixed |
 | [Data, transfer and plugins: regressions from cycles 20 and 21 (cycle 22)](2026-12-08-c22-backend-regressions.md) | 1 | 1 | 2 | Fixed |
 | [Transfer, plugins and localization: regressions, coverage pass (cycle 22)](2026-12-08-c22-backend-regressions-coverage.md) | 0 | 0 | 2 | Fixed |
+
+## Cycle 23 (2026-12-09)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Interface: regressions from cycle 22 (cycle 23)](2026-12-09-c23-cycle22-regressions.md) | 0 | 1 | 2 | Fixed |
+| [Interface: workspace, MCP and administration (cycle 23)](2026-12-09-c23-workspace-admin.md) | 0 | 1 | 10 | Fixed |

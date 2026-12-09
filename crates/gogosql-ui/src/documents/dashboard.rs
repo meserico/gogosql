@@ -74,6 +74,9 @@ struct VariableState {
     pending: Option<Pending<Vec<StatementResult>>>,
     options: Vec<String>,
     error: Option<String>,
+    /// The tiles naming it run once its choices are in (it was just added or edited), whether
+    /// or not the value changes: one refresh, never one on OK and another on load.
+    refresh_on_load: bool,
 }
 
 /// The SQL of a tile with its variables written in. A parameter that is not a variable is left
@@ -177,7 +180,11 @@ pub struct DashboardDocument {
     connection_label: Option<String>,
     last_refresh: Option<Instant>,
     editing: Option<(Option<usize>, TileSpec)>,
-    paused: bool,
+    /// The timer and its stops (paused, waiting for a confirmation, refused).
+    auto: query::AutoRefresh,
+    /// The first run after opening or picking a connection: it waits for the variables' choices,
+    /// so the tiles run (and the safety rules ask) once.
+    first_run: FirstRun,
     /// The tiles of the run waiting for the user's confirmation: accepting it runs these again
     /// ([`Document::execute`]), so the run let through is the one asked about.
     asked: Vec<usize>,
@@ -186,6 +193,16 @@ pub struct DashboardDocument {
     editing_variable: Option<VariableEditor>,
     /// The file being written in the background, with the spec it holds.
     saving: Option<(Pending<PathBuf>, DashboardSpec)>,
+}
+
+/// Where the first run after opening (or picking a connection) is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstRun {
+    /// The variables' choices are to be loaded.
+    Load,
+    /// They are loading; the tiles run once they are in.
+    Waiting,
+    Done,
 }
 
 impl DashboardDocument {
@@ -217,7 +234,8 @@ impl DashboardDocument {
             connection_label: None,
             last_refresh: None,
             editing: None,
-            paused: false,
+            auto: query::AutoRefresh::default(),
+            first_run: FirstRun::Load,
             asked: Vec::new(),
             variables,
             editing_variable: None,
@@ -360,13 +378,13 @@ impl DashboardDocument {
     }
 
     fn refresh(&mut self, i: usize, state: &mut AppState) {
-        self.refresh_tiles(&[i], state);
+        self.refresh_tiles(&[i], state, false);
     }
 
     /// Runs the queries of `indices` (a tile already running is left alone), once the safety
     /// rules of their connections let them: asked about together, a refusal runs none. A run
     /// that was refused or waits for the user stops the timer, so no tick asks again.
-    fn refresh_tiles(&mut self, indices: &[usize], state: &mut AppState) {
+    fn refresh_tiles(&mut self, indices: &[usize], state: &mut AppState, tick: bool) {
         let mut tiles = Vec::new();
         let mut runs = Vec::new();
         for &i in indices {
@@ -378,9 +396,8 @@ impl DashboardDocument {
         if runs.is_empty() {
             return;
         }
-        if query::review(state, &runs, self.id) != crate::workspace::safety::Verdict::Run {
+        if self.auto.review(state, &runs, self.id, tick) != crate::workspace::safety::Verdict::Run {
             self.asked = tiles.into_iter().map(|(i, _)| i).collect();
-            self.paused = true;
             return;
         }
         self.asked.clear();
@@ -469,6 +486,7 @@ impl DashboardDocument {
                 continue;
             };
             var.pending = None;
+            let refresh = std::mem::take(&mut var.refresh_on_load);
             match outcome
                 .map_err(|e| query::failure_text(&e))
                 .and_then(query::first_result_set)
@@ -493,28 +511,40 @@ impl DashboardDocument {
             {
                 spec.selected = first.clone();
                 changed.push(i);
+            } else if refresh {
+                changed.push(i);
             }
         }
         changed
     }
 
-    /// A variable's value changed: the tiles that name it run again.
-    fn variable_changed(&mut self, i: usize, state: &mut AppState) {
-        let Some(name) = self.spec.variables.get(i).map(|v| v.name.clone()) else {
+    /// Variables' values changed: the tiles that name any of them run again, as one run (one
+    /// confirmation when their connections ask).
+    fn variables_changed(&mut self, changed: &[usize], state: &mut AppState) {
+        let names: Vec<String> = changed
+            .iter()
+            .filter_map(|&i| self.spec.variables.get(i).map(|v| v.name.clone()))
+            .collect();
+        if names.is_empty() {
             return;
-        };
+        }
+        let mut tiles = Vec::new();
         for k in 0..self.spec.tiles.len() {
             let dialect = self
                 .session_for(&self.spec.tiles[k], state)
                 .ok()
                 .map(|s| s.dialect());
-            if uses_variable(&self.spec.tiles[k].sql, &name, dialect.as_deref()) {
+            if names
+                .iter()
+                .any(|name| uses_variable(&self.spec.tiles[k].sql, name, dialect.as_deref()))
+            {
                 if let Some(p) = self.tiles[k].pending.take() {
                     p.cancel();
                 }
-                self.refresh(k, state);
+                tiles.push(k);
             }
         }
+        self.refresh_tiles(&tiles, state, false);
     }
 
     /// The variables bar: one drop-down per variable, with Edit / Remove, and Add variable.
@@ -594,7 +624,7 @@ impl DashboardDocument {
             }
         });
         if let Some(i) = changed {
-            self.variable_changed(i, state);
+            self.variables_changed(&[i], state);
         }
         if let Some(i) = edit {
             let spec = self.spec.variables[i].clone();
@@ -717,7 +747,11 @@ impl DashboardDocument {
                 }
             };
             self.load_variable(i, state);
-            self.variable_changed(i, state);
+            match self.variables.get_mut(i) {
+                // Choices from a query: the tiles run once they are in.
+                Some(var) if var.pending.is_some() => var.refresh_on_load = true,
+                _ => self.variables_changed(&[i], state),
+            }
         } else if open {
             self.editing_variable = Some(VariableEditor {
                 index,
@@ -728,9 +762,9 @@ impl DashboardDocument {
         }
     }
 
-    fn refresh_all(&mut self, state: &mut AppState) {
+    fn refresh_all(&mut self, state: &mut AppState, tick: bool) {
         let all: Vec<usize> = (0..self.tiles.len()).collect();
-        self.refresh_tiles(&all, state);
+        self.refresh_tiles(&all, state, tick);
         self.last_refresh = Some(Instant::now());
     }
 
@@ -1138,18 +1172,24 @@ impl Document for DashboardDocument {
                 self.saved.connection = Some(id);
             }
         }
-        if self.last_refresh.is_none() {
+        if self.first_run == FirstRun::Load {
             self.load_variables(state);
-            self.refresh_all(state);
+            self.first_run = FirstRun::Waiting;
         }
-        for i in self.poll_variables() {
-            self.variable_changed(i, state);
+        let changed = self.poll_variables();
+        if self.first_run == FirstRun::Waiting {
+            if self.variables.iter().all(|v| v.pending.is_none()) {
+                self.first_run = FirstRun::Done;
+                self.refresh_all(state, false);
+            }
+        } else if !changed.is_empty() {
+            self.variables_changed(&changed, state);
         }
         self.poll();
-        if self.spec.refresh_seconds > 0 && !self.paused {
+        if self.spec.refresh_seconds > 0 && self.auto.is_running() {
             let every = Duration::from_secs(self.spec.refresh_seconds.max(1));
             if self.last_refresh.is_some_and(|at| at.elapsed() >= every) {
-                self.refresh_all(state);
+                self.refresh_all(state, true);
             }
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
@@ -1197,8 +1237,7 @@ impl Document for DashboardDocument {
             crate::widgets::name_combo(&named.response, t("Explorer_ConnectionPicker"));
             if let Some(s) = chosen {
                 self.use_session(s);
-                self.load_variables(state);
-                self.refresh_all(state);
+                self.first_run = FirstRun::Load;
             }
             widgets::toolbar_separator(ui);
             if ui
@@ -1218,7 +1257,7 @@ impl Document for DashboardDocument {
                 .add(IconButton::new(icons::REFRESH, t("Metadata_Refresh")))
                 .clicked()
             {
-                self.refresh_all(state);
+                self.refresh_all(state, false);
             }
             ui.label(t("Dashboard_Every"));
             let mut secs = self.spec.refresh_seconds;
@@ -1231,15 +1270,18 @@ impl Document for DashboardDocument {
                 80.0,
                 |s| refresh_label(*s),
             );
+            if secs != self.spec.refresh_seconds {
+                self.auto.restart();
+            }
             self.spec.refresh_seconds = secs;
             if secs > 0 {
-                let (icon, key) = if self.paused {
+                let (icon, key) = if !self.auto.is_running() {
                     (icons::PLAY, "Dashboard_Resume")
                 } else {
                     (icons::STOP, "Dashboard_Pause")
                 };
                 if ui.add(IconButton::new(icon, t(key))).clicked() {
-                    self.paused = !self.paused;
+                    self.auto.toggle();
                 }
             }
             widgets::toolbar_separator(ui);
@@ -1251,6 +1293,9 @@ impl Document for DashboardDocument {
                 self.save(state);
             }
         });
+        if self.spec.refresh_seconds > 0 {
+            self.auto.banner(ui);
+        }
         self.variables_bar(ui, state);
         ui.add_space(4.0);
         let mut actions = Vec::new();
@@ -1306,10 +1351,10 @@ impl Document for DashboardDocument {
     /// The run gestures refresh every tile; after a confirmation, the tiles it asked about.
     fn execute(&mut self, state: &mut AppState) -> bool {
         if self.asked.is_empty() {
-            self.refresh_all(state);
+            self.refresh_all(state, false);
         } else {
             let asked = std::mem::take(&mut self.asked);
-            self.refresh_tiles(&asked, state);
+            self.refresh_tiles(&asked, state, false);
         }
         true
     }

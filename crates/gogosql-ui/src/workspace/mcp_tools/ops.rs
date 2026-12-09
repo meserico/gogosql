@@ -244,10 +244,28 @@ fn list_objects(c: &Ctx) -> Result<Json, String> {
     ))
 }
 
+/// `schema.table` → its parts, the quotes taken off. The separating dot is the last one outside
+/// quotes (`"…"`, `[…]`, `` `…` ``), so a quoted name may hold dots of its own.
 fn split_name(table: &str) -> (Option<&str>, &str) {
     const Q: [char; 4] = ['"', '[', ']', '`'];
-    match table.rsplit_once('.') {
-        Some((s, n)) => (Some(s.trim_matches(Q)), n.trim_matches(Q)),
+    let mut close: Option<char> = None;
+    let mut dot = None;
+    for (i, c) in table.char_indices() {
+        match (close, c) {
+            (Some(end), c) if c == end => close = None,
+            (Some(_), _) => {}
+            (None, '"') => close = Some('"'),
+            (None, '`') => close = Some('`'),
+            (None, '[') => close = Some(']'),
+            (None, '.') => dot = Some(i),
+            _ => {}
+        }
+    }
+    match dot {
+        Some(i) => (
+            Some(table[..i].trim_matches(Q)),
+            table[i + 1..].trim_matches(Q),
+        ),
         None => (None, table.trim_matches(Q)),
     }
 }
@@ -862,7 +880,7 @@ fn import_csv(c: &Ctx) -> Result<Json, String> {
             "firstRows": rows.iter().map(|r| r.iter().map(value_json).collect::<Vec<_>>()).collect::<Vec<_>>(),
         }));
     }
-    c.approve_write(&s, &file.approval_text(&target))?;
+    c.approve_file_write(&s, &file, &target)?;
     let done = service
         .import(&*s, &request, &NullTaskContext, cancel)
         .map_err(|e| c.deadline.stopped(e.to_string()))?;
@@ -1252,7 +1270,7 @@ fn backup(c: &Ctx, restore: bool) -> Result<Json, String> {
     if !c.flag("apply") {
         return Ok(json!({"plan": shown, "applied": false}));
     }
-    c.approve_write(&s, &file.approval_text(&shown))?;
+    c.approve_file_write(&s, &file, &shown)?;
     // The call's deadline (see `time_limit`): a dump of a large database takes far longer
     // than one statement, but never holds the session (or a child) for good.
     let token = c.cancel();
@@ -1409,6 +1427,15 @@ mod engine_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_split_at_the_dot_outside_quotes() {
+        assert_eq!(split_name("sales.orders"), (Some("sales"), "orders"));
+        assert_eq!(split_name("\"sales.2024\""), (None, "sales.2024"));
+        assert_eq!(split_name("[a.b].[c.d]"), (Some("a.b"), "c.d"));
+        assert_eq!(split_name("`x`.`y.z`"), (Some("x"), "y.z"));
+        assert_eq!(split_name("t"), (None, "t"));
+    }
 
     #[test]
     fn svg_escapes_names() {

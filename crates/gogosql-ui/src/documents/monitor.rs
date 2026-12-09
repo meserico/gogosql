@@ -121,7 +121,8 @@ pub struct MonitorDocument {
     sql: String,
     lanes: Vec<Lane>,
     refresh_seconds: u64,
-    paused: bool,
+    /// The timer and its stops (paused, waiting for a confirmation, refused).
+    auto: query::AutoRefresh,
     by_key: bool,
     last_run: Option<Instant>,
     /// Saved connections a restored monitor still waits for, in lane order; their lanes join
@@ -138,7 +139,7 @@ impl MonitorDocument {
             sql: String::new(),
             lanes: session.into_iter().map(Self::lane).collect(),
             refresh_seconds: 0,
-            paused: false,
+            auto: query::AutoRefresh::default(),
             by_key: false,
             last_run: None,
             awaiting: Vec::new(),
@@ -206,7 +207,7 @@ impl MonitorDocument {
 
     /// Runs the query on every connection, once the safety rules of all of them let it
     /// (one confirmation for the lanes that ask; a refusal on any lane runs none).
-    fn run_all(&mut self, state: &mut AppState) {
+    fn run_all(&mut self, state: &mut AppState, tick: bool) {
         self.last_run = Some(Instant::now());
         if self.sql.trim().is_empty() {
             return;
@@ -227,10 +228,8 @@ impl MonitorDocument {
         if runs.is_empty() {
             return;
         }
-        if query::review(state, &runs, self.id) != crate::workspace::safety::Verdict::Run {
-            // Refused or waiting for the user: the timer stops, so it never queues the same
-            // question again on every tick.
-            self.paused = true;
+        // Refused or waiting for the user: the timer holds, so no tick asks again.
+        if self.auto.review(state, &runs, self.id, tick) != crate::workspace::safety::Verdict::Run {
             return;
         }
         for (i, run) in lanes.into_iter().zip(runs) {
@@ -337,15 +336,18 @@ impl MonitorDocument {
                 80.0,
                 |s| refresh_label(*s),
             );
+            if secs != self.refresh_seconds {
+                self.auto.restart();
+            }
             self.refresh_seconds = secs;
             if secs > 0 {
-                let (icon, key) = if self.paused {
+                let (icon, key) = if !self.auto.is_running() {
                     (icons::PLAY, "Dashboard_Resume")
                 } else {
                     (icons::STOP, "Dashboard_Pause")
                 };
                 if ui.add(IconButton::new(icon, t(key))).clicked() {
-                    self.paused = !self.paused;
+                    self.auto.toggle();
                 }
             }
             widgets::toolbar_separator(ui);
@@ -364,7 +366,7 @@ impl MonitorDocument {
             // A lane added or removed (the baseline among them) changes what every other lane
             // is compared with: the highlights follow at once, not when the next results come.
             self.compare();
-            self.run_all(state);
+            self.run_all(state, false);
         }
     }
 
@@ -515,10 +517,10 @@ impl Document for MonitorDocument {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         self.poll();
-        if self.refresh_seconds > 0 && !self.paused {
+        if self.refresh_seconds > 0 && self.auto.is_running() {
             let every = Duration::from_secs(self.refresh_seconds);
             if self.last_run.is_none_or(|at| at.elapsed() >= every) {
-                self.run_all(state);
+                self.run_all(state, true);
             }
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
@@ -526,6 +528,9 @@ impl Document for MonitorDocument {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         self.toolbar(ui, state);
+        if self.refresh_seconds > 0 {
+            self.auto.banner(ui);
+        }
         let label = ui.label(RichText::new(t("Monitor_Query")).size(12.0).color(p.muted));
         ui.add(
             egui::TextEdit::multiline(&mut self.sql)
@@ -557,7 +562,7 @@ impl Document for MonitorDocument {
     }
 
     fn execute(&mut self, state: &mut AppState) -> bool {
-        self.run_all(state);
+        self.run_all(state, false);
         true
     }
 

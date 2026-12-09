@@ -253,28 +253,56 @@ fn status_ui(ui: &mut egui::Ui, state: &AppState, danger: egui::Color32) {
             None => {}
         }
     });
+    let lines = activity_lines(ui.ctx(), state);
     let title = crate::i18n::tf_strings("Mcp_Activity", &[mcp::log_len().to_string()]);
     crate::accordion::Accordion::new("mcp_activity").section(ui, 0, &title, None, |ui| {
-        egui::ScrollArea::vertical()
-            .max_height(200.0)
-            .show(ui, |ui| {
-                mcp::visit_log(100, |e| {
-                    // Privacy mode masks the client's address and the connection names the
-                    // client sent, as the approval window does.
-                    let detail = crate::workspace::redact_sessions(state, &e.detail);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}  {}  {}  {}  → {}",
-                            e.at.format("%H:%M:%S"),
-                            crate::workspace::private_text(state, &e.peer),
-                            e.tool,
-                            detail.replace('\n', " "),
-                            crate::workspace::redact_sessions(state, &e.outcome)
-                        ))
-                        .monospace()
-                        .small(),
-                    );
-                });
-            });
+        let row = ui.text_style_height(&egui::TextStyle::Small);
+        egui::ScrollArea::vertical().max_height(200.0).show_rows(
+            ui,
+            row,
+            lines.len(),
+            |ui, range| {
+                for line in &lines[range] {
+                    ui.label(egui::RichText::new(line).monospace().small());
+                }
+            },
+        );
     });
+}
+
+/// What the cached activity lines were built from.
+type ActivityKey = ((usize, u64), bool, crate::state::SessionsKey);
+
+/// The activity log as shown, newest first: rebuilt only when the log, privacy mode or the open
+/// sessions (whose names the redaction masks) changed, never per frame.
+fn activity_lines(ctx: &egui::Context, state: &AppState) -> std::sync::Arc<Vec<String>> {
+    use super::mcp;
+    let id = egui::Id::unique("gogosql_mcp_activity_lines");
+    let key: ActivityKey = (
+        mcp::log_revision(),
+        crate::workspace::privacy(state),
+        state.sessions_key(),
+    );
+    if let Some((at, lines)) =
+        ctx.data(|d| d.get_temp::<(ActivityKey, std::sync::Arc<Vec<String>>)>(id))
+        && at == key
+    {
+        return lines;
+    }
+    let mut lines = Vec::new();
+    mcp::visit_log(100, |e| {
+        // Privacy mode masks the client's address and the connection names the client sent,
+        // as the approval window does.
+        lines.push(format!(
+            "{}  {}  {}  {}  → {}",
+            e.at.format("%H:%M:%S"),
+            crate::workspace::private_text(state, &e.peer),
+            e.tool,
+            crate::workspace::redact_sessions(state, &e.detail).replace('\n', " "),
+            crate::workspace::redact_sessions(state, &e.outcome)
+        ));
+    });
+    let lines = std::sync::Arc::new(lines);
+    ctx.data_mut(|d| d.insert_temp(id, (key, lines.clone())));
+    lines
 }

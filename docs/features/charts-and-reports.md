@@ -82,9 +82,17 @@ A canvas of tiles, each running a query and showing a chart, a small table or on
   - Refresh: By hand or every 2 s … 5 min; Pause / Resume. A dashboard file with another
     interval opens refreshed by hand.
   - The run shortcuts (F5, Ctrl+Enter…) refresh every tile. The tiles' connections' safety
-    rules apply to a refresh as a whole: one confirmation for the tiles that ask, and a refresh
-    that is refused or asked about pauses the timer. A report's SQL is checked the same way,
-    and runs once the confirmation is accepted.
+    rules apply to a refresh as a whole: one confirmation for the tiles that ask. Opening the
+    dashboard (or picking its connection) waits for the variables' choices and runs every tile
+    once, so it asks once; a variable change runs every tile that names it as one refresh (a variable edited with
+    choices from a query runs them once its choices are in, not on OK as well). A
+    refresh that is asked about holds the timer with "Auto refresh paused: the run waits for
+    your confirmation." and Resume; accepting the confirmation starts the timer again, and its
+    ticks run that same refresh without asking until the timer is paused or its interval
+    changes (a changed query or value asks again). A refused refresh shows "Auto refresh
+    paused: the connection's safety rules refused the run." A report's SQL is checked the same
+    way and runs once the confirmation is accepted; a refused report clears the earlier result
+    and says "The connection's safety rules do not allow this report's SQL."
   - A single-value tile keeps its recent values and draws them as a sparkline, which makes it a
     live monitor.
   - Variables: "Add variable" puts a drop-down above the tiles. Each has a Name, "Written as"
@@ -113,7 +121,9 @@ highlighted.
     any run shortcut: F5, Ctrl+Enter…, as set in the keyboard preferences); "Every" refreshes it
     on its own (By hand, 2 s … 5 min, the same choices as dashboards), with Pause / Resume.
     The connections' safety rules apply to the run as a whole (see Environments and safety
-    rules in connections.md); a refresh that is refused or asked about pauses the timer.
+    rules in connections.md); a refresh that is refused or asked about holds the timer with
+    the same "Auto refresh paused: …" line and Resume as dashboards, and an accepted
+    confirmation starts it again, asking once per start of the timer.
   - Each connection gets a column with its rows. Cells, rows and columns that differ from the
     baseline are highlighted, and the header says "Same as the baseline" or "N differences"
     (with the baseline's rows missing). Columns are matched by name; rows by position, or by

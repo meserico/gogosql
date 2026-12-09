@@ -140,7 +140,7 @@ impl McpHost for StdioHost {
             })
             .collect()
     }
-    fn session(&self, key: &str) -> Result<Arc<Session>, String> {
+    fn session(&self, key: &str, cancel: &CancellationToken) -> Result<Arc<Session>, String> {
         let descriptor = self
             .offered()
             .find(|d| d.id.to_string() == key)
@@ -150,14 +150,25 @@ impl McpHost for StdioHost {
             })
             .cloned()
             .ok_or_else(|| format!("No connection '{key}'. Call list_connections."))?;
-        let mut open = self.open.lock();
-        if let Some(s) = open.iter().find(|s| s.descriptor().id == descriptor.id) {
-            return Ok(s.clone());
+        let opened = |open: &[Arc<Session>]| {
+            open.iter()
+                .find(|s| s.descriptor().id == descriptor.id)
+                .cloned()
+        };
+        if let Some(s) = opened(&self.open.lock()) {
+            return Ok(s);
         }
+        // Connected outside the lock and within the call's deadline: a server that never
+        // answers stops this call only.
         let session = self
             .manager
-            .connect(&descriptor, &CancellationToken::new())
+            .connect(&descriptor, cancel)
             .map_err(|e| e.to_string())?;
+        let mut open = self.open.lock();
+        if let Some(s) = opened(&open) {
+            session.close();
+            return Ok(s);
+        }
         open.push(session.clone());
         Ok(session)
     }
@@ -176,7 +187,7 @@ impl McpHost for StdioHost {
     fn library(&self) -> Option<&mcp_tools::Library> {
         Some(&self.library)
     }
-    fn approve(&self, connection: &str, _sql: &str) -> bool {
+    fn approve(&self, connection: &str, _sql: &str, _cancel: &CancellationToken) -> bool {
         // Writes reach here only when both the preferences and `--allow-writes` allow them:
         // starting the server with that flag is the approval.
         tracing::info!(target: "gogosql_ui", "MCP (stdio) write on {connection}");
@@ -297,10 +308,10 @@ mod tests {
         fn connections(&self) -> Vec<Json> {
             vec![json!({"name": "a"})]
         }
-        fn session(&self, key: &str) -> Result<Arc<Session>, String> {
+        fn session(&self, key: &str, _: &CancellationToken) -> Result<Arc<Session>, String> {
             Err(format!("No connection '{key}'"))
         }
-        fn approve(&self, _: &str, _: &str) -> bool {
+        fn approve(&self, _: &str, _: &str, _: &CancellationToken) -> bool {
             false
         }
         fn record(&self, _: &str, _: &str, _: &str, _: &str) {}
@@ -319,10 +330,10 @@ mod tests {
         fn connections(&self) -> Vec<Json> {
             Vec::new()
         }
-        fn session(&self, key: &str) -> Result<Arc<Session>, String> {
-            Fake.session(key)
+        fn session(&self, key: &str, c: &CancellationToken) -> Result<Arc<Session>, String> {
+            Fake.session(key, c)
         }
-        fn approve(&self, _: &str, _: &str) -> bool {
+        fn approve(&self, _: &str, _: &str, _: &CancellationToken) -> bool {
             false
         }
         fn record(&self, _: &str, _: &str, detail: &str, _: &str) {

@@ -25,14 +25,23 @@ impl McpHost for Host {
     fn connections(&self) -> Vec<Json> {
         Vec::new()
     }
-    fn session(&self, key: &str) -> Result<Arc<Session>, String> {
+    fn session(
+        &self,
+        key: &str,
+        _: &gogosql_abstractions::CancellationToken,
+    ) -> Result<Arc<Session>, String> {
         self.sessions
             .iter()
             .find(|s| s.descriptor().display_name == key)
             .cloned()
             .ok_or_else(|| format!("no {key}"))
     }
-    fn approve(&self, _connection: &str, _sql: &str) -> bool {
+    fn approve(
+        &self,
+        _connection: &str,
+        _sql: &str,
+        _: &gogosql_abstractions::CancellationToken,
+    ) -> bool {
         !self.refuse
     }
     fn record(&self, _peer: &str, _tool: &str, _detail: &str, _outcome: &str) {}
@@ -415,10 +424,19 @@ impl McpHost for LibraryHost {
     fn connections(&self) -> Vec<Json> {
         self.offered.clone()
     }
-    fn session(&self, key: &str) -> Result<Arc<Session>, String> {
+    fn session(
+        &self,
+        key: &str,
+        _: &gogosql_abstractions::CancellationToken,
+    ) -> Result<Arc<Session>, String> {
         Err(format!("no {key}"))
     }
-    fn approve(&self, _connection: &str, _sql: &str) -> bool {
+    fn approve(
+        &self,
+        _connection: &str,
+        _sql: &str,
+        _: &gogosql_abstractions::CancellationToken,
+    ) -> bool {
         false
     }
     fn record(&self, _peer: &str, _tool: &str, _detail: &str, _outcome: &str) {}
