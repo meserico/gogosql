@@ -12,9 +12,7 @@ use crate::icons;
 use crate::motion::Speed;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
-use egui::{
-    Align2, CornerRadius, FontId, Id, Order, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
-};
+use egui::{Align2, CornerRadius, FontId, Id, Order, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use gogosql_abstractions::{Notification, NotificationEntry, NotificationSeverity};
 
 pub const MAX_VISIBLE: usize = 4;
@@ -242,8 +240,7 @@ fn draw(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, now: f64) -> bo
                 };
                 let frame = egui::Frame::new()
                     .fill(p.surface)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(CornerRadius::same(14))
+                    .corner_radius(CornerRadius::same(theme::TOAST_RADIUS))
                     .shadow(p.float_shadow())
                     .inner_margin(egui::Margin {
                         left: 16,
@@ -278,23 +275,14 @@ fn draw(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, now: f64) -> bo
                     }
                 });
                 let rect = inner.response.rect;
-                // The severity stripe along the left edge, inside the rounded card.
-                let stripe = Rect::from_min_size(rect.min, Vec2::new(4.0, rect.height()));
-                ui.painter().rect_filled(
-                    stripe,
-                    CornerRadius {
-                        nw: 14,
-                        sw: 14,
-                        ne: 0,
-                        se: 0,
-                    },
-                    accent,
-                );
-                ui.painter().rect_stroke(
+                // The severity edge follows the rounded left corners; the border goes on top.
+                crate::widgets::paint_accent_edge(
+                    ui.painter(),
                     rect,
-                    CornerRadius::same(14),
+                    theme::TOAST_RADIUS,
+                    theme::TOAST_EDGE_WIDTH,
+                    accent,
                     Stroke::new(1.0, p.border),
-                    StrokeKind::Inside,
                 );
                 // The close glyph in the top-right corner.
                 let close_rect = Rect::from_center_size(

@@ -94,9 +94,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             .prelogin(config.encryption, fed_auth_required)
             .await?;
 
-        let encryption = prelogin.negotiated_encryption(config.encryption);
+        let encryption = prelogin.negotiated_encryption(config.encryption)?;
 
-        let connection = connection.tls_handshake(&config, encryption).await?;
+        let server_requires = prelogin.encryption == EncryptionLevel::Required;
+        let connection = connection
+            .tls_handshake(&config, encryption, server_requires)
+            .await?;
 
         let mut connection = connection
             .login(
@@ -443,6 +446,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         self,
         config: &Config,
         encryption: EncryptionLevel,
+        server_requires: bool,
     ) -> crate::Result<Self> {
         if encryption != EncryptionLevel::NotSupported {
             event!(Level::INFO, "Performing a TLS handshake");
@@ -452,7 +456,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             } = self;
             let mut stream = match transport.into_inner() {
                 MaybeTlsStream::Raw(tcp) => {
-                    create_tls_stream(config, TlsPreloginWrapper::new(tcp)).await?
+                    create_tls_stream(config, TlsPreloginWrapper::new(tcp))
+                        .await
+                        .map_err(|e| crate::Error::TlsHandshake {
+                            server_requires,
+                            message: match e {
+                                crate::Error::Tls(m) | crate::Error::Io { message: m, .. } => m,
+                                other => other.to_string(),
+                            },
+                        })?
                 }
                 _ => unreachable!(),
             };
@@ -484,7 +496,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         feature = "native-tls",
         feature = "vendored-openssl"
     )))]
-    async fn tls_handshake(self, _: &Config, _: EncryptionLevel) -> crate::Result<Self> {
+    async fn tls_handshake(self, _: &Config, _: EncryptionLevel, _: bool) -> crate::Result<Self> {
         event!(
             Level::WARN,
             "TLS encryption is not enabled. All traffic including the login credentials are not encrypted."

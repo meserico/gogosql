@@ -40,6 +40,14 @@ pub enum Error {
     #[error("Error forming TLS connection: {}", _0)]
     /// An error in the TLS handshake.
     Tls(String),
+    #[error("TLS handshake with the server failed: {}", message)]
+    /// The TLS handshake of the login failed (GoGoSql patch): the stream is unusable.
+    TlsHandshake {
+        /// The server answered ENCRYPT_REQ in the prelogin: it accepts no connection without TLS.
+        server_requires: bool,
+        /// What the TLS layer or the socket reported.
+        message: String,
+    },
     #[cfg(any(all(unix, feature = "integrated-auth-gssapi"), doc))]
     #[cfg_attr(
         feature = "docs",

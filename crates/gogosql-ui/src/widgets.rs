@@ -797,3 +797,41 @@ pub fn field<R>(
     ui.add_space(4.0);
     r
 }
+
+/// The coloured edge along the left side of a rounded card, and its border on top.
+///
+/// The edge is the card's own rounded shape filled with `accent` and clipped to the leftmost
+/// `edge_width` points, so it follows the left corners exactly; the border is stroked with the
+/// same radius afterwards, covering the seam. Returns `(edge, edge_clip, border)`.
+pub fn accent_edge_shapes(
+    card: egui::Rect,
+    radius: u8,
+    edge_width: f32,
+    accent: egui::Color32,
+    border: egui::Stroke,
+) -> (egui::epaint::RectShape, egui::Rect, egui::epaint::RectShape) {
+    let corners = egui::CornerRadius::same(radius);
+    let edge = egui::epaint::RectShape::filled(card, corners, accent);
+    let clip = egui::Rect::from_min_max(
+        card.min,
+        egui::pos2(card.left() + edge_width, card.bottom()),
+    );
+    let outline = egui::epaint::RectShape::stroke(card, corners, border, egui::StrokeKind::Inside);
+    (edge, clip, outline)
+}
+
+/// Paints [`accent_edge_shapes`] with `painter`.
+pub fn paint_accent_edge(
+    painter: &egui::Painter,
+    card: egui::Rect,
+    radius: u8,
+    edge_width: f32,
+    accent: egui::Color32,
+    border: egui::Stroke,
+) {
+    let (edge, clip, outline) = accent_edge_shapes(card, radius, edge_width, accent, border);
+    painter
+        .with_clip_rect(clip.intersect(painter.clip_rect()))
+        .add(edge);
+    painter.add(outline);
+}

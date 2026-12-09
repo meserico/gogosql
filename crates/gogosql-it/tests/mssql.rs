@@ -636,6 +636,16 @@ fn tls_pinning_ca_and_client_certificate() {
     assert!(err.to_string().contains("does not match"), "{err}");
     // The certificate as CA file.
     base(&[(o::SSL_CA_FILE, cert.clone())]).expect("the CA file validates the server");
+    // Encryption off on a server that forces it: the login still goes through TLS when the
+    // certificate is trusted, and a refused certificate gives the coded "server requires" error
+    // instead of a plaintext retry the server would reject.
+    base(&[("Encrypt", "False".into())]).expect("a forced server encrypts anyway");
+    let err = base(&[
+        ("Encrypt", "False".into()),
+        ("TrustServerCertificate", "False".into()),
+    ])
+    .expect_err("an untrusted certificate is refused");
+    assert!(format!("{err:?}").contains("GGS-MSSQL-0007"), "{err:?}");
     // A client certificate (PEM and PKCS#12) is accepted by the TLS setup.
     let data = concat!(
         env!("CARGO_MANIFEST_DIR"),

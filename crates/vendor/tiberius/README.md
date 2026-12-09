@@ -47,3 +47,13 @@ Copy the new release from `~/.cargo/registry/src/*/tiberius-<version>`, re-apply
 above (search for `GoGoSql patch`), and bump the `=0.12.3` pin in
 `crates/providers/sqlserver/Cargo.toml`. If upstream gains client certificates and custom
 verifiers, drop the patch and this folder.
+
+`src/client/connection.rs`, `src/tds/codec/pre_login.rs`, `src/error.rs`, `src/client/config.rs`:
+a failed TLS handshake of the login is `Error::TlsHandshake { server_requires, message }`
+(upstream: a bare `Io` "tls handshake eof"), `server_requires` being the server's ENCRYPT_REQ
+answer, so the caller can retry without TLS or explain the failure. The prelogin negotiation
+skips TLS when either side has none (upstream tried a handshake when the client said
+"off" and the server "not supported", and when the client said "not supported" and the server
+"off"), and returns an error instead of panicking when the server refuses the requested level.
+`Config::get_encryption()` reads the configured level.
+

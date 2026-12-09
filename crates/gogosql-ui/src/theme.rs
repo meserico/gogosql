@@ -415,6 +415,10 @@ pub const HIGH_CONTRAST_DARK: Palette = Palette {
 pub const CONTROL_RADIUS: u8 = 8;
 pub const CARD_RADIUS: u8 = 12;
 pub const OVERLAY_RADIUS: u8 = 18;
+/// Corner radius of the toast cards: fill, border and severity edge all use it.
+pub const TOAST_RADIUS: u8 = 14;
+/// Width of the severity edge along a toast's left side.
+pub const TOAST_EDGE_WIDTH: f32 = 4.0;
 pub const TITLE_BAR_HEIGHT: f32 = 40.0;
 /// Text drawn on the title bar's gradient (the same in both themes, as the gradient is).
 pub const TITLE_BAR_TEXT: Color32 = Color32::WHITE;

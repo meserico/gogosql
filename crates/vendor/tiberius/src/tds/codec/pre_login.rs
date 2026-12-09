@@ -62,18 +62,22 @@ impl PreloginMessage {
         feature = "native-tls",
         feature = "vendored-openssl"
     ))]
-    pub fn negotiated_encryption(&self, expected: EncryptionLevel) -> EncryptionLevel {
-        match (expected, self.encryption) {
-            (EncryptionLevel::NotSupported, EncryptionLevel::NotSupported) => {
+    pub fn negotiated_encryption(&self, expected: EncryptionLevel) -> crate::Result<EncryptionLevel> {
+        Ok(match (expected, self.encryption) {
+            // Neither side asked for TLS, or the server has none: no handshake at all.
+            (EncryptionLevel::NotSupported | EncryptionLevel::Off, EncryptionLevel::NotSupported)
+            | (EncryptionLevel::NotSupported, EncryptionLevel::Off) => {
                 EncryptionLevel::NotSupported
             }
             (EncryptionLevel::Off, EncryptionLevel::Off) => EncryptionLevel::Off,
             (EncryptionLevel::On, EncryptionLevel::Off)
             | (EncryptionLevel::On, EncryptionLevel::NotSupported) => {
-                panic!("Server does not allow the requested encryption level.")
+                return Err(crate::Error::Protocol(
+                    "Server does not allow the requested encryption level.".into(),
+                ));
             }
             (_, _) => EncryptionLevel::On,
-        }
+        })
     }
 
     #[cfg(not(any(
@@ -81,8 +85,8 @@ impl PreloginMessage {
         feature = "native-tls",
         feature = "vendored-openssl"
     )))]
-    pub fn negotiated_encryption(&self, _: EncryptionLevel) -> EncryptionLevel {
-        EncryptionLevel::NotSupported
+    pub fn negotiated_encryption(&self, _: EncryptionLevel) -> crate::Result<EncryptionLevel> {
+        Ok(EncryptionLevel::NotSupported)
     }
 }
 

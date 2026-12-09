@@ -119,6 +119,15 @@ Client certificates and a custom certificate authority for encrypted connections
 - **Notes:** on SQL Server the CA file (PEM or DER) replaces "Trust server certificate", and
   **Server certificate SHA-256 fingerprint** pins the server certificate; the client
   certificate can be PEM with its key or `.pfx`/`.p12` with its password.
+- **Notes:** on SQL Server, unticking **Encrypt connection** still sends the login over TLS when
+  the server can do it, so the password stays protected. If that TLS handshake fails (a server
+  offering only TLS 1.0/1.1, or a certificate that is refused) and the server does not require
+  encryption, GoGoSql connects again without TLS: the login credentials and all traffic then
+  travel unencrypted, which is what unticking the box asks for. A server that requires
+  encryption gives "The server requires encryption, but the TLS handshake failed"
+  (`GGS-MSSQL-0007`); with the box ticked a failed handshake gives "The TLS handshake with the
+  server failed" (`GGS-MSSQL-0006`). Both name the probable causes and what to change (TLS 1.2
+  on the server, **Trust server certificate** or a CA file).
 - **Notes:** on PostgreSQL the client key may be PKCS#8, PKCS#1 (`BEGIN RSA PRIVATE KEY`) or
   SEC1 (`BEGIN EC PRIVATE KEY`), in **Key file** or in the **Client certificate** file itself
   (leave **Key file** empty).

@@ -149,6 +149,11 @@ impl Config {
         self.encryption = encryption;
     }
 
+    /// The preferred encryption level (GoGoSql patch).
+    pub fn get_encryption(&self) -> EncryptionLevel {
+        self.encryption
+    }
+
     /// If set, the server certificate will not be validated and it is accepted
     /// as-is.
     ///
