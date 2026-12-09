@@ -21,7 +21,11 @@ see [the plugin API](../development/plugin-api.md).
   - **Remove** deletes it.
   - A different build of a plugin (another module, or a hand-edited manifest beside it, told
     apart by a SHA-256 fingerprint of both) is a new plugin: it loads disabled and asks for every
-    consent again, even when it was dropped into the folder by hand.
+    consent again, even when it was dropped into the folder by hand. Before a run the module's
+    bytes are checked against the fingerprint of the build that was enabled: a module replaced on
+    disk afterwards is not run (`GGS-PLG-0012`). Plugin ids are compared ignoring case, since
+    `Foo` and `foo` would share one module file on Windows and macOS: installing one replaces
+    the other, as a new build.
   - A module that cannot be loaded (no manifest, an id another loaded module already has, an id
     that is a Windows device name such as `con`, or two commands or export formats with one id)
     is left out and listed with the reason. The enabled state and the consents are saved

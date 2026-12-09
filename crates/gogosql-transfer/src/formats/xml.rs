@@ -96,7 +96,7 @@ struct XmlSource {
     input: Option<Input>,
     records: Option<XmlRecords>,
     schema: Option<DataSchema>,
-    /// Each column's position, by name.
+    /// Each column's position, by the cell's qualified name ([`CellName::key`]).
     index: HashMap<String, usize>,
     /// A preview reads only this many rows, so only they are scanned for column names: the
     /// whole of a multi-gigabyte file is not read to show twenty rows.
@@ -126,8 +126,11 @@ impl XmlRecords {
     /// Depth 1 is the root, 2 a row, 3 a cell; text below a cell is its value. Whitespace is
     /// kept: a value of spaces or a lone line break is a value. The indentation between elements
     /// is not, and is never read.
-    fn next_record(&mut self, mut on_cell: impl FnMut(String, Option<String>)) -> GgsResult<bool> {
-        let mut cell: Option<(String, String)> = None;
+    fn next_record(
+        &mut self,
+        mut on_cell: impl FnMut(CellName, Option<String>),
+    ) -> GgsResult<bool> {
+        let mut cell: Option<(CellName, String)> = None;
         let mut in_record = false;
         loop {
             self.buf.clear();
@@ -225,10 +228,10 @@ impl XmlSource {
         let index = &mut self.index;
         let mut scanned = 0usize;
         while self.row_limit.is_none_or(|limit| scanned < limit)
-            && records.next_record(|name, _| {
-                if !index.contains_key(&name) {
-                    index.insert(name.clone(), names.len());
-                    names.push(name);
+            && records.next_record(|cell, _| {
+                if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(cell.key) {
+                    slot.insert(names.len());
+                    names.push(cell.column);
                 }
             })?
         {
@@ -238,7 +241,9 @@ impl XmlSource {
         let mut input = records.reader.into_inner();
         input.seek(SeekFrom::Start(0)).map_err(io_error)?;
         self.schema = Some(DataSchema {
-            columns: names
+            // Keys spelled alike ignoring case, or blank, would collide in the target table: the
+            // one naming rule of every reader applies. The index still maps the file's own key.
+            columns: super::unique_names(names)
                 .into_iter()
                 .map(|name| DataColumn {
                     name,
@@ -252,19 +257,34 @@ impl XmlSource {
     }
 }
 
+/// What names a cell: `key` tells cells apart (the qualified name, so `<a:x>` and `<b:x>` are two
+/// columns), `column` is the name its column takes (the local name, made unique with the
+/// others when the schema is built).
+struct CellName {
+    key: String,
+    column: String,
+}
+
 /// The attribute carries the original name when sanitizing changed it. `at` is the byte the
 /// element ends at, named when its bytes are not UTF-8.
-fn cell_name(start: &quick_xml::events::BytesStart<'_>, at: u64) -> GgsResult<String> {
+fn cell_name(start: &quick_xml::events::BytesStart<'_>, at: u64) -> GgsResult<CellName> {
     for attribute in start.attributes() {
         let attribute = attribute.map_err(xml_error)?;
         if attribute.key.as_ref() == ORIGINAL_NAME_ATTRIBUTE.as_bytes() {
             let raw = decode(&attribute.value, TextAt::Byte(at))?;
-            return Ok(quick_xml::escape::unescape(raw)
+            let name = quick_xml::escape::unescape(raw)
                 .map_err(xml_error)?
-                .into_owned());
+                .into_owned();
+            return Ok(CellName {
+                key: name.clone(),
+                column: name,
+            });
         }
     }
-    decode_owned(start.local_name().as_ref(), TextAt::Byte(at))
+    Ok(CellName {
+        key: decode_owned(start.name().as_ref(), TextAt::Byte(at))?,
+        column: decode_owned(start.local_name().as_ref(), TextAt::Byte(at))?,
+    })
 }
 
 impl DataSource for XmlSource {
@@ -287,8 +307,8 @@ impl DataSource for XmlSource {
             check(cancel)?;
             let mut row = vec![Value::Null; width];
             // A later cell of the same name wins.
-            let more = records.next_record(|name, value| {
-                if let Some(&at) = index.get(&name) {
+            let more = records.next_record(|cell, value| {
+                if let Some(&at) = index.get(&cell.key) {
                     row[at] = value.map_or(Value::Null, Value::Text);
                 }
             })?;

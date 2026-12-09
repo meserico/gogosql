@@ -137,6 +137,25 @@ pub fn fingerprint(wasm: &[u8], manifest: &Manifest) -> String {
         .collect()
 }
 
+/// Whether two plugin ids name the same plugin. Ids are compared ignoring case: the module is
+/// stored as `<id>.wasm`, and on a file system that ignores case `Foo` and `foo` are one file,
+/// so two such ids would share a module and one would run under the other's consents.
+pub fn same_id(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
+/// Reads the module of an installed plugin for a run, refusing it when its bytes are not the
+/// build the store recorded (`hash`, its [`fingerprint`] with `manifest`): a file replaced on
+/// disk after the store was read must not run under the consents given to another build.
+pub fn read_verified(path: &Path, manifest: &Manifest, hash: &str) -> Result<Vec<u8>, PluginError> {
+    let wasm =
+        std::fs::read(path).map_err(|e| PluginError::Io(format!("{}: {e}", path.display())))?;
+    if fingerprint(&wasm, manifest) != hash {
+        return Err(PluginError::ModuleChanged(manifest.id.clone()));
+    }
+    Ok(wasm)
+}
+
 /// The manifest of a module: its custom section, else a `.json` file beside it
 /// (`plugin.wasm` + `plugin.json`).
 pub fn read_manifest(wasm: &[u8], path: Option<&Path>) -> Result<Manifest, PluginError> {
@@ -199,11 +218,16 @@ impl PluginStore {
             match loaded {
                 // Two modules with one id would give duplicate menu entries and commands; the
                 // first (in file-name order) is kept, the other is listed as broken.
-                Ok((manifest, _)) if self.plugins.iter().any(|p| p.manifest.id == manifest.id) => {
+                Ok((manifest, _))
+                    if self
+                        .plugins
+                        .iter()
+                        .any(|p| same_id(&p.manifest.id, &manifest.id)) =>
+                {
                     let first = self
                         .plugins
                         .iter()
-                        .find(|p| p.manifest.id == manifest.id)
+                        .find(|p| same_id(&p.manifest.id, &manifest.id))
                         .map(|p| {
                             p.path
                                 .file_name()
@@ -224,7 +248,7 @@ impl PluginStore {
                     ));
                 }
                 Ok((manifest, hash)) => {
-                    let stored = states.plugins.iter().find(|s| s.id == manifest.id);
+                    let stored = states.plugins.iter().find(|s| same_id(&s.id, &manifest.id));
                     let state = PluginState::for_module(stored, &manifest.id, &hash);
                     self.plugins.push(Installed {
                         manifest,
@@ -244,7 +268,7 @@ impl PluginStore {
         self.orphans = states
             .plugins
             .into_iter()
-            .filter(|s| !self.plugins.iter().any(|p| p.manifest.id == s.id))
+            .filter(|s| !self.plugins.iter().any(|p| same_id(&p.manifest.id, &s.id)))
             .collect();
     }
 
@@ -325,11 +349,7 @@ impl PluginStore {
             staged_manifest,
             hash,
         } = prepared;
-        let previous = self
-            .plugins
-            .iter()
-            .find(|p| p.manifest.id == manifest.id)
-            .cloned();
+        let previous = self.get(&manifest.id).cloned();
         // Disabled first, and saved, while the old files are still in place.
         if let Some(old) = self.get_mut(&manifest.id) {
             old.state.enabled = false;
@@ -340,44 +360,50 @@ impl PluginStore {
         state.enabled = false;
         // The new state goes to disk before the new files: it names the new fingerprint, which
         // the old module does not have.
-        self.plugins.retain(|p| p.manifest.id != manifest.id);
-        self.orphans.retain(|s| s.id != manifest.id);
+        self.plugins
+            .retain(|p| !same_id(&p.manifest.id, &manifest.id));
+        self.orphans.retain(|s| !same_id(&s.id, &manifest.id));
         self.plugins.push(Installed {
             manifest: manifest.clone(),
             state,
             path: target.clone(),
         });
         self.save_state()?;
-        std::fs::rename(&staged_manifest, target.with_extension("json"))
-            .map_err(PluginError::from)?;
-        std::fs::rename(&staged_module, &target).map_err(PluginError::from)?;
-        // A previous copy of the same plugin under another file name (dropped in by hand) would
-        // otherwise be loaded first at the next start and the new one listed as broken.
+        // A previous copy of the same plugin under another file name (dropped in by hand, or
+        // `Foo.wasm` for `foo`) would otherwise be loaded first at the next start and the new
+        // one listed as broken. It goes before the rename: on a file system that ignores case it
+        // may be the very file the new module takes, and removing it afterwards would remove
+        // the new module.
         if let Some(old) = previous
             && old.path != target
         {
             let _ = std::fs::remove_file(&old.path);
             let _ = std::fs::remove_file(old.path.with_extension("json"));
         }
+        std::fs::rename(&staged_manifest, target.with_extension("json"))
+            .map_err(PluginError::from)?;
+        std::fs::rename(&staged_module, &target).map_err(PluginError::from)?;
         Ok(manifest)
     }
 
     pub fn remove(&mut self, id: &str) -> Result<(), PluginError> {
-        if let Some(p) = self.plugins.iter().find(|p| p.manifest.id == id) {
+        if let Some(p) = self.get(id) {
             let _ = std::fs::remove_file(&p.path);
             let _ = std::fs::remove_file(p.path.with_extension("json"));
         }
-        self.plugins.retain(|p| p.manifest.id != id);
-        self.orphans.retain(|s| s.id != id);
+        self.plugins.retain(|p| !same_id(&p.manifest.id, id));
+        self.orphans.retain(|s| !same_id(&s.id, id));
         self.save_state()
     }
 
     pub fn get(&self, id: &str) -> Option<&Installed> {
-        self.plugins.iter().find(|p| p.manifest.id == id)
+        self.plugins.iter().find(|p| same_id(&p.manifest.id, id))
     }
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Installed> {
-        self.plugins.iter_mut().find(|p| p.manifest.id == id)
+        self.plugins
+            .iter_mut()
+            .find(|p| same_id(&p.manifest.id, id))
     }
 }
 
@@ -648,5 +674,63 @@ mod tests {
                 .path
                 .ends_with("demo.moved.wasm")
         );
+    }
+
+    /// A module beside its manifest in `dir`, as `<file>.wasm` + `<file>.json`.
+    fn module(dir: &Path, file: &str, id: &str) -> PathBuf {
+        let wasm = dir.join(format!("{file}.wasm"));
+        std::fs::write(&wasm, wat::parse_str(MODULE).unwrap()).unwrap();
+        std::fs::write(
+            dir.join(format!("{file}.json")),
+            format!(r#"{{"id":"{id}","name":"{file}","permissions":["commands"],"commands":[{{"id":"hi","title":"Hi"}}]}}"#),
+        )
+        .unwrap();
+        wasm
+    }
+
+    #[test]
+    fn ids_differing_only_in_case_are_one_plugin() {
+        let src = tempfile::tempdir().unwrap();
+        let upper = module(src.path(), "upper", "Demo");
+        let lower = module(src.path(), "lower", "demo");
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = PluginStore::open(dir.path());
+        store.install(&upper).unwrap();
+        let first = store.get("Demo").unwrap();
+        assert!(same_id(&first.manifest.id, "demo"));
+        store.get_mut("demo").unwrap().state.enabled = true;
+        store
+            .get_mut("demo")
+            .unwrap()
+            .state
+            .query_consents
+            .push("c1".into());
+        // The second id replaces the first, consents and all, and keeps its own module.
+        store.install(&lower).unwrap();
+        assert_eq!(store.plugins.len(), 1);
+        let p = &store.plugins[0];
+        assert_eq!(p.manifest.id, "demo");
+        assert!(!p.state.enabled && p.state.query_consents.is_empty());
+        assert!(p.path.exists(), "the new module is in place");
+        let again = PluginStore::open(dir.path());
+        assert_eq!(again.plugins.len(), 1, "{:?}", again.broken);
+        assert!(again.broken.is_empty(), "{:?}", again.broken);
+    }
+
+    #[test]
+    fn a_module_replaced_on_disk_is_not_run() {
+        let src = tempfile::tempdir().unwrap();
+        let wasm = module(src.path(), "m", "demo.m");
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = PluginStore::open(dir.path());
+        store.install(&wasm).unwrap();
+        let p = store.get("demo.m").unwrap().clone();
+        assert!(read_verified(&p.path, &p.manifest, &p.state.module_hash).is_ok());
+        // Another build swapped in after the store was read.
+        let mut other = std::fs::read(&p.path).unwrap();
+        other.extend_from_slice(&[0, 4, 1, b'x', 0]);
+        std::fs::write(&p.path, other).unwrap();
+        let error = read_verified(&p.path, &p.manifest, &p.state.module_hash).unwrap_err();
+        assert!(matches!(error, PluginError::ModuleChanged(ref id) if id == "demo.m"));
     }
 }

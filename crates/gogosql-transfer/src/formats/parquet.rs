@@ -719,8 +719,31 @@ fn kind_of(column: &ColumnDescriptor) -> ValueKind {
     }
 }
 
+/// The most decimal places a column read from a file may declare. The scale comes from the
+/// file: parquet-rs refuses a negative one or one above the precision, but a BYTE_ARRAY decimal
+/// has no bound on its precision, and every value is padded to the scale, so a crafted footer
+/// could make each value gigabytes long.
+const MAX_READ_DECIMAL_SCALE: i32 = 76;
+
+/// Refuses a decimal column whose scale is negative, above its precision or above
+/// [`MAX_READ_DECIMAL_SCALE`], whatever the library let through.
+fn check_decimal_scale(column: &ColumnDescriptor) -> GgsResult<()> {
+    if kind_of(column) != ValueKind::Decimal {
+        return Ok(());
+    }
+    let scale = column.type_scale();
+    if !(0..=MAX_READ_DECIMAL_SCALE).contains(&scale) || scale > column.type_precision() {
+        return Err(TransferError::ParquetDecimalScale {
+            column: column.path().string(),
+            scale,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// An unscaled big-endian two's complement integer, written with its decimal point.
-fn decimal_text(bytes: &[u8], scale: i32) -> Option<String> {
+fn decimal_text(bytes: &[u8], scale: usize) -> Option<String> {
     if bytes.is_empty() || bytes.len() > 16 {
         return None;
     }
@@ -731,14 +754,10 @@ fn decimal_text(bytes: &[u8], scale: i32) -> Option<String> {
     Some(scaled_text(value, scale))
 }
 
-fn scaled_text(value: i128, scale: i32) -> String {
+/// `value` with `scale` decimal places; the scale was checked by [`check_decimal_scale`].
+fn scaled_text(value: i128, scale: usize) -> String {
     let negative = value < 0;
-    let mut digits = value.unsigned_abs().to_string();
-    // A negative scale counts tens: 123 at scale -2 is 12300.
-    if scale < 0 && value != 0 {
-        digits.extend(std::iter::repeat_n('0', scale.unsigned_abs() as usize));
-    }
-    let scale = scale.max(0) as usize;
+    let digits = value.unsigned_abs().to_string();
     let text = if scale == 0 {
         digits
     } else {
@@ -840,7 +859,8 @@ fn read_column(
 ) -> GgsResult<Vec<Value>> {
     let max_def = column.max_def_level();
     let kind = kind_of(column);
-    let scale = column.type_scale();
+    // Checked when the file was opened: never negative, at most MAX_READ_DECIMAL_SCALE.
+    let scale = usize::try_from(column.type_scale()).unwrap_or(0);
     let or_null = |v: Option<Value>| v.unwrap_or(Value::Null);
     Ok(match reader {
         ColumnReader::BoolColumnReader(r) => read_typed(r, rows, max_def)
@@ -1009,11 +1029,18 @@ impl ParquetSource {
         if columns.iter().any(|c| c.max_rep_level() > 0) {
             return Err(TransferError::ParquetRepeatedColumns.into());
         }
+        for column in &columns {
+            check_decimal_scale(column)?;
+        }
+        // Names spelled alike ignoring case would collide in the target table: the one naming
+        // rule of every reader applies.
+        let names = super::unique_names(columns.iter().map(|c| c.path().string()));
         self.schema = Some(DataSchema {
             columns: columns
                 .iter()
-                .map(|c| DataColumn {
-                    name: c.path().string(),
+                .zip(names)
+                .map(|(c, name)| DataColumn {
+                    name,
                     kind: kind_of(c),
                     is_nullable: c.max_def_level() > 0,
                 })
@@ -1175,13 +1202,28 @@ mod tests {
         assert_eq!(to_unscaled(&Value::Text("abc".into()), 2), None);
         assert_eq!(scaled_text(1250, 2), "12.50");
         assert_eq!(scaled_text(-5, 2), "-0.05");
-        // A negative scale counts tens.
-        assert_eq!(scaled_text(123, -2), "12300");
-        assert_eq!(scaled_text(-7, -1), "-70");
-        assert_eq!(scaled_text(0, -3), "0");
         assert_eq!(
             decimal_text(&(-325i128).to_be_bytes(), 2).as_deref(),
             Some("-3.25")
         );
+    }
+
+    #[test]
+    fn a_decimal_scale_from_the_file_is_bounded() {
+        use parquet::schema::types::ColumnPath;
+        let column = |precision: i32, scale: i32| {
+            let field = Type::primitive_type_builder("d", PhysicalType::BYTE_ARRAY)
+                .with_logical_type(Some(LogicalType::Decimal { scale, precision }))
+                .with_converted_type(ConvertedType::DECIMAL)
+                .with_precision(precision)
+                .with_scale(scale)
+                .build()
+                .unwrap();
+            ColumnDescriptor::new(Arc::new(field), 1, 0, ColumnPath::from("d"))
+        };
+        assert!(check_decimal_scale(&column(38, 4)).is_ok());
+        // The library accepts any precision for a BYTE_ARRAY decimal, so the scale with it.
+        let error = check_decimal_scale(&column(2_000_000_000, 1_000_000_000)).unwrap_err();
+        assert!(format!("{error:?}").contains("GGS-TRF-0041"), "{error:?}");
     }
 }

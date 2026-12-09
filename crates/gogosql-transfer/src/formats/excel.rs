@@ -145,6 +145,15 @@ fn cell_value(data: &Data) -> Value {
     }
 }
 
+/// A cell's position, refused past the most rows and columns a worksheet holds. The reader
+/// takes positions from the file as written, unbounded: a cell at row four billion would make
+/// every row as wide, or the stream emit billions of empty rows, out of a few bytes.
+fn cell_position((row, column): (u32, u32)) -> GgsResult<(u32, u32)> {
+    super::check_sheet_row(row as usize)?;
+    super::check_sheet_columns(column as usize + 1)?;
+    Ok((row, column))
+}
+
 /// Where a sheet's values are: the first and last rows and columns holding one.
 #[derive(Debug, Clone, Copy)]
 struct Bounds {
@@ -205,7 +214,7 @@ impl ExcelRead {
                 if matches!(cell.get_value(), DataRef::Empty) {
                     continue;
                 }
-                let (row, column) = cell.get_position();
+                let (row, column) = cell_position(cell.get_position())?;
                 let b = bounds.get_or_insert(Bounds {
                     first_row: row,
                     last_row: row,
@@ -262,7 +271,7 @@ impl ExcelRead {
             if matches!(cell.get_value(), DataRef::Empty) {
                 continue;
             }
-            let (row, column) = cell.get_position();
+            let (row, column) = cell_position(cell.get_position())?;
             if self.past_limit(bounds.first_row, row) || row > bounds.last_row {
                 break;
             }

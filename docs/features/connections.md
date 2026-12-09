@@ -71,8 +71,12 @@ Reaches a database server through an SSH host.
     (`a,b`), each reached through the one before it, as `ProxyJump` in the SSH configuration is.
   - In the SSH configuration, `HostName` and `IdentityFile` expand `%h`, `%n`, `%p`, `%r`, `%u`
     and `%%`. `Include` directives are read in place: a relative path is under `~/.ssh`, `~`
-    is the home folder, `*` and `?` match file names (read in name order), and includes nest
-    up to 16 levels. A jump host takes its own configured user, else the local user.
+    is the home folder, `*` and `?` match file names (read in name order), includes nest
+    up to 16 levels, and each file is read at most once. `Host` blocks and `Match` blocks with
+    `all`, `host` (the configured host name) and `originalhost` (the name as typed) apply, each
+    criterion negatable with `!` and taking comma-separated patterns; a `Match` block with any
+    other criterion (`exec`, `user`, `localuser`, `canonical`, `final`, `tagged`…) is treated as
+    not matching, and no command of the configuration is ever run. A jump host takes its own configured user, else the local user.
   - **Jump host authentication** sets how the first jump host signs in, separately from the
     target: **SSH agent and key files** (the default: the agent, then the jump host's
     `IdentityFile`s from the SSH configuration, else the usual key files of `~/.ssh`), **Key
@@ -105,7 +109,8 @@ Connects through a SOCKS5 proxy, alone or together with the SSH tunnel.
 
 - **Where:** SOCKS proxy tab, **Connect through a SOCKS5 proxy**.
 - **How:** a host name is sent to the proxy to resolve, as your network would; an IPv4 or IPv6
-  address (`10.0.0.5`, `::1`) is sent as an address, which strict proxies require.
+  address (`10.0.0.5`, `::1`) is sent as an address, which strict proxies require. A password
+  without a user name, or an empty target host, is refused before connecting.
 - **Engines:** network engines.
 
 ## SSL certificates

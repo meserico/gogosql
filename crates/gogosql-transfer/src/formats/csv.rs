@@ -130,6 +130,12 @@ impl CsvSource {
     /// file exported from a table import back into it unchanged, and what every other tool does.
     fn to_row(&self, record: &csv::ByteRecord, columns: usize) -> GgsResult<DataRow> {
         let line = record.position().map_or(0, |p| p.line());
+        // Without a header the first row sets the columns; a longer row would lose its last
+        // fields without a word, so it stops the read naming its line. (With a header, extra
+        // fields past the named columns have no name to go under either.)
+        if record.len() > columns && record.iter().skip(columns).any(|f| !f.is_empty()) {
+            return Err(TransferError::CsvRowTooWide { line, columns }.into());
+        }
         (0..columns)
             .map(|i| {
                 let Some(raw) = record.get(i) else {
@@ -255,6 +261,17 @@ impl CsvSink {
         })
     }
 
+    /// Text as written with the formula guard on: one starting with `=`, `+`, `-`, `@`, a tab
+    /// or a carriage return is prefixed with `'`, so a spreadsheet shows it rather than runs it.
+    /// The one rule for header names and text values.
+    fn guarded<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.formula_guard && text.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+            std::borrow::Cow::Owned(format!("'{text}"))
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        }
+    }
+
     fn put(&mut self, text: &str) -> GgsResult<()> {
         self.bytes.clear();
         self.encoding.encode_into(text, &mut self.bytes)?;
@@ -307,8 +324,13 @@ impl DataSink for CsvSink {
         if !self.has_header {
             return Ok(());
         }
-        let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
-        self.write_record(names.into_iter())
+        // A header is opened by the spreadsheet like any other cell: guarded the same way.
+        let names: Vec<String> = schema
+            .columns
+            .iter()
+            .map(|c| self.guarded(&c.name).into_owned())
+            .collect();
+        self.write_record(names.iter().map(String::as_str))
     }
 
     fn write(&mut self, rows: &[DataRow], cancel: &CancellationToken) -> GgsResult<()> {
@@ -318,12 +340,7 @@ impl DataSink for CsvSink {
             let cells: Vec<String> = (0..self.columns)
                 .map(|i| match row.get(i) {
                     None | Some(Value::Null) => self.null_text.clone(),
-                    Some(Value::Text(t))
-                        if self.formula_guard
-                            && t.starts_with(['=', '+', '-', '@', '\t', '\r']) =>
-                    {
-                        format!("'{t}")
-                    }
+                    Some(Value::Text(t)) => self.guarded(t).into_owned(),
                     Some(v) => format_value(v),
                 })
                 .collect();

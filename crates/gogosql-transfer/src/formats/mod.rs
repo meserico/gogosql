@@ -55,7 +55,7 @@ pub(crate) fn check_sheet_row(row: usize) -> gogosql_abstractions::GgsResult<()>
 /// The one rule for the column names a file's header gives: a blank name becomes `columnN` (its
 /// position), and names spelled alike ignoring case are made unique by suffixing `_2`, `_3`, ...,
 /// since two headers spelled alike would key one column over the other. Every reader (CSV, fixed
-/// width, Excel, Calc) and the shape of a query's result go through it.
+/// width, Excel, Calc, JSON, XML, Parquet) and the shape of a query's result go through it.
 pub(crate) fn unique_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut taken = std::collections::HashSet::new();
     names

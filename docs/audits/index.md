@@ -289,3 +289,4 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | Audit | High | Medium | Low | Status |
 |---|---|---|---|---|
 | [Transfer: service and database copy (cycle 34)](2026-12-09-c34-transfer-service-copy.md) | 0 | 3 | 2 | Fixed |
+| [Transfer formats, tunnel and plugins (cycle 34)](2026-12-09-c34-formats-tunnel-plugins.md) | 0 | 4 | 9 | Fixed |

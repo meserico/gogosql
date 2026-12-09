@@ -12,4 +12,6 @@ pub use host::{
     Effects, Entry, ExportStream, Invocation, LimitedWriter, Limits, QueryFn, UiFn, export_grid,
 };
 pub use manifest::{CommandSpec, ExportFormatSpec, Manifest, Permission, SettingKind, SettingSpec};
-pub use store::{Installed, PluginState, PluginStore, PreparedInstall, StateSnapshot};
+pub use store::{
+    Installed, PluginState, PluginStore, PreparedInstall, StateSnapshot, read_verified, same_id,
+};

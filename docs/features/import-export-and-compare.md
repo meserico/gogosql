@@ -42,7 +42,10 @@ confirm; transfers and comparisons run in the background with a live log.
   several objects never use a name Windows reserves for a device (`CON`, `NUL`, `COM1`…): such a
   name gets a `_` after it; the `{table}` of a template follows the same rule. A SQL INSERT
   script of a table inserts into its schema-qualified name, also when several tables go into one
-  script; a dot inside a table's own name stays part of it. On Oracle a text longer than the
+  script; a dot inside a table's own name stays part of it. A part of a typed table name that is
+  already quoted (`"a.b"`, `[a.b]`, `` `a.b` ``) is kept as written only when every closing quote
+  inside it is doubled; otherwise the whole part is quoted again, so a name cannot end the
+  statement. On Oracle a text longer than the
   4000 bytes a literal may hold is written as a concatenation of `TO_CLOB` pieces, and an
   INSERT holding a binary value over 2000 bytes becomes a PL/SQL block (ended by a `/` line)
   that builds the value with `DBMS_LOB.APPEND` and then inserts it. The same holds for Copy as SQL INSERT, the shopping cart's INSERT script, the generated test data and data copies into Oracle. A script with Structure and data on SQL
@@ -64,7 +67,8 @@ confirm; transfers and comparisons run in the background with a live log.
   longer values being cut, and more widths than columns is refused. CSV and fixed-width text
   are written in the chosen Encoding (utf-8, utf-8-bom, latin1); a character Latin-1 cannot
   hold stops the export with an error naming it rather than becoming `?`. Formula protection in
-  CSV also covers values starting with a tab or a carriage return. Excel cells hold numbers,
+  CSV also covers values starting with a tab or a carriage return, and the header row. An XML
+  element name keeps only the characters XML allows in a name (`m²` becomes `<m_ name="m²">`). Excel cells hold numbers,
   booleans, dates and times as such; a date Excel cannot hold (before 1900 or after 9999, such
   as the `0001-01-01` placeholder) is written as its ISO text. A table named `History`, a name
   Excel reserves, gets the sheet `History (2)`. LibreOffice Calc cells are typed the same way
@@ -147,7 +151,11 @@ confirm; transfers and comparisons run in the background with a live log.
     too) and is left out on Oracle. A target named with its database (`otherdb.dbo.t` on SQL
     Server) is read from that database's catalogue.
   - Header names: a blank one becomes `columnN`, and names spelled alike ignoring case get
-    `_2`, `_3`… (CSV, fixed-width text, Excel and Calc alike). The CSV delimiter must be one
+    `_2`, `_3`… (CSV, fixed-width text, Excel, Calc, JSON keys, XML elements and Parquet
+    columns alike). XML cells of different namespaces with one local name (`<a:x>`, `<b:x>`)
+    are two columns (`x`, `x_2`). A CSV row with more non-empty fields than the columns set by
+    the first row stops the read naming its line (`GGS-TRF-0042`), rather than losing its last
+    values. The CSV delimiter must be one
     ASCII character other than a letter, a digit, the quote or a line break, for reading and
     writing alike (`GGS-TRF-0024`).
   - Numbers are kept exact: a JSON number of any length (up to 1000 digits on each side of the
@@ -177,9 +185,14 @@ confirm; transfers and comparisons run in the background with a live log.
     by its exact name first (`ID` and `id` may be two columns).
   - Every JSON record must be an object of named values: an array or a lone value has no names
     to map, so the read stops with `GGS-TRF-0034` naming the record rather than importing it as
-    an empty row. A LibreOffice Calc row expanded past 256 MB by repeated cells or by runs of
+    an empty row. A JSON record longer than 256 MB is refused (`GGS-TRF-0040`), since a record is
+    held whole while it is read. A LibreOffice Calc row expanded past 256 MB by repeated cells or by runs of
     spaces (`text:s`) is refused (`GGS-TRF-0020`). Parquet writes date columns as dates (its
-    DATE type), and a decimal with a negative scale reads as its whole value.
+    DATE type). A Parquet decimal column whose scale is negative, above its precision or above
+    76 is refused (`GGS-TRF-0041`). An Excel cell past the last row or column a worksheet holds
+    (1,048,576 rows, 16,384 columns) stops the read (`GGS-TRF-0019`, `GGS-TRF-0018`). If the
+    background reader of an Excel or Calc sheet stops before the end of the sheet, the read
+    fails (`GGS-TRF-0039`) rather than importing the rows read so far as the whole sheet.
   - Files are read as a stream: JSON and XML hold one record at a time, Parquet reads the
     columns of a row group together a batch of rows at a time (and the preview stops at its
     rows),

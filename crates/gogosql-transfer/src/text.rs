@@ -230,24 +230,36 @@ fn cut(text: &str, max_length: usize) -> String {
     }
 }
 
-/// Turns a column name into a legal XML element name.
+/// Whether `c` may start an XML 1.0 name (the NameStartChar production, without `:`, which
+/// would make the name a namespace prefix).
+fn is_xml_name_start(c: char) -> bool {
+    matches!(c,
+        'A'..='Z' | '_' | 'a'..='z'
+        | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}' | '\u{F8}'..='\u{2FF}'
+        | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}'
+        | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}'
+        | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}' | '\u{10000}'..='\u{EFFFF}')
+}
+
+/// Whether `c` may follow the first character of an XML 1.0 name (NameChar, without `:`).
+fn is_xml_name_char(c: char) -> bool {
+    is_xml_name_start(c)
+        || matches!(c,
+            '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')
+}
+
+/// Turns a column name into a legal XML element name: by the XML 1.0 productions, not by what
+/// Unicode calls alphanumeric (`²` is a digit to Unicode and no name character to XML).
 pub fn to_element_name(name: &str) -> String {
     if name.is_empty() {
         return "column".into();
     }
     let mut out: String = name
         .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '_' | '-' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
+        .map(|c| if is_xml_name_char(c) { c } else { '_' })
         .collect();
-    // An XML name may not start with a digit, a dot or a hyphen.
-    let first = out.chars().next().unwrap_or('_');
-    if !first.is_alphabetic() && first != '_' {
+    // An XML name may not start with a digit, a dot, a hyphen or a combining mark.
+    if !out.chars().next().is_some_and(is_xml_name_start) {
         out.insert(0, '_');
     }
     out
@@ -501,6 +513,11 @@ mod tests {
         assert_eq!(to_element_name("2024"), "_2024");
         assert_eq!(to_element_name(""), "column");
         assert_eq!(to_element_name("name"), "name");
+        // Unicode digits and symbols that XML does not take as name characters.
+        assert_eq!(to_element_name("m²"), "m_");
+        assert_eq!(to_element_name("½x"), "_x");
+        assert_eq!(to_element_name("città"), "città");
+        assert_eq!(to_element_name("\u{300}a"), "_\u{300}a");
     }
 
     #[test]

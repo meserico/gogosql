@@ -9,7 +9,7 @@ use crate::format::*;
 use crate::text::{NEW_LINE, format_double, format_value, parse_exact_decimal};
 use gogosql_abstractions::{
     CancellationToken, DataColumn, DataRow, DataSchema, FormatId, FormatOptions, FormatSetting,
-    GgsResult, Value, ValueKind, base64_lite,
+    GgsError, GgsResult, Value, ValueKind, base64_lite,
 };
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
@@ -375,6 +375,9 @@ fn write_raw(value: &Json, out: &mut String) {
 /// elements of a top-level array, or a sequence of top-level values (one object per line, or a
 /// single object spread over several lines). The layout is detected rather than asked for: the
 /// file already says which it is. **Iterator** (GoF) over the file's records.
+/// The most bytes one record may take: 256 MiB, as one row of a sheet may expand to.
+const MAX_RECORD_BYTES: usize = 1 << 28;
+
 struct RecordScanner<R> {
     reader: R,
     /// `None` until the first byte was looked at.
@@ -386,6 +389,10 @@ struct RecordScanner<R> {
     offset: u64,
     /// The bytes of the current record, kept between records so none allocates.
     value: Vec<u8>,
+    /// Records read so far, to name one that is too large.
+    records: u64,
+    /// The most bytes one record may take: [`MAX_RECORD_BYTES`].
+    limit: usize,
 }
 
 impl<R: BufRead> RecordScanner<R> {
@@ -397,15 +404,35 @@ impl<R: BufRead> RecordScanner<R> {
             done: false,
             offset: 0,
             value: Vec::new(),
+            records: 0,
+            limit: MAX_RECORD_BYTES,
         }
     }
 
-    fn error(&self, what: &str) -> String {
-        format!("The JSON is not valid at position {}: {what}.", self.offset)
+    fn error(&self, what: &str) -> GgsError {
+        file_not_valid(
+            "Format_Json",
+            format!("The JSON is not valid at position {}: {what}.", self.offset),
+        )
     }
 
-    fn peek(&mut self) -> Result<Option<u8>, String> {
-        let buffer = self.reader.fill_buf().map_err(|e| e.to_string())?;
+    /// Appends a byte of the current record, refusing a record past [`MAX_RECORD_BYTES`]: one
+    /// record is held whole (its bytes, then its parsed tree), so a file that is one huge object
+    /// must stop with an error rather than exhaust the memory.
+    fn keep(&mut self, byte: u8) -> GgsResult<()> {
+        if self.value.len() >= self.limit {
+            return Err(TransferError::JsonRecordTooLarge {
+                record: self.records + 1,
+                max: self.limit,
+            }
+            .into());
+        }
+        self.value.push(byte);
+        Ok(())
+    }
+
+    fn peek(&mut self) -> GgsResult<Option<u8>> {
+        let buffer = self.reader.fill_buf().map_err(io_error)?;
         Ok(buffer.first().copied())
     }
 
@@ -415,7 +442,7 @@ impl<R: BufRead> RecordScanner<R> {
     }
 
     /// The next byte, consumed; an error at the end of the file.
-    fn take(&mut self) -> Result<u8, String> {
+    fn take(&mut self) -> GgsResult<u8> {
         let byte = self
             .peek()?
             .ok_or_else(|| self.error("the text ends too early"))?;
@@ -423,7 +450,7 @@ impl<R: BufRead> RecordScanner<R> {
         Ok(byte)
     }
 
-    fn skip_ws(&mut self) -> Result<Option<u8>, String> {
+    fn skip_ws(&mut self) -> GgsResult<Option<u8>> {
         while let Some(b) = self.peek()? {
             if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
                 return Ok(Some(b));
@@ -436,12 +463,10 @@ impl<R: BufRead> RecordScanner<R> {
     /// The next record, `None` at the end of the file. Its bytes are decoded by the importers'
     /// one strict UTF-8 rule: a Latin-1 file fails with a coded error naming the record.
     fn next_record(&mut self) -> GgsResult<Option<Json>> {
-        let Some(start) = self
-            .next_value()
-            .map_err(|e| file_not_valid("Format_Json", e))?
-        else {
+        let Some(start) = self.next_value()? else {
             return Ok(None);
         };
+        self.records += 1;
         let text = decode(&self.value, TextAt::Byte(start))?;
         Parser::new(text).document().map(Some).map_err(|e| {
             file_not_valid(
@@ -453,7 +478,7 @@ impl<R: BufRead> RecordScanner<R> {
 
     /// Copies the next record's bytes into `self.value` and returns the byte it starts at;
     /// `None` at the end of the file.
-    fn next_value(&mut self) -> Result<Option<u64>, String> {
+    fn next_value(&mut self) -> GgsResult<Option<u64>> {
         if self.done {
             return Ok(None);
         }
@@ -462,7 +487,7 @@ impl<R: BufRead> RecordScanner<R> {
             if self
                 .reader
                 .fill_buf()
-                .map_err(|e| e.to_string())?
+                .map_err(io_error)?
                 .starts_with(&[0xEF, 0xBB, 0xBF])
             {
                 self.reader.consume(3);
@@ -507,22 +532,22 @@ impl<R: BufRead> RecordScanner<R> {
 
     /// Copies the bytes of one value into `self.value`, following strings and nesting only as
     /// far as needed to find where it ends; [`Parser`] then reads it.
-    fn read_value(&mut self) -> Result<(), String> {
+    fn read_value(&mut self) -> GgsResult<()> {
         self.value.clear();
         let first = self.take()?;
-        self.value.push(first);
+        self.keep(first)?;
         match first {
             b'{' | b'[' => {
                 let mut depth = 1usize;
                 let mut in_string = false;
                 while depth > 0 {
                     let b = self.take()?;
-                    self.value.push(b);
+                    self.keep(b)?;
                     if in_string {
                         match b {
                             b'\\' => {
                                 let escaped = self.take()?;
-                                self.value.push(escaped);
+                                self.keep(escaped)?;
                             }
                             b'"' => in_string = false,
                             _ => {}
@@ -539,11 +564,11 @@ impl<R: BufRead> RecordScanner<R> {
             }
             b'"' => loop {
                 let b = self.take()?;
-                self.value.push(b);
+                self.keep(b)?;
                 match b {
                     b'\\' => {
                         let escaped = self.take()?;
-                        self.value.push(escaped);
+                        self.keep(escaped)?;
                     }
                     b'"' => break,
                     _ => {}
@@ -554,7 +579,7 @@ impl<R: BufRead> RecordScanner<R> {
                     if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}') {
                         break;
                     }
-                    self.value.push(b);
+                    self.keep(b)?;
                     self.bump();
                 }
             }
@@ -617,7 +642,9 @@ impl JsonSource {
         }
         reader.seek(SeekFrom::Start(0)).map_err(io_error)?;
         self.schema = Some(DataSchema {
-            columns: names
+            // Keys spelled alike ignoring case, or blank, would collide in the target table: the
+            // one naming rule of every reader applies. The index still maps the file's own key.
+            columns: super::unique_names(names)
                 .into_iter()
                 .map(|name| DataColumn {
                     name,
@@ -948,5 +975,35 @@ mod tests {
             to_value(&records[0][0].1),
             Value::Text("a\"b\u{e9}\u{1F600}\n".into())
         );
+    }
+
+    #[test]
+    fn a_record_past_the_size_limit_is_refused() {
+        let text = br#"[{"a":1},{"a":"a long value"}]"#;
+        let mut scanner = RecordScanner::new(&text[..]);
+        scanner.limit = 12;
+        assert!(scanner.next_record().unwrap().is_some());
+        let error = scanner.next_record().unwrap_err();
+        assert!(format!("{error:?}").contains("GGS-TRF-0040"), "{error:?}");
+    }
+
+    #[test]
+    fn keys_spelled_alike_become_distinct_columns() {
+        let json = r#"[{"Id":1,"id":2,"":3}]"#;
+        let mut source = JsonSource {
+            input: Some(Box::new(std::io::Cursor::new(json.as_bytes().to_vec()))),
+            records: None,
+            schema: None,
+            index: HashMap::new(),
+            row_limit: None,
+            records_read: 0,
+        };
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            source.read_schema(&cancel).unwrap().names(),
+            ["Id", "id_2", "column3"]
+        );
+        let rows = source.read_batch(10, &cancel).unwrap().unwrap();
+        assert_eq!(rows[0], [Value::Int(1), Value::Int(2), Value::Int(3)]);
     }
 }

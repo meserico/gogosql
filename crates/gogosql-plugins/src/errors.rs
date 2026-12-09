@@ -32,6 +32,9 @@ pub enum PluginError {
     InvalidSetting { format: String, setting: String },
     /// Another module already has this id (the module file kept, the id).
     IdTaken { id: String, kept: String },
+    /// The module file of a plugin is no longer the build the user enabled (the plugin id): it
+    /// was replaced on disk after the store read it.
+    ModuleChanged(String),
     /// The module does not compile.
     ModuleInvalid(String),
     /// The module imports a function the host does not offer.
@@ -91,6 +94,10 @@ impl std::fmt::Display for PluginError {
             E::InvalidSetting { format, setting } => write!(
                 f,
                 "manifest: invalid setting '{setting}' of export format '{format}'"
+            ),
+            E::ModuleChanged(id) => write!(
+                f,
+                "the module of '{id}' changed on disk since it was enabled; it is not run"
             ),
             E::IdTaken { id, kept } => {
                 write!(
@@ -161,6 +168,7 @@ impl From<PluginError> for GgsError {
             E::IdTaken { id, kept } => detail("GGS-PLG-0011", "Error_PluginIdTaken")
                 .arg(id)
                 .arg(kept),
+            E::ModuleChanged(id) => detail("GGS-PLG-0012", "Error_PluginModuleChanged").arg(id),
             E::ModuleInvalid(d) => detail("GGS-PLG-0020", "Error_PluginModuleInvalid").arg(d),
             E::ForbiddenImport(n) => detail("GGS-PLG-0021", "Error_PluginForbiddenImport").arg(n),
             E::MissingExport(n) => detail("GGS-PLG-0022", "Error_PluginMissingExport").arg(n),

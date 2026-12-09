@@ -1118,3 +1118,124 @@ fn a_workbook_is_streamed_from_where_its_values_are_with_gaps_kept() {
     assert!(rows[2][0].is_null());
     assert_eq!(shown(&rows[2][1]), "x");
 }
+
+/// The code of a failed read, from its debug form.
+fn error_code(result: gogosql_abstractions::GgsResult<(DataSchema, Vec<DataRow>)>) -> String {
+    format!("{:?}", result.expect_err("the read was expected to fail"))
+}
+
+#[test]
+fn csv_guards_the_header_as_well_as_the_values() {
+    let format = CsvDataFormat;
+    let mut options = format.create_options();
+    options.set(csv::FORMULA_GUARD_SETTING, "true");
+    let file = TempFile::new(&format);
+    write_with(
+        &format,
+        &file.0,
+        &options,
+        &text_schema(&["=HYPERLINK(1)", "plain"]),
+        &[texts(&[Some("@cmd"), Some("ok")])],
+    );
+    let text = std::fs::read_to_string(&file.0).unwrap();
+    assert!(
+        text.starts_with("'=HYPERLINK(1),plain\r\n'@cmd,ok\r\n"),
+        "{text}"
+    );
+}
+
+#[test]
+fn csv_refuses_a_row_wider_than_its_columns() {
+    let format = CsvDataFormat;
+    let mut options = format.create_options();
+    options.set(csv::HAS_HEADER_SETTING, "false");
+    let file = TempFile::new(&format);
+    std::fs::write(&file.0, "a,b\nc,d,e\n").unwrap();
+    assert!(error_code(read(&format, &file.0, Some(&options))).contains("GGS-TRF-0042"));
+    // Empty trailing fields lose nothing and are read.
+    std::fs::write(&file.0, "a,b\nc,d,\n").unwrap();
+    assert_eq!(read(&format, &file.0, Some(&options)).unwrap().1.len(), 2);
+}
+
+#[test]
+fn xml_keeps_cells_of_different_namespaces_apart() {
+    let format = XmlDataFormat;
+    let file = TempFile::new(&format);
+    std::fs::write(
+        &file.0,
+        r#"<rows xmlns:a="urn:a" xmlns:b="urn:b"><row><a:x>1</a:x><b:x>2</b:x></row></rows>"#,
+    )
+    .unwrap();
+    let (schema, rows) = read(&format, &file.0, None).unwrap();
+    assert_eq!(schema.names(), ["x", "x_2"]);
+    assert_eq!(rows[0], texts(&[Some("1"), Some("2")]));
+}
+
+#[test]
+fn xml_names_of_unicode_symbols_still_make_a_valid_document() {
+    let format = XmlDataFormat;
+    let file = TempFile::new(&format);
+    write_with(
+        &format,
+        &file.0,
+        &format.create_options(),
+        &text_schema(&["m²"]),
+        &[texts(&[Some("4")])],
+    );
+    // `²` is a digit to Unicode but no XML name character.
+    let text = std::fs::read_to_string(&file.0).unwrap();
+    assert!(text.contains("<m_ name=\"m²\">4</m_>"), "{text}");
+    let (schema, rows) = read(&format, &file.0, None).unwrap();
+    assert_eq!(schema.names(), ["m²"]);
+    assert_eq!(rows[0], texts(&[Some("4")]));
+}
+
+#[test]
+fn excel_refuses_a_cell_past_the_last_column() {
+    use std::io::{Read, Write};
+    let format = ExcelDataFormat;
+    let file = TempFile::new(&format);
+    write_with(
+        &format,
+        &file.0,
+        &format.create_options(),
+        &text_schema(&["a", "b"]),
+        &[texts(&[Some("1"), Some("2")])],
+    );
+    // Move the cell B2 to column XFE, one past the last a worksheet holds.
+    let mut archive = zip::ZipArchive::new(File::open(&file.0).unwrap()).unwrap();
+    let crafted = TempFile::new(&format);
+    let mut out = zip::ZipWriter::new(File::create(&crafted.0).unwrap());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().to_string();
+        let mut bytes = Vec::new();
+        entry.read_to_end(&mut bytes).unwrap();
+        if name == "xl/worksheets/sheet1.xml" {
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(text.contains("r=\"B2\""), "{text}");
+            bytes = text.replace("r=\"B2\"", "r=\"XFE2\"").into_bytes();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        out.write_all(&bytes).unwrap();
+    }
+    out.finish().unwrap();
+    assert!(error_code(read(&format, &crafted.0, None)).contains("GGS-TRF-0018"));
+}
+
+#[test]
+fn parquet_column_names_spelled_alike_are_made_unique() {
+    let format = ParquetDataFormat;
+    let file = TempFile::new(&format);
+    write_with(
+        &format,
+        &file.0,
+        &format.create_options(),
+        &text_schema(&["Id", "id"]),
+        &[texts(&[Some("1"), Some("2")])],
+    );
+    let (schema, rows) = read(&format, &file.0, None).unwrap();
+    assert_eq!(schema.names(), ["Id", "id_2"]);
+    assert_eq!(rows[0], texts(&[Some("1"), Some("2")]));
+}

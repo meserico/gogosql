@@ -7,6 +7,7 @@
 //! thread and hands over the header, then the rows, through a bounded channel. Dropping the
 //! source stops the thread at its next row.
 
+use crate::errors::TransferError;
 use crate::format::{check, not_supported};
 use gogosql_abstractions::{
     CancellationToken, DataColumn, DataRow, DataSchema, GgsResult, Value, ValueKind,
@@ -20,6 +21,8 @@ const PIPE_ROWS: usize = 1024;
 enum Item {
     Columns(Vec<String>),
     Row(Vec<Value>),
+    /// The reader finished the sheet: a channel closed without it means the thread failed.
+    End,
 }
 
 /// What the reader thread hands rows over with.
@@ -55,9 +58,7 @@ impl SheetStream {
         let spawned = std::thread::Builder::new()
             .name("gogosql-sheet-reader".into())
             .spawn(move || {
-                if let Err(e) = read(&rows) {
-                    let _ = rows.sender.send(Err(e));
-                }
+                let _ = rows.sender.send(read(&rows).map(|()| Item::End));
             });
         let receiver = match spawned {
             Ok(_) => receiver,
@@ -82,6 +83,10 @@ impl SheetStream {
         }
         let names = match self.receiver.recv() {
             Ok(Ok(Item::Columns(names))) => names,
+            Ok(Ok(Item::End)) => {
+                self.finished = true;
+                Vec::new()
+            }
             Ok(Ok(Item::Row(_))) => {
                 // Nothing after this is read: a later batch must not wait on the reader.
                 self.finished = true;
@@ -94,7 +99,7 @@ impl SheetStream {
             // The reader ended without a word: a sheet with nothing in it.
             Err(_) => {
                 self.finished = true;
-                Vec::new()
+                return Err(TransferError::SheetReaderStopped.into());
             }
         };
         let schema = DataSchema {
@@ -127,11 +132,15 @@ impl SheetStream {
                     batch.push(cells);
                 }
                 Ok(Ok(Item::Columns(_))) => {}
+                Ok(Ok(Item::End)) => self.finished = true,
                 Ok(Err(e)) => {
                     self.finished = true;
                     return Err(e);
                 }
-                Err(_) => self.finished = true,
+                Err(_) => {
+                    self.finished = true;
+                    return Err(TransferError::SheetReaderStopped.into());
+                }
             }
         }
         Ok(if batch.is_empty() { None } else { Some(batch) })
@@ -157,6 +166,33 @@ mod tests {
         assert_eq!(first, vec![vec![Value::Text("1".into()), Value::Null]]);
         assert!(stream.read_batch(10, &cancel).is_err());
         assert!(stream.read_batch(10, &cancel).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_reader_that_stops_without_finishing_is_an_error_not_the_end() {
+        let mut stream = SheetStream::spawn(|out| {
+            out.columns(vec!["a".into()]);
+            out.row(vec![Value::Text("1".into())]);
+            panic!("the reader failed");
+        });
+        let cancel = CancellationToken::new();
+        assert_eq!(stream.schema().unwrap().columns.len(), 1);
+        let mut rows = 0;
+        let error = loop {
+            match stream.read_batch(10, &cancel) {
+                Ok(Some(batch)) => rows += batch.len(),
+                Ok(None) => panic!("a stopped reader read as a complete sheet"),
+                Err(e) => break e,
+            }
+        };
+        assert!(rows <= 1);
+        assert!(format!("{error:?}").contains("GGS-TRF-0039"), "{error:?}");
+
+        let mut done = SheetStream::spawn(|out| {
+            out.columns(vec!["a".into()]);
+            Ok(())
+        });
+        assert!(done.read_batch(10, &cancel).unwrap().is_none());
     }
 
     #[test]

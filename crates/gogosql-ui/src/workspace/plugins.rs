@@ -64,7 +64,7 @@ struct ExportRequest {
     name: String,
     manifest: Manifest,
     /// The module file: read (or taken from [`modules`]) by the export worker.
-    wasm: std::path::PathBuf,
+    wasm: modules::ModuleFile,
     format: gogosql_plugins::ExportFormatSpec,
     columns: Vec<String>,
     rows: Vec<serde_json::Value>,
@@ -366,7 +366,7 @@ pub fn run(state: &mut AppState, plugin: &str, entry: Entry, context: RunContext
     let Some((manifest, path)) = with_store(state, |s| {
         s.get(plugin)
             .filter(|p| p.state.enabled)
-            .map(|p| (p.manifest.clone(), p.path.clone()))
+            .map(|p| (p.manifest.clone(), modules::ModuleFile::of(p)))
     })
     .flatten() else {
         return;
@@ -416,7 +416,7 @@ pub fn run(state: &mut AppState, plugin: &str, entry: Entry, context: RunContext
     std::thread::Builder::new()
         .name(format!("plugin {}", manifest.id))
         .spawn(move || {
-            let result = modules::load(&path).and_then(|(wasm, _)| {
+            let result = modules::load(&path, &run_manifest).and_then(|(wasm, _)| {
                 gogosql_plugins::host::run(
                     &wasm,
                     &run_manifest,
@@ -481,7 +481,7 @@ fn ui_fn(ctx: egui::Context, plugin: String) -> gogosql_plugins::UiFn {
 fn start_export(
     state: &mut AppState,
     manifest: &Manifest,
-    wasm: std::path::PathBuf,
+    wasm: modules::ModuleFile,
     format: &str,
     grid: Option<&str>,
 ) {
@@ -615,7 +615,7 @@ fn write_export(
     cancel: &CancellationToken,
 ) -> Result<Effects, PluginError> {
     use std::io::Write;
-    let (wasm, _) = modules::load(&request.wasm)?;
+    let (wasm, _) = modules::load(&request.wasm, &request.manifest)?;
     let file = std::fs::File::create(path)?;
     let mut out = gogosql_plugins::LimitedWriter::new(std::io::BufWriter::new(file), request.limit);
     let effects = gogosql_plugins::export_grid(
@@ -1358,7 +1358,7 @@ fn intern_extension(ext: &str) -> &'static [&'static str] {
 /// **Proxy** (GoF) over the plugin modules on disk: each is read once, off the UI thread, and
 /// kept with whether it streams until an install replaces the file ([`forget`]).
 mod modules {
-    use gogosql_plugins::PluginError;
+    use gogosql_plugins::{Installed, Manifest, PluginError};
     use parking_lot::Mutex;
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
@@ -1366,10 +1366,31 @@ mod modules {
 
     type Module = (Arc<Vec<u8>>, bool);
 
+    /// Where a plugin's module is and which build it must be: a run reads it only when its
+    /// bytes still have the fingerprint the store recorded.
+    #[derive(Clone, Debug)]
+    pub struct ModuleFile {
+        pub path: PathBuf,
+        pub hash: String,
+    }
+
+    impl ModuleFile {
+        pub fn of(installed: &Installed) -> Self {
+            Self {
+                path: installed.path.clone(),
+                hash: installed.state.module_hash.clone(),
+            }
+        }
+    }
+
     #[derive(Default)]
     struct Cache {
-        loaded: HashMap<PathBuf, Module>,
+        /// Each module with the fingerprint it was verified against.
+        loaded: HashMap<PathBuf, (Module, String)>,
         loading: HashSet<PathBuf>,
+        /// Modules whose read failed, with the fingerprint asked for: not read again every
+        /// frame, only once [`forget`] says the file changed or another build is asked for.
+        failed: HashMap<PathBuf, String>,
         /// Bumped by [`forget`]: a read that began before an install replaced the file does
         /// not cache the old bytes.
         generations: HashMap<PathBuf, u64>,
@@ -1381,30 +1402,44 @@ mod modules {
         f(CACHE.lock().get_or_insert_with(Cache::default))
     }
 
-    /// The module, read now if it is not cached. Called only off the UI thread.
-    pub fn load(path: &Path) -> Result<Module, PluginError> {
+    /// The cached module of `path`, when it was verified against `hash`.
+    fn hit(c: &Cache, path: &Path, hash: &str) -> Option<Module> {
+        c.loaded
+            .get(path)
+            .filter(|(_, verified)| verified == hash)
+            .map(|(m, _)| m.clone())
+    }
+
+    /// The module, read and verified now if it is not cached. Called only off the UI thread.
+    pub fn load(file: &ModuleFile, manifest: &Manifest) -> Result<Module, PluginError> {
+        read(&file.path, &file.hash, manifest)
+    }
+
+    fn read(path: &Path, hash: &str, manifest: &Manifest) -> Result<Module, PluginError> {
         let generation = match with(|c| {
-            c.loaded
-                .get(path)
-                .cloned()
-                .ok_or_else(|| c.generations.get(path).copied().unwrap_or(0))
+            hit(c, path, hash).ok_or_else(|| c.generations.get(path).copied().unwrap_or(0))
         }) {
             Ok(m) => return Ok(m),
             Err(generation) => generation,
         };
-        let wasm =
-            std::fs::read(path).map_err(|e| PluginError::Io(format!("{}: {e}", path.display())));
-        let module = wasm.map(|w| {
+        let module = gogosql_plugins::read_verified(path, manifest, hash).map(|w| {
             let streaming = gogosql_plugins::host::supports_streaming(&w);
             (Arc::new(w), streaming)
         });
         with(|c| {
             c.loading.remove(path);
             let current = c.generations.get(path).copied().unwrap_or(0);
-            if let Ok(m) = &module
-                && current == generation
-            {
-                c.loaded.insert(path.to_path_buf(), m.clone());
+            if current == generation {
+                match &module {
+                    Ok(m) => {
+                        c.failed.remove(path);
+                        c.loaded
+                            .insert(path.to_path_buf(), (m.clone(), hash.to_string()));
+                    }
+                    Err(_) => {
+                        c.failed.insert(path.to_path_buf(), hash.to_string());
+                    }
+                }
             }
         });
         module
@@ -1412,10 +1447,18 @@ mod modules {
 
     /// The module if it is cached; otherwise a background read starts and `None` comes back
     /// (the interface repaints when it is ready). For the UI thread.
-    pub fn cached(ctx: &egui::Context, path: &Path) -> Option<Module> {
+    pub fn cached(
+        ctx: &egui::Context,
+        path: &Path,
+        hash: &str,
+        manifest: &Manifest,
+    ) -> Option<Module> {
         let start = with(|c| {
-            if let Some(m) = c.loaded.get(path) {
-                return Err(m.clone());
+            if let Some(m) = hit(c, path, hash) {
+                return Err(m);
+            }
+            if c.failed.get(path).is_some_and(|failed| failed == hash) {
+                return Ok(false);
             }
             Ok(c.loading.insert(path.to_path_buf()))
         });
@@ -1423,11 +1466,16 @@ mod modules {
             Err(m) => Some(m),
             Ok(false) => None,
             Ok(true) => {
-                let (ctx, path) = (ctx.clone(), path.to_path_buf());
+                let (ctx, path, hash, manifest) = (
+                    ctx.clone(),
+                    path.to_path_buf(),
+                    hash.to_string(),
+                    manifest.clone(),
+                );
                 let spawned = std::thread::Builder::new()
                     .name("plugin module".into())
                     .spawn(move || {
-                        if let Err(e) = load(&path) {
+                        if let Err(e) = read(&path, &hash, &manifest) {
                             tracing::warn!(target: "gogosql_ui", "Plugin module: {e}");
                         }
                         ctx.request_repaint();
@@ -1444,6 +1492,7 @@ mod modules {
     pub fn forget(path: &Path) {
         with(|c| {
             c.loaded.remove(path);
+            c.failed.remove(path);
             *c.generations.entry(path.to_path_buf()).or_default() += 1;
         });
     }
@@ -1481,7 +1530,9 @@ pub fn export_formats(state: &AppState) -> Vec<Arc<dyn gogosql_transfer::format:
             if !m.has(Permission::Export) || m.export_formats.is_empty() {
                 continue;
             }
-            let Some((wasm, streaming)) = modules::cached(&state.ctx, &p.path) else {
+            let Some((wasm, streaming)) =
+                modules::cached(&state.ctx, &p.path, &p.state.module_hash, m)
+            else {
                 continue;
             };
             for f in &m.export_formats {
@@ -1690,15 +1741,33 @@ mod tests {
     }
 
     #[test]
-    fn a_forgotten_module_is_read_again() {
+    fn a_forgotten_module_is_read_again_and_only_as_the_build_enabled() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.wasm");
+        let manifest = Manifest {
+            id: "demo.m".into(),
+            ..Default::default()
+        };
+        let file = |wasm: &[u8]| modules::ModuleFile {
+            path: path.clone(),
+            hash: gogosql_plugins::store::fingerprint(wasm, &manifest),
+        };
+        let (one, two) = (file(b"one"), file(b"two"));
         std::fs::write(&path, b"one").unwrap();
-        assert_eq!(modules::load(&path).unwrap().0.as_slice(), b"one");
+        assert_eq!(modules::load(&one, &manifest).unwrap().0.as_slice(), b"one");
         std::fs::write(&path, b"two").unwrap();
-        assert_eq!(modules::load(&path).unwrap().0.as_slice(), b"one", "cached");
+        assert_eq!(
+            modules::load(&one, &manifest).unwrap().0.as_slice(),
+            b"one",
+            "cached"
+        );
         modules::forget(&path);
-        assert_eq!(modules::load(&path).unwrap().0.as_slice(), b"two");
+        // The file is another build now: the one enabled is not run on its bytes.
+        assert!(matches!(
+            modules::load(&one, &manifest),
+            Err(PluginError::ModuleChanged(_))
+        ));
+        assert_eq!(modules::load(&two, &manifest).unwrap().0.as_slice(), b"two");
     }
 
     #[test]

@@ -84,6 +84,15 @@ pub enum TransferError {
     /// A database copy whose target is its own source table (same connection, schema and
     /// name): preparing the target would empty or drop the rows before they are read.
     CopyIntoSource(String),
+    /// The thread reading a workbook stopped without finishing (it failed unexpectedly), so the
+    /// rows read are not the whole sheet.
+    SheetReaderStopped,
+    /// A JSON record (1-based) is longer than the most bytes one record may take.
+    JsonRecordTooLarge { record: u64, max: usize },
+    /// A Parquet decimal column declares a scale outside what its precision allows.
+    ParquetDecimalScale { column: String, scale: i32 },
+    /// A row of a delimited file without a header has more fields than the first row.
+    CsvRowTooWide { line: u64, columns: usize },
     /// Anything else that stops a transfer: the technical detail is shown as the argument.
     Failed(String),
 }
@@ -177,6 +186,21 @@ impl From<TransferError> for GgsError {
                 .technical(format!(
                     "{table} is both the source and the target of the copy."
                 )),
+            E::SheetReaderStopped => detail("GGS-TRF-0039", "Error_SheetReaderStopped")
+                .technical("The workbook reader stopped before the end of the sheet."),
+            E::JsonRecordTooLarge { record, max } => {
+                detail("GGS-TRF-0040", "Error_JsonRecordTooLarge")
+                    .arg(record)
+                    .arg(max)
+            }
+            E::ParquetDecimalScale { column, scale } => {
+                detail("GGS-TRF-0041", "Error_ParquetDecimalScale")
+                    .arg(column)
+                    .arg(scale)
+            }
+            E::CsvRowTooWide { line, columns } => detail("GGS-TRF-0042", "Error_CsvRowTooWide")
+                .arg(line)
+                .arg(columns),
             E::Failed(d) => detail("GGS-TRF-0100", "Error_TransferFailed")
                 .arg(&d)
                 .technical(d),

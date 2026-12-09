@@ -7,6 +7,14 @@ use tokio::net::TcpStream;
 
 pub async fn connect(proxy: &ProxyOptions, host: &str, port: u16) -> Result<TcpStream, String> {
     let err = |what: &str| format!("SOCKS proxy {}:{}: {what}", proxy.host, proxy.port);
+    // Checked before connecting: a password without a user would otherwise be dropped (RFC 1929
+    // sends both or nothing), and an empty host is a request no proxy can serve.
+    if proxy.user.is_empty() && !proxy.password.is_empty() {
+        return Err(err("a password is set without a user name"));
+    }
+    if host.trim().is_empty() {
+        return Err(err("no target host was given"));
+    }
     let mut s = TcpStream::connect((proxy.host.as_str(), proxy.port))
         .await
         .map_err(|e| err(&e.to_string()))?;
@@ -141,6 +149,22 @@ mod tests {
         let err = refused_with([4, 0, 0, 1]).await.unwrap_err();
         assert!(err.contains("bad reply"), "{err}");
         assert!(refused_with([5, 0, 0, 1]).await.is_ok());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_password_without_a_user_or_an_empty_host_is_refused_before_connecting() {
+        // Port 9 on a closed address: the checks come first, so nothing is dialled.
+        let mut proxy = ProxyOptions {
+            host: "127.0.0.1".into(),
+            port: 9,
+            user: String::new(),
+            password: "secret".into(),
+        };
+        let err = connect(&proxy, "db", 1).await.unwrap_err();
+        assert!(err.contains("without a user"), "{err}");
+        proxy.password.clear();
+        let err = connect(&proxy, " ", 1).await.unwrap_err();
+        assert!(err.contains("no target host"), "{err}");
     }
 
     #[test]

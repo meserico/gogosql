@@ -361,12 +361,29 @@ fn split_qualified(name: &str) -> Vec<&str> {
     parts
 }
 
+/// Whether `part` is one identifier already quoted, and quoted well: wrapped in `"…"`, `` `…` ``
+/// or `[…]`, with every closing quote inside doubled. A part that only starts and ends with a
+/// quote (`"t"; DROP TABLE x; --"`) is not one, and is quoted whole like any other name.
 fn is_quoted(part: &str) -> bool {
-    part.len() >= 2
-        && matches!(
-            (part.chars().next(), part.chars().next_back()),
-            (Some('"'), Some('"')) | (Some('`'), Some('`')) | (Some('['), Some(']'))
-        )
+    let (open, close) = match part.chars().next() {
+        Some('"') => ('"', '"'),
+        Some('`') => ('`', '`'),
+        Some('[') => ('[', ']'),
+        _ => return false,
+    };
+    let Some(inner) = part
+        .strip_prefix(open)
+        .and_then(|rest| rest.strip_suffix(close))
+    else {
+        return false;
+    };
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == close && chars.next() != Some(close) {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -382,5 +399,10 @@ mod tests {
         );
         assert_eq!(split_qualified("[a.b]"), vec!["[a.b]"]);
         assert!(is_quoted("\"a.b\"") && !is_quoted("ab"));
+        // Quotes inside are doubled, or the part is not one quoted identifier.
+        assert!(is_quoted("\"a\"\"b\"") && is_quoted("[a]]b]") && is_quoted("`a``b`"));
+        assert!(!is_quoted("\"t\"; DROP TABLE x; --\""));
+        assert!(!is_quoted("[a]; DROP TABLE x; --]"));
+        assert!(!is_quoted("\""));
     }
 }
