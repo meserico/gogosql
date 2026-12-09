@@ -66,7 +66,12 @@ impl ParameterValue {
                 let t = self.text.trim();
                 // `inf`, `NaN` and `infinity` parse as floats but an engine reads them as names.
                 if t.parse::<f64>().is_ok_and(f64::is_finite) {
-                    Ok(t.to_string())
+                    // A negative number glued to a minus (`x -:n`) would start a `--` comment.
+                    Ok(if t.starts_with('-') {
+                        format!("({t})")
+                    } else {
+                        t.to_string()
+                    })
                 } else {
                     Err(t.to_string())
                 }
@@ -290,6 +295,17 @@ pub fn source_offset(splices: &[Splice], executed: usize) -> usize {
 mod tests {
     use super::*;
 
+    /// Audit cycle 32: a negative number never forms `--` with the text before it.
+    #[test]
+    fn a_negative_number_is_bracketed() {
+        let v = ParameterValue {
+            text: "-5".into(),
+            kind: ParameterKind::Number,
+        };
+        let escape = |s: &str| format!("'{s}'");
+        assert_eq!(v.render(&escape).unwrap(), "(-5)");
+    }
+
     #[test]
     fn array_slice_bounds_are_not_parameters() {
         let pg = SplitterOptions::postgresql();
@@ -371,6 +387,6 @@ mod tests {
             text: " -1.5e3 ".into(),
             kind: ParameterKind::Number,
         };
-        assert_eq!(n.render(&esc).unwrap(), "-1.5e3");
+        assert_eq!(n.render(&esc).unwrap(), "(-1.5e3)");
     }
 }

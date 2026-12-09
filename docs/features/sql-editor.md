@@ -55,8 +55,9 @@ Each editor can switch off auto-commit, so changes stay in an open transaction u
   comment. A statement that cannot be read for certain opens it too.
 - **Notes:** grid changes cannot be saved while the transaction is pending: commit or roll back
   first. Stop interrupts a Commit or Rollback that waits on the server. When the connection was
-  lost with the transaction open, Commit says the server rolled it back (`GGS-TX-0002`) and the
-  next command reconnects. With auto-commit left on, a transaction the engine keeps open by
+  lost with the transaction open, the next run, Commit or Rollback says the server rolled it back
+  (`GGS-TX-0002`) and the command after it reconnects; until then completion, the explorer,
+  monitors and MCP get the same error, so none of them can reconnect over the loss unseen. With auto-commit left on, a transaction the engine keeps open by
   itself counts as pending too: MySQL after `SET autocommit = 0` and SQL Server after
   `SET IMPLICIT_TRANSACTIONS ON`. After each run the server is asked (`@@autocommit`;
   `@@TRANCOUNT` and `@@OPTIONS`), so a mode set by a procedure or by the SQL run after
@@ -100,7 +101,8 @@ Scripts can hold placeholders that are filled in before the statement reaches th
   offers Save values, to remember the values without running).
 - **How:**
   - Recognised forms: `:name`, `?` (numbered in order), `&var` / `&&var`, `${var}`.
-  - Each value is written as Text, Number, "SQL as typed" or NULL.
+  - Each value is written as Text, Number, "SQL as typed" or NULL. A negative number is
+    written in brackets (`(-5)`), so it never forms `--` with a minus before it.
   - Values are remembered for the next run. Once Run is pressed they are used for that run, a
     confirmation the connection asks for on the way included: the window is not shown twice.
     When that confirmation is declined, the next Run asks for the values again.

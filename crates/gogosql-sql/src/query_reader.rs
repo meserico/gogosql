@@ -269,17 +269,29 @@ impl Reader {
             }
             if depth == 0 && (t.is("UNION") || t.is("INTERSECT") || t.is("EXCEPT") || t.is("MINUS"))
             {
+                // The quantifier: DISTINCT is the default; ALL is a set operator of its own
+                // only for UNION. INTERSECT ALL / EXCEPT ALL keep duplicates, which the builder
+                // cannot say: reported, never read as the distinct form silently.
+                let all = tokens.get(i + 1).is_some_and(|n| n.is("ALL"));
+                if all || tokens.get(i + 1).is_some_and(|n| n.is("DISTINCT")) {
+                    i += 1;
+                }
                 let op = if t.is("UNION") {
-                    if tokens.get(i + 1).is_some_and(|n| n.is("ALL")) {
-                        i += 1;
+                    if all {
                         SetOperator::UnionAll
                     } else {
                         SetOperator::Union
                     }
-                } else if t.is("INTERSECT") {
-                    SetOperator::Intersect
                 } else {
-                    SetOperator::Except
+                    if all {
+                        self.unsupported
+                            .push(format!("{} ALL", t.text.to_ascii_uppercase()));
+                    }
+                    if t.is("INTERSECT") {
+                        SetOperator::Intersect
+                    } else {
+                        SetOperator::Except
+                    }
                 };
                 parts.push((Some(op), Vec::new()));
             } else {
@@ -1161,6 +1173,19 @@ fn is_reserved(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit cycle 32: set-operator quantifiers are read, and INTERSECT/EXCEPT ALL reported.
+    #[test]
+    fn set_operator_quantifiers() {
+        let d = crate::test_support::TestDialect::ansi();
+        let r = read("SELECT a FROM t UNION DISTINCT SELECT a FROM u", &d).unwrap();
+        assert_eq!(r.query.unions[0].operator, SetOperator::Union);
+        assert_eq!(r.query.unions[0].query.projections.len(), 1);
+        assert!(r.unsupported.is_empty(), "{:?}", r.unsupported);
+        let r = read("SELECT a FROM t EXCEPT ALL SELECT a FROM u", &d).unwrap();
+        assert_eq!(r.unsupported, ["EXCEPT ALL"]);
+        assert_eq!(r.query.unions[0].query.projections.len(), 1);
+    }
 
     #[test]
     fn tail_shapes_that_are_not_a_row_count_are_reported() {

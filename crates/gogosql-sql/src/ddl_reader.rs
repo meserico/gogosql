@@ -23,6 +23,31 @@ struct Tok {
     kind: TokenKind,
     /// A string literal's value, decoded with the dialect's escapes.
     literal: Option<String>,
+    /// Whether whitespace or a comment stood before it in the source.
+    gap_before: bool,
+}
+
+/// The significant tokens of `text`, each knowing whether a gap preceded it; literals decoded
+/// when `options` are given. The one reader every entry point of this module goes through.
+fn toks(text: &str, options: Option<&SplitterOptions>) -> Vec<Tok> {
+    let mut out = Vec::new();
+    let mut gap = false;
+    for t in tokenize(text, options) {
+        if !t.is_significant() {
+            gap = true;
+            continue;
+        }
+        out.push(Tok {
+            literal: (t.kind == TokenKind::Literal)
+                .then(|| options.and_then(|o| crate::lex::decode_literal(t.text, o)))
+                .flatten(),
+            text: t.text.to_string(),
+            kind: t.kind,
+            gap_before: gap,
+        });
+        gap = false;
+    }
+    out
 }
 
 impl Tok {
@@ -37,7 +62,12 @@ impl Tok {
 fn text_of(tokens: &[Tok]) -> String {
     let mut out = String::new();
     for (i, t) in tokens.iter().enumerate() {
-        if i > 0 && !(t.punct(",") || t.punct(")") || t.punct("(") || tokens[i - 1].punct("(")) {
+        // Spaced only where the source had a gap, so `-1` and `'s'::regclass` stay as written;
+        // never around brackets and commas, so `VARCHAR (10)` reads as `VARCHAR(10)`.
+        if i > 0
+            && t.gap_before
+            && !(t.punct(",") || t.punct(")") || t.punct("(") || tokens[i - 1].punct("("))
+        {
             out.push(' ');
         }
         out.push_str(&t.text);
@@ -273,8 +303,16 @@ fn read_column(item: &[Tok], table: &mut TableDefinition, constraint_counter: &m
     }
     let type_name = text_of(&item[1..i]);
     let mut column = ColumnDefinition::new(name.clone(), type_name);
+    // `CONSTRAINT name` before a column's REFERENCES or UNIQUE names that key.
+    let mut constraint_name: Option<String> = None;
     while i < item.len() {
         let t = &item[i];
+        if t.is("CONSTRAINT") {
+            constraint_name = item.get(i + 1).map(|n| unquote(&n.text).into_owned());
+            i += 2;
+            continue;
+        }
+        let named = constraint_name.take();
         if t.is("NOT") && item.get(i + 1).is_some_and(|n| n.is("NULL")) {
             column.is_nullable = false;
             i += 2;
@@ -346,7 +384,7 @@ fn read_column(item: &[Tok], table: &mut TableDefinition, constraint_counter: &m
             match references(
                 &item[i..],
                 vec![name.clone()],
-                format!("fk_{}_{}", table.name, constraint_counter),
+                named.unwrap_or_else(|| format!("fk_{}_{}", table.name, constraint_counter)),
             ) {
                 // The clauses after the reference (NOT NULL, DEFAULT…) are still the column's.
                 Some((fk, used)) => {
@@ -359,7 +397,7 @@ fn read_column(item: &[Tok], table: &mut TableDefinition, constraint_counter: &m
             table.indexes.push(IndexDefinition {
                 included_columns: Vec::new(),
                 owner: Default::default(),
-                name: format!("uq_{}_{}", table.name, name),
+                name: named.unwrap_or_else(|| format!("uq_{}_{}", table.name, name)),
                 original_name: None,
                 is_unique: true,
                 columns: vec![IndexColumn {
@@ -552,19 +590,7 @@ fn read_create_index(tokens: &[Tok], tables: &mut [TableDefinition]) -> bool {
 pub fn read(script: &str, options: &SplitterOptions) -> ReadDdl {
     let statements: Vec<Vec<Tok>> = crate::splitter::split(script, options)
         .iter()
-        .map(|statement| {
-            tokenize(&statement.text, Some(options))
-                .into_iter()
-                .filter(|t| t.is_significant())
-                .map(|t| Tok {
-                    literal: (t.kind == TokenKind::Literal)
-                        .then(|| crate::lex::decode_literal(t.text, options))
-                        .flatten(),
-                    text: t.text.to_string(),
-                    kind: t.kind,
-                })
-                .collect()
-        })
+        .map(|statement| toks(&statement.text, Some(options)))
         .collect();
     let mut out = ReadDdl::default();
     for statement in statements.into_iter().filter(|s| !s.is_empty()) {
@@ -595,15 +621,7 @@ pub fn read(script: &str, options: &SplitterOptions) -> ReadDdl {
 /// (for engines that keep only the statement, like SQLite). A constraint without a name gets
 /// `{table}_ck{n}` / `{table}_uq{n}`, so the designer can tell them apart.
 pub fn read_table_constraints(create_sql: &str) -> Vec<TableConstraintDefinition> {
-    let tokens: Vec<Tok> = tokenize(create_sql, None)
-        .into_iter()
-        .filter(|t| t.is_significant())
-        .map(|t| Tok {
-            text: t.text.to_string(),
-            kind: t.kind,
-            literal: None,
-        })
-        .collect();
+    let tokens = toks(create_sql, None);
     let Some(table_at) = tokens.iter().position(|t| t.is("TABLE")) else {
         return Vec::new();
     };
@@ -771,15 +789,7 @@ impl StoredTable {
 /// Reads [`StoredTable`] from a CREATE TABLE written with the lexical rules `options`; an
 /// empty one when the text is not a CREATE TABLE with a column list.
 pub fn read_stored_table(create_sql: &str, options: Option<&SplitterOptions>) -> StoredTable {
-    let tokens: Vec<Tok> = tokenize(create_sql, options)
-        .into_iter()
-        .filter(|t| t.is_significant())
-        .map(|t| Tok {
-            text: t.text.to_string(),
-            kind: t.kind,
-            literal: None,
-        })
-        .collect();
+    let tokens = toks(create_sql, options);
     let mut out = StoredTable::default();
     let Some(table_at) = tokens.iter().position(|t| t.is("TABLE")) else {
         return out;
@@ -912,6 +922,25 @@ fn push_stored_key(keys: &mut Vec<StoredForeignKey>, tokens: &[Tok], columns: Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit cycle 32: expressions keep their spelling, and a column's named key keeps its name.
+    #[test]
+    fn defaults_keep_their_spelling_and_column_keys_their_names() {
+        let read = read(
+            "CREATE TABLE t (a INT DEFAULT -1, b TEXT DEFAULT 'x'::text, \
+             c INT CONSTRAINT fk_c REFERENCES u (id), d INT CONSTRAINT uq_d UNIQUE, e VARCHAR (10));",
+            &SplitterOptions::postgresql(),
+        );
+        let t = &read.tables[0];
+        assert_eq!(t.columns[0].default_expression.as_deref(), Some("-1"));
+        assert_eq!(
+            t.columns[1].default_expression.as_deref(),
+            Some("'x'::text")
+        );
+        assert_eq!(t.foreign_keys[0].name, "fk_c");
+        assert_eq!(t.indexes[0].name, "uq_d");
+        assert_eq!(t.columns[4].type_name, "VARCHAR(10)");
+    }
 
     #[test]
     fn character_types_keep_their_name() {

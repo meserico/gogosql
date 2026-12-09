@@ -677,6 +677,7 @@
   "Ddl_ConstraintUnknownColumn": "The constraint {0} names column {1}, which the table does not have.",
   "Ddl_ForeignKeyIncomplete": "The foreign key \"{0}\" does not say which columns point at which.",
   "Ddl_ForeignKeyUnnamed": "A foreign key to \"{0}\" has no name, so it cannot be changed or dropped here; it is left as it is.",
+  "Ddl_ConstraintUnnamed": "A {0} constraint has no name, so it cannot be changed or dropped here; it is left as it is.",
   "Ddl_ForeignKeyUnknownColumn": "The foreign key \"{0}\" names \"{1}\", which the table does not have.",
   "Ddl_GeneratedColumnChangeUnsupported": "Column \"{0}\" is generated from an expression, which cannot be restated here; change it with a script.",
   "Ddl_IdentityChangeUnsupported": "Column \"{0}\" changes its identity (auto-increment), which cannot be altered here; change it with a script.",

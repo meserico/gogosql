@@ -102,8 +102,20 @@ pub fn describe(text: &str, caret: usize) -> CompletionContext {
         if matches!(before, b'"' | b']' | b'`') {
             // A quoted qualifier — "o". or [o]. — is read back to its opening quote.
             let open = if before == b']' { '[' } else { before as char };
-            if let Some(open_index) = text[..qualifier_end - 1].rfind(open) {
-                qualifier = Some(text[open_index + 1..qualifier_end - 1].to_string());
+            // A doubled quote inside ("a""b") is part of the name, not its opening.
+            let mut search_end = qualifier_end - 1;
+            let opening = loop {
+                let Some(k) = text[..search_end].rfind(open) else {
+                    break None;
+                };
+                if open != '[' && k > 0 && text[..k].ends_with(open) {
+                    search_end = k - 1;
+                    continue;
+                }
+                break Some(k);
+            };
+            if let Some(open_index) = opening {
+                qualifier = Some(unquote(&text[open_index..qualifier_end]).into_owned());
             }
         } else {
             let mut qualifier_start = qualifier_end;
@@ -177,6 +189,7 @@ fn read(words: &[Token<'_>], index: &mut usize) -> Option<CompletionSource> {
         return None;
     }
     let mut name = unquote(first.text).to_string();
+    let mut name_is_word = first.kind == TokenKind::Word;
     if is_stop_word(&name) {
         return None;
     }
@@ -193,6 +206,7 @@ fn read(words: &[Token<'_>], index: &mut usize) -> Option<CompletionSource> {
             TokenKind::Word | TokenKind::QuotedIdentifier
         )
     {
+        name_is_word = words[*index + 1].kind == TokenKind::Word;
         schema = Some(std::mem::replace(
             &mut name,
             unquote(words[*index + 1].text).to_string(),
@@ -200,8 +214,9 @@ fn read(words: &[Token<'_>], index: &mut usize) -> Option<CompletionSource> {
         *index += 2;
     }
 
-    // A dotted name arrives as one token, because a name may legally contain the dot.
-    if name.contains('.') {
+    // A dotted name arrives as one token, because a name may legally contain the dot. A quoted
+    // name holding a dot ("a.b") is one name.
+    if name_is_word && name.contains('.') {
         let parts: Vec<&str> = name.split('.').collect();
         schema = Some(parts[parts.len() - 2].to_string());
         name = parts[parts.len() - 1].to_string();
@@ -285,6 +300,23 @@ fn semicolons(text: &str, options: Option<&SplitterOptions>) -> std::rc::Rc<[usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit cycle 32: quoted names are read whole, doubled quotes included.
+    #[test]
+    fn quoted_qualifiers_and_dotted_quoted_names() {
+        let text = "SELECT \"a\"\"b\".";
+        assert_eq!(
+            describe(text, text.len()).qualifier.as_deref(),
+            Some("a\"b")
+        );
+        let text = "SELECT [x.y].";
+        assert_eq!(describe(text, text.len()).qualifier.as_deref(), Some("x.y"));
+        let sources = read_sources("SELECT * FROM \"a.b\" t", 0, None);
+        assert_eq!(sources[0].name, "a.b");
+        assert_eq!(sources[0].schema_name, None);
+        let sources = read_sources("SELECT * FROM s.t", 0, None);
+        assert_eq!(sources[0].schema_name.as_deref(), Some("s"));
+    }
 
     #[test]
     fn a_semicolon_in_a_string_does_not_end_the_statement() {

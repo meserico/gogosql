@@ -140,7 +140,7 @@ const SERVER_SETTINGS: &[&str] = &[
     "RESOURCE",
 ];
 
-const SECURITY_SETTINGS: &[&str] = &["ROLE", "PASSWORD", "AUTHORIZATION"];
+const SECURITY_SETTINGS: &[&str] = &["ROLE", "PASSWORD", "AUTHORIZATION", "SESSION_AUTHORIZATION"];
 
 /// What every assignment of the `SET` at `set_at` changes.
 pub(crate) fn set_effects(
@@ -293,6 +293,23 @@ mod tests {
             .filter(Token::is_significant)
             .collect();
         set_effects(&tokens, 0, engine)
+    }
+
+    /// Audit cycle 32: PostgreSQL's setting spelling of SET SESSION AUTHORIZATION.
+    #[test]
+    fn session_authorization_setting_is_security() {
+        let pg = SplitterOptions::postgresql();
+        for sql in [
+            "SET session_authorization = 'x'",
+            "SET session_authorization TO x",
+            "SET SESSION AUTHORIZATION x",
+        ] {
+            assert_eq!(
+                effects(sql, McpEngine::PostgreSql, &pg),
+                vec![SetEffect::Security],
+                "{sql}"
+            );
+        }
     }
 
     #[test]

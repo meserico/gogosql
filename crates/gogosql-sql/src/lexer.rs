@@ -420,6 +420,13 @@ pub fn open_construct(text: &str, options: &SplitterOptions) -> Option<(usize, b
     None
 }
 
+/// The end of the comment, string or quoted identifier starting at `at` (the end of `text` when
+/// it is never closed), read with one scan from its start.
+pub fn construct_end(text: &str, at: usize, options: &SplitterOptions) -> usize {
+    let rules = LexRules::of(Some(options));
+    scan_enclosed(text, at, &rules, &mut LexState::default()).map_or(text.len(), |(_, end)| end)
+}
+
 /// `sql` ended by `terminator` (`;`, or nothing): trailing whitespace, semicolons and terminators are dropped, and when
 /// the text ends inside a line comment the terminator goes on a line of its own, or it would be
 /// part of the comment and the next statement would run on into this one.

@@ -107,6 +107,8 @@ fn decode_unicode_escapes(body: &str) -> String {
             None => (after.get(..4), 4),
         };
         match digits
+            // `from_str_radix` takes a sign too; the escape is hex digits only.
+            .filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()))
             .and_then(|d| u32::from_str_radix(d, 16).ok())
             .and_then(char::from_u32)
         {
@@ -199,6 +201,13 @@ pub(crate) fn decode_literal(
 #[cfg(test)]
 mod unquote_tests {
     use super::unquote_identifier as u;
+
+    /// Audit cycle 32: a sign is not a hex digit of a Unicode escape.
+    #[test]
+    fn a_signed_unicode_escape_is_kept_as_written() {
+        assert_eq!(u("U&\"\\++00041\""), "\\++00041");
+        assert_eq!(u("U&\"\\+000041\""), "A");
+    }
 
     #[test]
     fn unquotes_every_style_and_undoubles() {

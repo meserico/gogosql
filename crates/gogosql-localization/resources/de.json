@@ -677,6 +677,7 @@
   "Ddl_ConstraintUnknownColumn": "Der Constraint {0} nennt die Spalte {1}, die die Tabelle nicht hat.",
   "Ddl_ForeignKeyIncomplete": "Der Fremdschlüssel \"{0}\" sagt nicht, welche Spalten auf welche verweisen.",
   "Ddl_ForeignKeyUnnamed": "Ein Fremdschlüssel auf \"{0}\" hat keinen Namen und kann hier weder geändert noch gelöscht werden; er bleibt unverändert.",
+  "Ddl_ConstraintUnnamed": "Eine {0}-Einschränkung hat keinen Namen und kann hier weder geändert noch gelöscht werden; sie bleibt unverändert.",
   "Ddl_ForeignKeyUnknownColumn": "Der Fremdschlüssel \"{0}\" nennt \"{1}\", was die Tabelle nicht hat.",
   "Ddl_GeneratedColumnChangeUnsupported": "Die Spalte „{0}“ wird aus einem Ausdruck erzeugt, der hier nicht neu formuliert werden kann; ändern Sie sie mit einem Skript.",
   "Ddl_IdentityChangeUnsupported": "Die Spalte „{0}“ ändert ihre Identität (Autoinkrement), was hier nicht geändert werden kann; ändern Sie sie mit einem Skript.",

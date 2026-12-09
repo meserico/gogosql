@@ -4,7 +4,6 @@
 use crate::lex::unquote_identifier;
 use crate::tokenizer::{Token, TokenKind, tokenize};
 use gogosql_abstractions::SplitterOptions;
-use regex::Regex;
 use std::sync::LazyLock;
 
 /// A subprogram declared by a specification: its kind, name and full heading.
@@ -122,17 +121,56 @@ pub fn sync_body(name: &str, spec: &str, body: &str) -> String {
     if stubs.is_empty() {
         return body.to_string();
     }
-    static END: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?is)\bEND\b[^;]*;\s*/?\s*$").expect("valid pattern"));
-    match END.find(body) {
-        Some(m) => format!("{}{stubs}\n{}", &body[..m.start()], &body[m.start()..]),
+    match final_end(body) {
+        Some(at) => format!("{}{stubs}\n{}", &body[..at], &body[at..]),
         None => format!("{body}{stubs}"),
     }
+}
+
+/// Where the body's closing `END [name];` starts: the last `END` among the significant tokens,
+/// followed only by its name, the `;` and an optional `/`. Comments and strings are never read
+/// as one, and a comment after the end does not hide it.
+fn final_end(body: &str) -> Option<usize> {
+    let tokens = significant(body);
+    let mut k = tokens.len();
+    if k > 0 && tokens[k - 1].text == "/" {
+        k -= 1;
+    }
+    if k == 0 || tokens[k - 1].text != ";" {
+        return None;
+    }
+    k -= 1;
+    let name_parts = tokens[..k]
+        .iter()
+        .rev()
+        .take_while(|t| {
+            matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
+                && !t.text.eq_ignore_ascii_case("END")
+        })
+        .count();
+    let end = tokens.get(k.checked_sub(name_parts + 1)?)?;
+    (end.kind == TokenKind::Word && end.text.eq_ignore_ascii_case("END")).then_some(end.start)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit cycle 32: a comment after the closing END does not hide it.
+    #[test]
+    fn stubs_go_before_the_end_followed_by_a_comment() {
+        let spec = "CREATE PACKAGE p AS PROCEDURE a; END p;";
+        let body = "CREATE PACKAGE BODY p AS\nEND p; -- the end\n/\n";
+        let synced = sync_body("p", spec, body);
+        let stub = synced.find("PROCEDURE a IS").unwrap();
+        assert!(stub < synced.find("END p;").unwrap(), "{synced}");
+        let body = "CREATE PACKAGE BODY p AS\n-- END x;\nEND;\n";
+        let synced = sync_body("p", spec, body);
+        assert!(
+            synced.find("PROCEDURE a IS").unwrap() < synced.rfind("END;").unwrap(),
+            "{synced}"
+        );
+    }
 
     #[test]
     fn adds_the_missing_subprograms() {

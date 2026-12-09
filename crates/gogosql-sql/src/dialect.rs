@@ -231,12 +231,14 @@ pub trait Dialect: Send + Sync {
 
     /// Creates the routine under its new name, then drops the old one.
     fn write_routine_rename(&self, routine: &RoutineDefinition, body: &str) -> String {
-        let mut created = as_plain_create(body, Some(self.splitter_options()))
-            .trim_end()
-            .to_string();
+        // A body keeps its own ending (PL/SQL's `END;` stays): only a missing terminator is
+        // added, on a line of its own after a line comment, or the DROP after it would run on
+        // inside the CREATE.
+        let options = self.splitter_options();
+        let mut created = as_plain_create(body, Some(options)).trim_end().to_string();
         let terminator = self.statement_terminator();
         if !terminator.is_empty() && !created.ends_with(terminator) {
-            created.push_str(terminator);
+            created = crate::lexer::terminate(&created, terminator, Some(options));
         }
         created + &self.script_separator() + &self.write_routine_drop(routine)
     }
@@ -421,7 +423,18 @@ pub trait Dialect: Send + Sync {
                     }
                     _ => parts.name.clone(),
                 };
-                view_statement::write_as(&parts, prefix, &name)
+                let created = view_statement::write_as(&parts, prefix, &name);
+                if parts.materialized && prefix != "CREATE VIEW" {
+                    // Replaced in place: dropped first, since it has no OR REPLACE.
+                    format!(
+                        "DROP MATERIALIZED VIEW {}{}{}{created}",
+                        self.qualified_name(schema, view_name),
+                        self.statement_terminator(),
+                        self.script_separator()
+                    )
+                } else {
+                    created
+                }
             } else {
                 format!(
                     "{prefix} {} AS\n{body}",
@@ -453,8 +466,15 @@ pub trait Dialect: Send + Sync {
     ) -> String {
         let created =
             self.write_view_statement("CREATE VIEW", schema, current_name, create_statement);
+        let kind = if view_statement::try_parse(create_statement, Some(self.splitter_options()))
+            .is_some_and(|p| p.materialized)
+        {
+            "MATERIALIZED VIEW"
+        } else {
+            "VIEW"
+        };
         let dropped = format!(
-            "DROP VIEW {}{}",
+            "DROP {kind} {}{}",
             self.qualified_name(schema, current_name),
             self.statement_terminator()
         );
@@ -827,6 +847,21 @@ mod tests {
                 .write_routine_replace(&r, "create procedure APP.P() begin end")
                 .contains("DROP")
         );
+    }
+
+    /// Audit cycle 32: a body ending in a line comment still ends before the DROP.
+    #[test]
+    fn a_rename_terminates_a_body_ending_in_a_line_comment() {
+        let d = ansi();
+        let sql = d.write_routine_rename(
+            &routine(None, "p", false),
+            "CREATE PROCEDURE q() BEGIN END -- done",
+        );
+        assert!(
+            sql.starts_with("CREATE PROCEDURE q() BEGIN END -- done\n;"),
+            "{sql}"
+        );
+        assert!(sql.ends_with("DROP PROCEDURE \"p\";"), "{sql}");
     }
 
     #[test]

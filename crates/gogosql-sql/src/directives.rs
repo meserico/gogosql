@@ -7,7 +7,7 @@
 //!
 //! All of them are read from comments only: a directive never changes what the engine runs.
 
-use crate::tokenizer::{TokenKind, tokenize};
+use crate::tokenizer::{Token, TokenKind, Tokens};
 use gogosql_abstractions::{SplitterOptions, StatementInfo};
 
 /// The comment lines just above `start` (a byte offset into `buffer`) and the comments at the
@@ -189,7 +189,7 @@ impl FormatHint {
 /// first word or right after the leading SELECT).
 pub fn format_hint(statement: &str, options: Option<&SplitterOptions>) -> Option<FormatHint> {
     let mut significant = 0;
-    for token in tokenize(statement, options) {
+    for token in Tokens::new(statement, options) {
         match token.kind {
             TokenKind::Whitespace => {}
             TokenKind::Comment => {
@@ -241,10 +241,7 @@ pub fn outline(
     statements
         .iter()
         .map(|statement| {
-            let tokens: Vec<_> = tokenize(&statement.text, options)
-                .into_iter()
-                .filter(|t| t.is_significant())
-                .collect();
+            let tokens = outline_tokens(&statement.text, options);
             let words: Vec<String> = tokens.iter().take(6).map(|t| t.text.to_string()).collect();
             let mut children = Vec::new();
             // CTEs: WITH name AS ( … ), name AS ( … )
@@ -310,13 +307,61 @@ pub fn outline(
 
 /// "SELECT … FROM orders", "INSERT INTO orders", "CREATE TABLE t". Runs after every edit, so
 /// it compares the borrowed words in place and allocates only the label.
+/// The significant tokens an outline entry reads, lexed lazily: the first words, and for a query
+/// up to a few words past its top-level FROM (the CTEs before it included). A multi-megabyte
+/// INSERT is not lexed past its first words.
+fn outline_tokens<'a>(sql: &'a str, options: Option<&SplitterOptions>) -> Vec<Token<'a>> {
+    const HEAD: usize = 16;
+    const PAST_FROM: usize = 8;
+    let mut out: Vec<Token<'a>> = Vec::new();
+    let mut depth = 0usize;
+    let mut from_at = None;
+    let mut reads_from = false;
+    for token in Tokens::new(sql, options).filter(Token::is_significant) {
+        if out.is_empty() {
+            reads_from = ["SELECT", "WITH", "DELETE"]
+                .iter()
+                .any(|k| token.text.eq_ignore_ascii_case(k));
+        }
+        match token.text {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            t if depth == 0 && from_at.is_none() && t.eq_ignore_ascii_case("FROM") => {
+                from_at = Some(out.len());
+            }
+            _ => {}
+        }
+        out.push(token);
+        let enough = match (reads_from, from_at) {
+            (false, _) => out.len() >= HEAD,
+            (true, Some(at)) => out.len() >= HEAD.max(at + PAST_FROM),
+            (true, None) => false,
+        };
+        if enough {
+            break;
+        }
+    }
+    out
+}
+
 fn summary(words: &[&str]) -> String {
     let is = |i: usize, keyword: &str| {
         words
             .get(i)
             .is_some_and(|w| w.eq_ignore_ascii_case(keyword))
     };
-    let position = |keyword: &str| words.iter().position(|w| w.eq_ignore_ascii_case(keyword));
+    // Outside brackets only: a CTE's or a subquery's FROM is not the statement's.
+    let position = |keyword: &str| {
+        let mut depth = 0usize;
+        words.iter().position(|w| {
+            match *w {
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0 && w.eq_ignore_ascii_case(keyword)
+        })
+    };
     let object = |from: usize| -> String {
         let mut name = String::new();
         let mut i = from;
@@ -388,6 +433,19 @@ mod tests {
             start_line: 1,
             kind: Default::default(),
         }
+    }
+
+    /// Audit cycle 32: an outline entry lexes only the words it reads.
+    #[test]
+    fn outline_reads_only_the_head_of_a_long_statement() {
+        let long = format!("INSERT INTO t VALUES {}(1)", "(1),".repeat(50_000));
+        assert!(outline_tokens(&long, None).len() <= 16);
+        let items = outline(&[st(&long, 0)], None);
+        assert_eq!(items[0].label, "INSERT INTO t");
+        let q = "WITH a AS (SELECT x FROM y) SELECT a.b, c FROM s.t JOIN u ON 1 = 1";
+        let items = outline(&[st(q, 0)], None);
+        assert_eq!(items[0].label, "WITH … FROM s.t");
+        assert_eq!(items[0].children.len(), 1);
     }
 
     #[test]

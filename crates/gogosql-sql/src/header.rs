@@ -6,38 +6,46 @@
 //! escape rules are (MySQL `#` comments and `\'` escapes included). The view reader, the routine
 //! and trigger header readers and the routine-opening rewrite all go through it.
 
-use crate::tokenizer::{Token, TokenKind, tokenize};
+use crate::tokenizer::{Token, TokenKind, Tokens};
 use gogosql_abstractions::SplitterOptions;
 
 pub(crate) struct HeaderScanner<'a> {
     text: &'a str,
+    /// The significant tokens read so far; the rest are lexed only when a reader gets to them,
+    /// so the header of a long body costs its first few words.
     tokens: Vec<Token<'a>>,
+    source: Tokens<'a>,
     at: usize,
 }
 
 impl<'a> HeaderScanner<'a> {
     pub fn new(text: &'a str, options: Option<&SplitterOptions>) -> Self {
-        let tokens = tokenize(text, options)
-            .into_iter()
-            .filter(Token::is_significant)
-            .collect();
         Self {
             text,
-            tokens,
+            tokens: Vec::new(),
+            source: Tokens::new(text, options),
             at: 0,
         }
     }
 
-    pub fn peek(&self) -> Option<&Token<'a>> {
-        self.tokens.get(self.at)
+    /// The significant token at `k`, lexing up to it.
+    fn get(&mut self, k: usize) -> Option<&Token<'a>> {
+        while self.tokens.len() <= k {
+            let token = self.source.by_ref().find(Token::is_significant)?;
+            self.tokens.push(token);
+        }
+        self.tokens.get(k)
     }
 
-    /// Byte offset of the next token (the text's end when none is left).
-    pub fn offset(&self) -> usize {
-        self.peek().map_or(self.text.len(), |t| t.start)
+    pub fn peek(&mut self) -> Option<&Token<'a>> {
+        self.get(self.at)
     }
 
-    /// Byte offset just after the last token taken.
+    pub fn offset(&mut self) -> usize {
+        let len = self.text.len();
+        self.peek().map_or(len, |t| t.start)
+    }
+
     pub fn end_of_taken(&self) -> usize {
         self.at
             .checked_sub(1)
@@ -46,23 +54,23 @@ impl<'a> HeaderScanner<'a> {
     }
 
     pub fn advance(&mut self) -> Option<Token<'a>> {
-        let token = self.tokens.get(self.at).cloned();
+        let token = self.get(self.at).cloned();
         if token.is_some() {
             self.at += 1;
         }
         token
     }
 
-    pub fn is_word(&self, word: &str) -> bool {
+    pub fn is_word(&mut self, word: &str) -> bool {
         self.peek()
             .is_some_and(|t| t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case(word))
     }
 
-    pub fn is_any_word(&self, words: &[&str]) -> bool {
+    pub fn is_any_word(&mut self, words: &[&str]) -> bool {
         words.iter().any(|w| self.is_word(w))
     }
 
-    pub fn is_punct(&self, punct: &str) -> bool {
+    pub fn is_punct(&mut self, punct: &str) -> bool {
         self.peek()
             .is_some_and(|t| t.kind == TokenKind::Punctuation && t.text == punct)
     }
@@ -186,6 +194,16 @@ mod tests {
 
     fn name(text: &str) -> Option<Vec<&str>> {
         HeaderScanner::new(text, None).take_name()
+    }
+
+    /// Audit cycle 32: the scanner lexes only as far as it reads.
+    #[test]
+    fn reads_only_the_words_it_needs() {
+        let body = format!("CREATE PROCEDURE p AS {}", "SELECT 1; ".repeat(10_000));
+        let mut s = HeaderScanner::new(&body, None);
+        assert!(s.take_words(&["CREATE", "PROCEDURE"]));
+        assert_eq!(s.take_name(), Some(vec!["p"]));
+        assert!(s.tokens.len() <= 4);
     }
 
     #[test]

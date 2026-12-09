@@ -1075,8 +1075,25 @@ pub mod ansi {
             g.append_drop_column(dialect, &mut statements, &mut limitations, modified, column);
         }
 
+        // A column renamed away from a name another column of the design takes (a swap, a
+        // chain, a new column reusing the name) first moves to a temporary name, or the rename or
+        // add that takes its name would collide with it.
+        let parked = park_renamed_columns(modified, &sources);
+        for (i, parked_as) in &parked {
+            if let Some(before) = sources[*i] {
+                g.append_rename_column(
+                    dialect,
+                    &mut statements,
+                    &mut limitations,
+                    modified,
+                    before,
+                    parked_as,
+                );
+            }
+        }
+
         let mut probe = comment_probe(modified);
-        for (column, before) in modified.columns.iter().zip(&sources) {
+        for (i, (column, before)) in modified.columns.iter().zip(&sources).enumerate() {
             let Some(before) = *before else {
                 g.append_add_column(dialect, &mut statements, &mut limitations, modified, column);
                 // A new column's comment goes through the same statements as on creation.
@@ -1087,6 +1104,7 @@ pub mod ansi {
                 continue;
             };
 
+            let before = parked.get(&i).unwrap_or(before);
             // The rename comes first, so that every statement after it names the column as it
             // will then be called.
             if before.name != column.name {
@@ -1209,6 +1227,43 @@ pub mod ansi {
             limitations,
             atomic: false,
         }
+    }
+
+    /// The renamed columns (by position in `modified`) whose current name a column handled
+    /// before them takes, each with the temporary name it moves to first.
+    fn park_renamed_columns(
+        modified: &TableDefinition,
+        sources: &[Option<&ColumnDefinition>],
+    ) -> HashMap<usize, ColumnDefinition> {
+        let mut parked = HashMap::new();
+        for (i, (column, before)) in modified.columns.iter().zip(sources).enumerate() {
+            let Some(before) = before else { continue };
+            if before.name == column.name {
+                continue;
+            }
+            let taken = modified
+                .columns
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j < i && other.name.eq_ignore_ascii_case(&before.name));
+            if taken {
+                let mut name = format!("{}__ggs_rename", before.name);
+                while modified.columns.iter().zip(sources).any(|(c, b)| {
+                    c.name.eq_ignore_ascii_case(&name)
+                        || b.is_some_and(|b| b.name.eq_ignore_ascii_case(&name))
+                }) {
+                    name.push('_');
+                }
+                parked.insert(
+                    i,
+                    ColumnDefinition {
+                        name,
+                        ..(*before).clone()
+                    },
+                );
+            }
+        }
+        parked
     }
 
     pub fn qualified_name<G: DdlGenerator + ?Sized>(
@@ -1511,16 +1566,49 @@ pub mod ansi {
         modified: &TableDefinition,
         phase: AlterPhase,
     ) {
+        // As with foreign keys: a constraint reported without a name cannot be dropped by one.
+        // It is told apart by its content, kept while the design leaves it as it was, and a
+        // change or removal of it is reported, never written as `DROP CONSTRAINT ""`.
+        let is_unnamed = |c: &TableConstraintDefinition| c.name.trim().is_empty();
+        let kind_word = |c: &TableConstraintDefinition| match c.kind {
+            TableConstraintKind::Check => "CHECK",
+            TableConstraintKind::Unique => "UNIQUE",
+        };
         let before: HashMap<String, &TableConstraintDefinition> = original
             .constraints
             .iter()
+            .filter(|c| !is_unnamed(c))
             .map(|c| (c.name.to_lowercase(), c))
             .collect();
+        let unnamed: Vec<&TableConstraintDefinition> = original
+            .constraints
+            .iter()
+            .filter(|c| is_unnamed(c))
+            .collect();
+        let mut unnamed_kept = vec![false; unnamed.len()];
         let mut kept = HashSet::new();
         let mut replaced = Vec::new();
         let mut added = Vec::new();
         let mut found = Vec::new();
         for constraint in &modified.constraints {
+            if constraint
+                .original_name
+                .as_deref()
+                .is_some_and(|n| n.trim().is_empty())
+            {
+                let same = unnamed
+                    .iter()
+                    .enumerate()
+                    .position(|(i, c)| !unnamed_kept[i] && constraints_match(c, constraint));
+                match same {
+                    Some(i) => unnamed_kept[i] = true,
+                    None => found.push(DdlLimitation::new(
+                        "Ddl_ConstraintUnnamed",
+                        &[kind_word(constraint)],
+                    )),
+                }
+                continue;
+            }
             let existing = constraint
                 .original_name
                 .as_deref()
@@ -1540,10 +1628,20 @@ pub mod ansi {
             }
             added.push(constraint);
         }
+        for (constraint, _) in unnamed
+            .iter()
+            .zip(&unnamed_kept)
+            .filter(|(_, kept)| !**kept)
+        {
+            let key = DdlLimitation::new("Ddl_ConstraintUnnamed", &[kind_word(constraint)]);
+            if !found.contains(&key) {
+                found.push(key);
+            }
+        }
         let dropped: Vec<&TableConstraintDefinition> = original
             .constraints
             .iter()
-            .filter(|c| !kept.contains(&c.name.to_lowercase()))
+            .filter(|c| !is_unnamed(c) && !kept.contains(&c.name.to_lowercase()))
             .collect();
         if !g.supports_constraint_changes() {
             if phase == AlterPhase::BeforeColumns
@@ -1825,9 +1923,11 @@ pub mod ansi {
         // The views reading the table go first (the last created first) and come back once the
         // new table has its name.
         for view in original.dependents.views.iter().rev() {
+            // In the table's schema: unqualified, an attached database's view would resolve
+            // to one of the same name in the main schema.
             statements.push(format!(
                 "DROP VIEW IF EXISTS {};",
-                dialect.quote_identifier(&view.name)
+                dialect.qualified_name(original.schema_name.as_deref(), &view.name)
             ));
         }
         statements.extend(created.statements);
@@ -2209,6 +2309,31 @@ mod tests {
             columns,
             ..TableDefinition::default()
         }
+    }
+
+    /// Audit cycle 32: a dependent view is dropped in the table's own schema.
+    #[test]
+    fn a_rebuild_drops_dependent_views_in_the_tables_schema() {
+        let mut original = table(vec![key("id", 1), column("a", "TEXT")]);
+        original.schema_name = Some("aux".into());
+        original
+            .dependents
+            .views
+            .push(gogosql_abstractions::DependentView {
+                name: "v".into(),
+                create_sql: "CREATE VIEW v AS SELECT a FROM t".into(),
+            });
+        let mut modified = original.clone();
+        modified.columns[1].type_name = "INTEGER".into();
+        let script = ansi::rebuild_table(&generator(), &dialect(), &original, &modified, false);
+        assert!(
+            script
+                .statements
+                .iter()
+                .any(|s| s == "DROP VIEW IF EXISTS \"aux\".\"v\";"),
+            "{:?}",
+            script.statements
+        );
     }
 
     #[test]
@@ -2706,6 +2831,48 @@ mod tests {
             [
                 "ALTER TABLE \"t\" RENAME COLUMN \"a\" TO \"b\";",
                 "ALTER TABLE \"t\" ADD COLUMN \"a\" TEXT;"
+            ]
+        );
+    }
+
+    /// Audit cycle 32: an unnamed constraint is kept by content; changing or removing it is
+    /// reported, never written as `DROP CONSTRAINT ""`.
+    #[test]
+    fn an_unnamed_constraint_is_never_dropped_by_an_empty_name() {
+        let mut original = table(vec![column("a", "INT")]);
+        original
+            .constraints
+            .push(TableConstraintDefinition::check(String::new(), "a > 0"));
+        let mut kept = original.clone();
+        kept.constraints[0].original_name = Some(String::new());
+        let script = generator().generate_alter(&dialect(), &original, &kept);
+        assert!(script.statements.is_empty(), "{:?}", script.statements);
+        assert!(script.limitations.is_empty());
+        let mut removed = original.clone();
+        removed.constraints.clear();
+        let script = generator().generate_alter(&dialect(), &original, &removed);
+        assert!(script.statements.is_empty(), "{:?}", script.statements);
+        assert_eq!(keys(&script), ["Ddl_ConstraintUnnamed"]);
+    }
+
+    /// Audit cycle 32: swapped names go through a temporary name instead of colliding.
+    #[test]
+    fn swapped_column_names_are_renamed_through_a_temporary_name() {
+        let original = table(vec![column("a", "TEXT"), column("b", "TEXT")]);
+        let mut first = column("a", "TEXT");
+        first.name = "b".into();
+        let mut second = column("b", "TEXT");
+        second.name = "a".into();
+        let modified = table(vec![first, second]);
+        let statements = generator()
+            .generate_alter(&dialect(), &original, &modified)
+            .statements;
+        assert_eq!(
+            statements,
+            [
+                "ALTER TABLE \"t\" RENAME COLUMN \"b\" TO \"b__ggs_rename\";",
+                "ALTER TABLE \"t\" RENAME COLUMN \"a\" TO \"b\";",
+                "ALTER TABLE \"t\" RENAME COLUMN \"b__ggs_rename\" TO \"a\";",
             ]
         );
     }

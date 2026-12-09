@@ -677,6 +677,7 @@
   "Ddl_ConstraintUnknownColumn": "La contrainte {0} nomme la colonne {1}, que la table n'a pas.",
   "Ddl_ForeignKeyIncomplete": "La clé étrangère « {0} » ne dit pas quelles colonnes pointent vers lesquelles.",
   "Ddl_ForeignKeyUnnamed": "Une clé étrangère vers « {0} » n'a pas de nom : elle ne peut être ni modifiée ni supprimée ici et reste telle quelle.",
+  "Ddl_ConstraintUnnamed": "Une contrainte {0} n'a pas de nom : elle ne peut être ni modifiée ni supprimée ici et reste telle quelle.",
   "Ddl_ForeignKeyUnknownColumn": "La clé étrangère « {0} » nomme « {1} », que la table n'a pas.",
   "Ddl_GeneratedColumnChangeUnsupported": "La colonne « {0} » est générée par une expression qui ne peut pas être réécrite ici ; modifiez-la avec un script.",
   "Ddl_IdentityChangeUnsupported": "La colonne « {0} » change d'identité (auto-incrément), ce qui ne peut pas être modifié ici ; modifiez-la avec un script.",

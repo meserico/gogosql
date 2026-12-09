@@ -147,6 +147,8 @@ pub(crate) fn special(engine: McpEngine, parts: &[String]) -> Option<Effect> {
         | "LO_EXPORT"
         | "LOAD_FILE"
         | "READFILE"
+        // SQLite's fileio extension: the table-valued function listing a directory.
+        | "FSDIR"
         | "OPENROWSET"
         | "OPENDATASOURCE"
         | "FN_GET_AUDIT_FILE"
@@ -183,6 +185,8 @@ pub(crate) fn special(engine: McpEngine, parts: &[String]) -> Option<Effect> {
         | "SQLITE_ATTACH"
         | "ST_READ"
         | "ST_READ_META"
+        | "ST_READOSM"
+        | "ST_READSHP"
         | "DELTA_SCAN"
         | "ICEBERG_SCAN"
         | "ICEBERG_METADATA"
@@ -211,6 +215,22 @@ pub(crate) fn special(engine: McpEngine, parts: &[String]) -> Option<Effect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit cycle 32: the file readers of DuckDB spatial and SQLite fileio need Files.
+    #[test]
+    fn spatial_and_fileio_readers_need_files() {
+        for (engine, name) in [
+            (McpEngine::DuckDb, "ST_READOSM"),
+            (McpEngine::DuckDb, "ST_READSHP"),
+            (McpEngine::Sqlite, "FSDIR"),
+        ] {
+            assert_eq!(
+                special(engine, &[name.to_string()]),
+                Some(Effect::Needs(&[P::Files])),
+                "{name}"
+            );
+        }
+    }
 
     fn parts(name: &str) -> Vec<String> {
         name.split('.').map(str::to_string).collect()

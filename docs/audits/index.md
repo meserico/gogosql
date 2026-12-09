@@ -270,3 +270,9 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 |---|---|---|---|---|
 | [Core, persistence and localization, continued (cycle 31)](2026-12-09-c31-core-persistence.md) | 0 | 1 | 3 | Fixed |
 | [SQL: MCP guard, trigger headers and compound bodies (cycle 31)](2026-12-09-c31-sql-guard-trigger-bodies.md) | 0 | 2 | 0 | Fixed |
+
+## Cycle 32 (2026-12-09)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [SQL: lexing, DDL, readers, formatter and completion (cycle 32)](2026-12-09-c32-sql-files.md) | 0 | 7 | 14 | Fixed |

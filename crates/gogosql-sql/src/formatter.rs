@@ -200,6 +200,18 @@ fn format_statement(
     let mut previous: Option<Token<'_>> = None;
 
     let tokens = tokenize(sql, Some(splitter_options));
+    // Client-side parameters (`${name}`, `&name`) are several tokens that only mean something
+    // side by side: a space inside one hides it from `params::find`.
+    let parameters: Vec<(usize, usize)> = crate::params::find(sql, Some(splitter_options))
+        .into_iter()
+        .filter(|p| p.end - p.start > 1)
+        .map(|p| (p.start, p.end))
+        .collect();
+    let inside_parameter = |at: usize| {
+        parameters
+            .iter()
+            .any(|&(start, end)| start < at && at < end)
+    };
     let mut verbatim_until = 0;
     for (position, token) in tokens.iter().cloned().enumerate() {
         if token.start < verbatim_until {
@@ -250,12 +262,13 @@ fn format_statement(
                         .any(|w| w.eq_ignore_ascii_case(before.text))
             });
         let glued = !had_space
-            && previous.as_ref().is_some_and(|before| {
-                token.text == "."
-                    || before.text == "."
-                    || (token.text == "("
-                        && matches!(before.kind, TokenKind::Word | TokenKind::QuotedIdentifier))
-            });
+            && (inside_parameter(token.start)
+                || previous.as_ref().is_some_and(|before| {
+                    token.text == "."
+                        || before.text == "."
+                        || (token.text == "("
+                            && matches!(before.kind, TokenKind::Word | TokenKind::QuotedIdentifier))
+                }));
 
         previous = Some(token.clone());
         had_space = false;
@@ -404,6 +417,18 @@ fn append_break(
 mod tests {
     use super::*;
     use crate::test_support::TestDialect;
+
+    /// Audit cycle 32: `${name}` and `&name` stay whole, so they are still parameters.
+    #[test]
+    fn client_parameters_stay_whole() {
+        let out = format(
+            "select * from t where a = ${x} and b = &y",
+            &TestDialect::mysql(),
+        );
+        assert!(out.contains("= ${x}"), "{out}");
+        assert!(out.contains("= &y"), "{out}");
+        assert_eq!(crate::params::find(&out, None).len(), 2, "{out}");
+    }
 
     #[test]
     fn a_table_named_like_a_keyword_keeps_its_case() {

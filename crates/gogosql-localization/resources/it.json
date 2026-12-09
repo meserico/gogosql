@@ -677,6 +677,7 @@
   "Ddl_ConstraintUnknownColumn": "Il vincolo {0} nomina la colonna {1}, che la tabella non ha.",
   "Ddl_ForeignKeyIncomplete": "La chiave esterna \"{0}\" non dice quali colonne puntano a quali.",
   "Ddl_ForeignKeyUnnamed": "Una chiave esterna verso \"{0}\" non ha nome, quindi qui non si può modificare né eliminare; resta com'è.",
+  "Ddl_ConstraintUnnamed": "Un vincolo {0} non ha nome, quindi qui non si può modificare né eliminare; resta com'è.",
   "Ddl_ForeignKeyUnknownColumn": "La chiave esterna \"{0}\" nomina \"{1}\", che la tabella non ha.",
   "Ddl_GeneratedColumnChangeUnsupported": "La colonna \"{0}\" è generata da un'espressione, che qui non può essere riscritta; modificala con uno script.",
   "Ddl_IdentityChangeUnsupported": "La colonna \"{0}\" cambia identità (auto-incremento), che qui non può essere modificata; modificala con uno script.",

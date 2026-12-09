@@ -342,7 +342,9 @@ Reaches any engine that has an ODBC driver when GoGoSql has no native provider f
     referenced table, so each keeps its own columns.
     The designer leaves such a key alone when the design keeps it; changing or removing it is
     reported ("A foreign key to "…" has no name, so it cannot be changed or dropped here; it is
-    left as it is.") rather than written as a drop by name.
+    left as it is.") rather than written as a drop by name. CHECK and UNIQUE constraints
+    reported without a name are handled the same way ("A CHECK constraint has no name, so it
+    cannot be changed or dropped here; it is left as it is.").
   - Every result of a command is read in order (`SQLMoreResults`): a procedure or batch that
     returns a row count before or after its row sets shows each of them, and an error a later
     statement raises fails the command instead of being lost. An export streams the first row

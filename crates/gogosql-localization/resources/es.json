@@ -677,6 +677,7 @@
   "Ddl_ConstraintUnknownColumn": "La restricción {0} nombra la columna {1}, que la tabla no tiene.",
   "Ddl_ForeignKeyIncomplete": "La clave externa \"{0}\" no dice qué columnas apuntan a cuáles.",
   "Ddl_ForeignKeyUnnamed": "Una clave externa hacia \"{0}\" no tiene nombre, así que aquí no se puede cambiar ni eliminar; se deja como está.",
+  "Ddl_ConstraintUnnamed": "Una restricción {0} no tiene nombre, así que aquí no se puede cambiar ni eliminar; se deja como está.",
   "Ddl_ForeignKeyUnknownColumn": "La clave externa \"{0}\" nombra \"{1}\", que la tabla no tiene.",
   "Ddl_GeneratedColumnChangeUnsupported": "La columna \"{0}\" se genera a partir de una expresión que aquí no se puede reescribir; modifícala con un script.",
   "Ddl_IdentityChangeUnsupported": "La columna \"{0}\" cambia su identidad (autoincremento), que aquí no se puede modificar; cámbiala con un script.",

@@ -236,24 +236,41 @@ fn expand_into(
     batch: &mut String,
 ) -> Result<(), SqlcmdError> {
     let options = gogosql_abstractions::SplitterOptions::sqlserver();
-    // The comment, string or quoted name still open at the end of the previous line (from its
-    // start), and whether it is a comment. A line that starts inside one is text, never a
-    // directive or a GO; inside a comment no variable is substituted.
-    let mut open: Option<(String, bool)> = None;
-    for (index, raw) in script.lines().enumerate() {
+    // Where the comment, string or quoted name left open by an earlier line ends (a byte offset
+    // into `script`), and whether it is a comment. It is found once, with one scan from its
+    // start, so a long multi-line comment costs one pass. A line that starts inside one is text,
+    // never a directive or a GO; inside a comment no variable is substituted.
+    let mut open: Option<(usize, bool)> = None;
+    let mut line_start = 0;
+    for (index, piece) in script.split_inclusive('\n').enumerate() {
+        let start = line_start;
+        line_start += piece.len();
+        let raw = piece.strip_suffix('\n').unwrap_or(piece);
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
         let line_no = index + 1;
-        if let Some((mut tail, comment)) = open.take() {
-            let line = if comment {
-                raw.to_string()
+        if let Some((end, comment)) = open.take() {
+            let inside = &raw[..end.saturating_sub(start).min(raw.len())];
+            if comment {
+                batch.push_str(inside);
             } else {
-                substitute(raw, &out.variables, line_no)?
-            };
-            batch.push_str(&line);
+                batch.push_str(&substitute(inside, &out.variables, line_no)?);
+            }
+            if inside.len() < raw.len() {
+                // The construct closes on this line: what follows it is code again.
+                open = push_code(
+                    batch,
+                    script,
+                    start,
+                    raw,
+                    inside.len(),
+                    &out.variables,
+                    line_no,
+                    &options,
+                )?;
+            } else if end > start + raw.len() {
+                open = Some((end, comment));
+            }
             batch.push('\n');
-            tail.push_str(raw);
-            tail.push('\n');
-            open = crate::lexer::open_construct(&tail, &options)
-                .map(|(at, comment)| (tail[at..].to_string(), comment));
             continue;
         }
         let trimmed = raw.trim();
@@ -337,12 +354,42 @@ fn expand_into(
             push_batch(out, batch, count);
             continue;
         }
-        batch.push_str(&substitute_code(raw, &out.variables, line_no, &options)?);
+        open = push_code(
+            batch,
+            script,
+            start,
+            raw,
+            0,
+            &out.variables,
+            line_no,
+            &options,
+        )?;
         batch.push('\n');
-        open = crate::lexer::open_construct(raw, &options)
-            .map(|(at, comment)| (format!("{}\n", &raw[at..]), comment));
     }
     Ok(())
+}
+
+/// Appends `raw[from..]` (code, the line starting at byte `line_start` of `script`) with its
+/// variables substituted, and returns the end and kind of a construct it leaves open.
+#[allow(clippy::too_many_arguments)]
+fn push_code(
+    batch: &mut String,
+    script: &str,
+    line_start: usize,
+    raw: &str,
+    from: usize,
+    variables: &HashMap<String, String>,
+    line_no: usize,
+    options: &gogosql_abstractions::SplitterOptions,
+) -> Result<Option<(usize, bool)>, SqlcmdError> {
+    let code = &raw[from..];
+    batch.push_str(&substitute_code(code, variables, line_no, options)?);
+    Ok(
+        crate::lexer::open_construct(code, options).map(|(at, comment)| {
+            let at = line_start + from + at;
+            (crate::lexer::construct_end(script, at, options), comment)
+        }),
+    )
 }
 
 fn strip_directive<'a>(line: &'a str, directive: &str) -> Option<&'a str> {
@@ -432,6 +479,23 @@ mod tests {
 
     fn no_files(_: &Path) -> std::io::Result<String> {
         Err(std::io::Error::other("none"))
+    }
+
+    /// Audit cycle 32: code after a multi-line comment closes still has its variables replaced,
+    /// and a long comment is read once (not rescanned per line).
+    #[test]
+    fn code_after_a_multi_line_comment_is_substituted() {
+        let script = ":setvar T orders\n/* a\n$(nope) */ SELECT * FROM $(T)\nGO\n";
+        let out = expand(script, None, &no_files).unwrap();
+        assert_eq!(
+            out.batches[0].text,
+            "/* a\n$(nope) */ SELECT * FROM orders\n"
+        );
+        let long = format!("/*\n{}*/\nSELECT 1\n", "x\n".repeat(200_000));
+        let started = std::time::Instant::now();
+        let out = expand(&long, None, &no_files).unwrap();
+        assert!(out.batches[0].text.ends_with("*/\nSELECT 1\n"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

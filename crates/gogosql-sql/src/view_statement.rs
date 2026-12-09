@@ -23,6 +23,8 @@ pub struct ViewStatementParts {
     /// `WITH SCHEMABINDING, VIEW_METADATA`, PostgreSQL's `WITH (security_barrier)`.
     pub options: Option<String>,
     pub select: String,
+    /// `CREATE MATERIALIZED VIEW`: it has no OR REPLACE, so a change drops and creates it.
+    pub materialized: bool,
 }
 
 /// Words that open some other statement: a VIEW after them is not this statement's kind.
@@ -52,13 +54,19 @@ pub fn try_parse(statement: &str, options: Option<&SplitterOptions>) -> Option<V
     // Anything between there and VIEW belongs to the engine: MySQL's ALGORITHM, DEFINER and
     // SQL SECURITY clauses.
     let modifiers_start = s.end_of_taken();
+    let mut modifiers_end = None;
     while !s.is_word("VIEW") {
         if s.is_any_word(OTHER_KINDS) || s.is_word("AS") || s.is_punct("(") {
             return None;
         }
+        if s.is_word("MATERIALIZED") {
+            // The kind of view, not an engine clause to carry through.
+            modifiers_end = Some(s.offset());
+        }
         s.advance()?;
     }
-    let modifiers = statement[modifiers_start..s.offset()].trim();
+    let materialized = modifiers_end.is_some();
+    let modifiers = statement[modifiers_start..modifiers_end.unwrap_or(s.offset())].trim();
     s.take_word("VIEW");
 
     let parts = s.take_name()?;
@@ -102,6 +110,7 @@ pub fn try_parse(statement: &str, options: Option<&SplitterOptions>) -> Option<V
         column_list,
         options: view_options,
         select: select.to_string(),
+        materialized,
     })
 }
 
@@ -115,11 +124,22 @@ pub fn write(parts: &ViewStatementParts, qualified_name: &str) -> String {
 /// The engine's modifiers go just before `VIEW`; the leading comments, the column list and the
 /// view options are kept where they were.
 pub fn write_as(parts: &ViewStatementParts, opening: &str, qualified_name: &str) -> String {
+    let kind = if parts.materialized {
+        " MATERIALIZED VIEW"
+    } else {
+        " VIEW"
+    };
+    // A materialized view is only ever created: it has no OR REPLACE or OR ALTER.
+    let opening = if parts.materialized {
+        "CREATE VIEW"
+    } else {
+        opening
+    };
     let opening = match parts.modifiers.as_deref() {
         Some(m) if !m.is_empty() => {
-            crate::dialect::replace_ci(opening, " VIEW", &format!(" {m} VIEW"))
+            crate::dialect::replace_ci(opening, " VIEW", &format!(" {m}{kind}"))
         }
-        _ => opening.to_string(),
+        _ => crate::dialect::replace_ci(opening, " VIEW", kind),
     };
     let leading = match parts.leading.as_deref() {
         Some(l) if !l.is_empty() => format!("{}\n", l.trim_end()),
@@ -145,6 +165,27 @@ pub fn unquote(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Audit cycle 32: a materialized view is never written with OR REPLACE.
+    #[test]
+    fn a_materialized_view_is_created_not_replaced() {
+        let parts = try_parse("CREATE MATERIALIZED VIEW mv AS SELECT 1", None).unwrap();
+        assert!(parts.materialized);
+        assert_eq!(parts.modifiers, None);
+        assert_eq!(
+            write_as(&parts, "CREATE OR REPLACE VIEW", "mv"),
+            "CREATE MATERIALIZED VIEW mv AS\nSELECT 1"
+        );
+        let d = crate::test_support::TestDialect::ansi();
+        let sql = crate::Dialect::write_view_replace(
+            &d,
+            None,
+            "mv",
+            "CREATE MATERIALIZED VIEW mv AS SELECT 2",
+        );
+        assert!(sql.starts_with("DROP MATERIALIZED VIEW"), "{sql}");
+        assert!(!sql.contains("OR REPLACE"), "{sql}");
+    }
 
     #[test]
     fn a_plain_view_is_taken_apart() {

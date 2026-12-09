@@ -263,8 +263,8 @@ DuckDB's `PIVOT` and `UNPIVOT` statements are reads; a file they scan needs *Imp
 - **DuckDB file sources.** A string in a table position (`FROM 'data.parquet'`, `JOIN 'x.csv'`,
   `DESCRIBE 'x.csv'`, `SUMMARIZE 'x.csv'`), or a quoted name that looks like a path
   (`FROM "data.csv"`, `FROM "/home/u/x"`), reads a file and needs the file-access power, like
-  `read_csv(…)`, `read_ndjson_auto(…)`, `parquet_metadata(…)`, `sqlite_scan(…)`, `st_read(…)`,
-  `delta_scan(…)` or `iceberg_scan(…)`; so does `SHOW 'x.csv'`. MySQL's `TABLE t INTO OUTFILE` needs it too.
+  `read_csv(…)`, `read_ndjson_auto(…)`, `parquet_metadata(…)`, `sqlite_scan(…)`, `st_read(…)`, `st_readosm(…)`, `st_readshp(…)`,
+  `delta_scan(…)` or `iceberg_scan(…)`; so does `SHOW 'x.csv'`. MySQL's `TABLE t INTO OUTFILE` needs it too, and so does SQLite's `fsdir(…)`.
 - **One list of special functions.** The guard and the read-only connection check share one
   table of functions that do more than compute a value: SQL from a string or another connection
   (`dblink*`, `query_to_xml`, Oracle's `DBMS_SQL`, `DBMS_XMLGEN`, `UTL_FILE`, `UTL_HTTP`…) is
@@ -304,7 +304,8 @@ DuckDB's `PIVOT` and `UNPIVOT` statements are reads; a file they scan needs *Imp
   pending indicator as the editor's do, so a later MCP read is refused rather than ending that
   transaction, and closing the app rolls it back. When the work of a read wrapper could not be
   closed and the connection is dropped, a transaction pending on it is reported as lost
-  (`GGS-TX-0002`) on the next use, before reconnecting. A `SET sql_mode` or `SET time_zone` an MCP
+  (`GGS-TX-0002`): MCP calls are refused with it until the user's next run, Commit or Rollback
+  in the app reports it and reconnects. A `SET sql_mode` or `SET time_zone` an MCP
   client runs on MySQL or MariaDB (or a procedure it calls that runs one) has the connection's
   string and time rules read again before anything else uses the connection, as after the
   editor's own statements, so grid writes and imports never escape text with stale rules.
