@@ -34,6 +34,8 @@ Saved connections can be grouped in folders and given their own colour.
 - **How:**
   - Folders nest: write the path with `/` (for example `Clients/ACME`).
   - Drag a saved connection onto a folder (or onto another connection in it) to move it.
+  - Move to folder starts from the connection's current folder; text typed in one connection's
+    menu never carries over to another's.
   - Rename a folder in place from its context menu.
   - The colour tints the connection's indicator in the status bar and marks its document tabs.
 
@@ -290,7 +292,7 @@ Keeps secrets out of the query history and hides connection details on screen.
     character set prefix), and `Pwd=` / `Password=` values inside a connection string written
     as a literal.
   - **Privacy mode** replaces connection names everywhere they are shown (explorer, connection
-    lists and pickers, status bar, tab titles, server properties, messages, history, bookmarks,
+    lists and pickers, status bar, tab titles, server properties, messages, history (its error tooltips included), bookmarks,
     the export and import history, the export wizard, Compare data, Transfer data, Query on
     several servers, scheduled tasks, the deployment cart and its errors, the safety
     notifications and confirmations, the plugin consent and the plugins' connection list in the

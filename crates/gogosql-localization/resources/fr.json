@@ -2588,6 +2588,8 @@
   "Compare_ScriptSaved": "Le script de migration a été enregistré",
   "Transfer_IncludeColumn": "Inclure la colonne {0}",
   "Admin_NoTerminalEmulator": "Aucun émulateur de terminal n'a été trouvé. Installez-en un (par exemple xterm ou gnome-terminal) et réessayez.",
+  "Admin_FakeTextRangeFull": "La colonne unique {0} contient {1} caractères, assez pour {2} valeurs différentes seulement. Générez moins de lignes.",
+  "Admin_FakeParentsRunOut": "La clé étrangère {0} ne peut pas répéter ses lignes parentes, et les tables parentes n'en offrent que {1} différentes. Générez moins de lignes.",
   "Admin_FakeKeyRangeFull": "La colonne clé {0} ne peut pas recevoir autant de lignes de plus : son type s'arrête à {1}. Générez moins de lignes.",
   "Compare_NoDefinition": "{0} : la définition n'est pas disponible, l'objet n'est donc pas synchronisé.",
   "Compare_ReadFailed": "{0} : la définition n'a pas pu être lue ({1}), l'objet n'est donc pas synchronisé.",
@@ -2693,6 +2695,7 @@
   "Error_UpsertKeyNotWritable": "L'upsert a pour clé la colonne {0}, que la table cible remplit elle-même (une identité générée ALWAYS ou une colonne calculée), donc aucune ligne ne peut la porter : prenez d'autres colonnes comme clé ou désactivez l'upsert.",
   "Error_ScriptNoDefinition": "Le moteur n'a fourni aucune définition pour cette table, elle n'est donc pas dans le script.",
   "Error_ScriptKindUnsupported": "Ce moteur ne sait pas générer le script des objets de ce type.",
+  "Error_CopyIntoSource": "{0} serait copiée sur elle-même : choisissez une autre connexion, un autre schéma ou un autre nom de table.",
   "Error_ScriptKindNotScripted": "Les objets de ce type ne sont pas mis dans un script de structure.",
   "Error_CopyTargetStopped": "La cible a cessé d'accepter des lignes.",
   "Error_CopyConstraintsNotRestored": "Les lignes ont été copiées, mais les contrôles de contraintes de {0} n'ont pas pu être réactivés.",
@@ -2783,5 +2786,9 @@
   "Error_InvalidPort": "« {0} » n'est pas un numéro de port (de 1 à 65535).",
   "Debugger_Reconnect": "Reconnecter",
   "Debugger_SessionClosed": "La connexion de ce débogueur est fermée. Reconnectez-vous pour relire la routine.",
-  "Error_PluginNamed": "Plugin « {0} » : {1}"
+  "Error_PluginNamed": "Plugin « {0} » : {1}",
+  "Cart_CompareReadFailed": "{0} : lecture impossible ({1})",
+  "Cart_DataTablesOnly": "Seules les tables portent des données : les lignes d'une vue viennent de sa requête.",
+  "Props_ReferencesTruncated": "Seules les {0} premières tables du schéma ont été examinées pour les clés entrantes.",
+  "Messages_MoreLines": "… {0} lignes de plus"
 }

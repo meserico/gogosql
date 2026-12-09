@@ -248,3 +248,38 @@ fn the_sessions_panel_lists_every_session() {
     h.get_by_role_and_label(Role::TreeItem, "orders.sql");
     h.check_accessibility();
 }
+
+#[test]
+fn escape_cancels_a_pending_deletion_before_leaving_the_page() {
+    use gogosql_ui::workspace::{WorkbenchCommand as W, wb};
+    let dir = tempfile::tempdir().unwrap();
+    seed(dir.path());
+    let mut h = app(dir.path());
+    steps(&mut h, 6);
+    h.get_by_role_and_label(Role::Button, "Alpha")
+        .click_accesskit();
+    steps(&mut h, 8);
+    assert!(!page_shown(&h));
+    h.state_mut()
+        .test_state()
+        .send(wb(W::ConfirmDeleteWorkSession(BETA)));
+    steps(&mut h, 4);
+    let confirm = gogosql_ui::i18n::t("WorkSession_DeleteConfirm");
+    assert!(page_shown(&h));
+    assert!(
+        h.query_by_label(confirm).is_some(),
+        "the confirmation shows"
+    );
+
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 4);
+    assert!(page_shown(&h), "the first Escape keeps the page");
+    assert!(
+        h.query_by_label(confirm).is_none(),
+        "and cancels the deletion"
+    );
+
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 4);
+    assert!(!page_shown(&h), "the second Escape leaves the page");
+}

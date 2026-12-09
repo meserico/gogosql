@@ -234,11 +234,8 @@ fn restore_explorer_layout(app: &mut GoGoSqlApp, id: uuid::Uuid) {
         .find(|s| s.id == id)
         .and_then(|r| r.explorer_layout.clone())
         .and_then(|v| serde_json::from_value(v).ok());
-    if let Some(layout) = layout
-        && app.state.settings.ext.explorer_layout != layout
-    {
-        app.state.settings.ext.explorer_layout = layout;
-        app.state.save_settings();
+    if let Some(layout) = layout {
+        app.state.set_explorer_layout(layout);
     }
 }
 

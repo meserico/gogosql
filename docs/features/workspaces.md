@@ -23,7 +23,8 @@ The start screen and the place where sessions are managed.
   - A click on a card, or Enter on it with the keyboard, opens the session.
   - The card's menu (the **Session actions** button or a right click): **Open**, **Rename**,
     **Duplicate**, **Change colour**, **Delete**. Delete asks first ("Delete this work session and
-    its tabs?") and is not offered for the session in front.
+    its tabs?") and is not offered for the session in front; Escape cancels that question first,
+    and only a second Escape leaves the page.
   - The **New session** card asks for a name and a colour (the first colour no session uses is
     preselected); **Create** opens the new, empty session.
 - **Notes:** every card and button can be reached with Tab and has an accessible name. The page

@@ -159,18 +159,15 @@ impl HistoryTool {
                             ui.label(RichText::new(meta.as_str()).size(11.0).color(p.muted));
                         });
                     });
-                    // The tooltip text is cut only when it shows.
+                    // The tooltip text is cut (and the error redacted, as the meta line's
+                    // connection is) only when it shows.
                     let response = response.on_hover_ui(|ui| match &item.error {
                         Some(error) => {
-                            ui.label(error.as_str());
+                            let error = crate::workspace::redact_sessions(state, error);
+                            ui.label(tooltip_cut(&error));
                         }
                         None => {
-                            let end = item
-                                .sql
-                                .char_indices()
-                                .nth(1200)
-                                .map_or(item.sql.len(), |(i, _)| i);
-                            ui.label(&item.sql[..end]);
+                            ui.label(tooltip_cut(&item.sql));
                         }
                     });
                     if response.clicked() {
@@ -218,6 +215,18 @@ impl HistoryTool {
     }
 }
 
+/// The characters a row's tooltip shows at most.
+const TOOLTIP_CHARS: usize = 1200;
+
+/// `text` cut to [`TOOLTIP_CHARS`] characters, on a character boundary.
+fn tooltip_cut(text: &str) -> &str {
+    let end = text
+        .char_indices()
+        .nth(TOOLTIP_CHARS)
+        .map_or(text.len(), |(i, _)| i);
+    &text[..end]
+}
+
 /// The first line (up to 160 characters) and the meta line of a history row.
 fn row_text(state: &AppState, item: &HistoryItem) -> (String, String) {
     let first_line: String = item
@@ -240,4 +249,17 @@ fn row_text(state: &AppState, item: &HistoryItem) -> (String, String) {
         meta.push_str(&tf("Results_RowCount", &[&rows]));
     }
     (first_line, meta)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tooltips_are_cut_on_a_character_boundary() {
+        let long = "é".repeat(super::TOOLTIP_CHARS + 10);
+        assert_eq!(
+            super::tooltip_cut(&long).chars().count(),
+            super::TOOLTIP_CHARS
+        );
+        assert_eq!(super::tooltip_cut("short"), "short");
+    }
 }

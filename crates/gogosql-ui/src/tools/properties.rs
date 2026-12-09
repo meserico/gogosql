@@ -29,9 +29,33 @@ enum Tab {
 /// A small grid read from the engine: column names and rows as text.
 type Grid = (Vec<String>, Vec<Vec<String>>);
 
-/// The foreign keys around a table: (outgoing, incoming), each `(constraint, columns, other
-/// table, other columns)`.
-type References = (Vec<[String; 4]>, Vec<[String; 4]>);
+/// The foreign keys around a table, each `(constraint, columns, other table, other columns)`.
+#[derive(Default)]
+struct References {
+    outgoing: Vec<[String; 4]>,
+    incoming: Vec<[String; 4]>,
+    /// The schema held more tables than were searched for incoming keys.
+    truncated: bool,
+}
+
+/// How many tables of the schema are searched for keys pointing at the table.
+const REFERENCES_SCAN: usize = 500;
+
+/// Whether foreign key `f` of a table in schema `from_schema` points at table `name` of schema
+/// `schema`: the name matches and so does the schema (a key naming none stays in its own).
+fn points_at(
+    f: &gogosql_abstractions::ForeignKeyDefinition,
+    from_schema: Option<&str>,
+    schema: Option<&str>,
+    name: &str,
+) -> bool {
+    let target_schema = f.referenced_schema.as_deref().or(from_schema);
+    f.referenced_table.eq_ignore_ascii_case(name)
+        && match (target_schema, schema) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => true,
+        }
+}
 
 #[derive(Default)]
 pub struct PropertiesTool {
@@ -196,19 +220,26 @@ impl PropertiesTool {
                     // Incoming keys: every table of the same schema that points at this one.
                     let container = n.schema_name.clone().unwrap_or_default();
                     let mut incoming = Vec::new();
+                    let mut truncated = false;
                     if let Some(root) =
                         crate::admin::schema_compare::find_container(&s, &container)?
                     {
                         let tables =
                             crate::admin::explorer_menu::collect_tables(&s, &root, cancel)?;
-                        for other in tables.iter().take(500) {
+                        truncated = tables.len() > REFERENCES_SCAN;
+                        for other in tables.iter().take(REFERENCES_SCAN) {
                             // Dropping the pending (panel closed, other object) stops the loop.
                             cancel.check()?;
                             let Some(def) = s.table_definition(other)? else {
                                 continue;
                             };
                             for f in &def.foreign_keys {
-                                if f.referenced_table.eq_ignore_ascii_case(&n.name) {
+                                if points_at(
+                                    f,
+                                    def.schema_name.as_deref().or(other.schema_name.as_deref()),
+                                    n.schema_name.as_deref(),
+                                    &n.name,
+                                ) {
                                     incoming.push([
                                         f.name.clone(),
                                         pairs(&f.referenced_columns),
@@ -219,7 +250,11 @@ impl PropertiesTool {
                             }
                         }
                     }
-                    Ok((outgoing, incoming))
+                    Ok(References {
+                        outgoing,
+                        incoming,
+                        truncated,
+                    })
                 }));
             }
             _ => {}
@@ -320,8 +355,17 @@ impl PropertiesTool {
                     ui.spinner();
                 }
                 Some(Err(e)) => error(ui, e),
-                Some(Ok((outgoing, incoming))) => {
-                    references_graph(ui, &node.name, outgoing, incoming)
+                Some(Ok(found)) => {
+                    references_graph(ui, &node.name, &found.outgoing, &found.incoming);
+                    if found.truncated {
+                        ui.label(
+                            RichText::new(crate::i18n::tf(
+                                "Props_ReferencesTruncated",
+                                &[&REFERENCES_SCAN],
+                            ))
+                            .color(p.muted),
+                        );
+                    }
                 }
             },
         }
@@ -612,5 +656,37 @@ fn references_graph(ui: &mut Ui, table: &str, outgoing: &[[String; 4]], incoming
     }
     if outgoing.is_empty() && incoming.is_empty() {
         ui.label(RichText::new(t("Props_NoReferences")).color(p.muted));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::points_at;
+    use gogosql_abstractions::ForeignKeyDefinition;
+
+    fn fk(schema: Option<&str>, table: &str) -> ForeignKeyDefinition {
+        ForeignKeyDefinition {
+            referenced_schema: schema.map(str::to_string),
+            referenced_table: table.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_incoming_key_must_name_the_tables_schema_too() {
+        // A key to `other.t` does not point at `s.t`.
+        assert!(!points_at(
+            &fk(Some("other"), "t"),
+            Some("s"),
+            Some("s"),
+            "t"
+        ));
+        assert!(points_at(&fk(Some("S"), "T"), Some("s"), Some("s"), "t"));
+        // No schema named: the key stays in the referencing table's schema.
+        assert!(points_at(&fk(None, "t"), Some("s"), Some("s"), "t"));
+        assert!(!points_at(&fk(None, "t"), Some("x"), Some("s"), "t"));
+        // Engines without schemas.
+        assert!(points_at(&fk(None, "t"), None, None, "t"));
+        assert!(!points_at(&fk(None, "u"), None, None, "t"));
     }
 }

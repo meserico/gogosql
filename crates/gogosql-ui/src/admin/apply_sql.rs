@@ -241,6 +241,9 @@ pub struct ApplySql {
     /// The prepared statements run as one transaction: all of them or none (a trigger replaced
     /// by DROP and CREATE on an engine with transactional DDL).
     atomic: bool,
+    /// Whether the run in flight (or the last one) really ran as one transaction: an edited
+    /// text runs as an ordinary script even when [`Self::atomic`] was asked.
+    ran_atomic: bool,
     /// The script opens its own transaction (a table rebuild): it stops at the first error and
     /// the transaction is rolled back, the foreign-key switch put back.
     rollback_on_error: bool,
@@ -321,6 +324,7 @@ impl ApplySql {
             report: None,
             prepared: None,
             atomic: false,
+            ran_atomic: false,
             rollback_on_error: false,
             own_transaction: false,
             large: None,
@@ -578,6 +582,7 @@ impl ApplySql {
         let session = self.session.clone();
         let stop_on_error = !self.continue_on_error;
         let mask = self.mask.clone().unwrap_or_default();
+        self.ran_atomic = false;
         let progress = Arc::new(StreamProgress::default());
         self.progress = Some(progress.clone());
         let descriptor = BackgroundTaskDescriptor::new("Admin_Running")
@@ -602,6 +607,18 @@ impl ApplySql {
         }));
     }
 
+    /// Whether a run started now goes as one transaction: only the statements as prepared do,
+    /// an edited text is an ordinary script.
+    fn runs_atomic(&self) -> bool {
+        self.atomic && matches!(&self.prepared, Some((shown, _)) if *shown == self.sql)
+    }
+
+    /// Whether a failure of the last run left nothing applied: it ran as one transaction, or
+    /// the script's own transaction is rolled back on the first error.
+    fn rolled_back(&self) -> bool {
+        self.rollback_on_error || self.ran_atomic
+    }
+
     fn start(&mut self, state: &AppState) {
         if let Some(source) = self.large.as_ref().and_then(|l| l.source.clone()) {
             self.start_stream(state, source);
@@ -618,9 +635,8 @@ impl ApplySql {
         let stop_on_error = !self.continue_on_error || self.rollback_on_error;
         let rollback_on_error = self.rollback_on_error;
         let own_transaction = self.own_transaction;
-        // Only the statements as prepared are atomic: an edited text is an ordinary script.
-        let atomic =
-            self.atomic && matches!(&self.prepared, Some((shown, _)) if *shown == self.sql);
+        let atomic = self.runs_atomic();
+        self.ran_atomic = atomic;
         let descriptor = BackgroundTaskDescriptor::new("Admin_Running")
             .category(BackgroundTaskCategory::Ddl)
             .owner(session.id().to_string());
@@ -781,8 +797,7 @@ impl Overlay for ApplySql {
             }
             match done {
                 Ok(outcome) => {
-                    let rolled_back = self.rollback_on_error || self.atomic;
-                    let partly = outcome.partly_applied(rolled_back);
+                    let partly = outcome.partly_applied(self.rolled_back());
                     if outcome.failed == 0 || self.continue_on_error || partly {
                         state.send(AppCommand::InvalidateExplorer {
                             session_id: self.session.id(),
@@ -810,7 +825,7 @@ impl Overlay for ApplySql {
                     state.send(AppCommand::InvalidateExplorer {
                         session_id: self.session.id(),
                     });
-                    if !(self.rollback_on_error || self.atomic) {
+                    if !self.rolled_back() {
                         for c in self.after_partial.drain(..) {
                             state.send(c);
                         }
@@ -1064,5 +1079,32 @@ impl Overlay for ApplySql {
             );
         });
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_edited_atomic_script_is_not_taken_as_rolled_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = super::super::test_support::sqlite(dir.path(), "a");
+        let statements = vec![
+            "CREATE TABLE a (x)".to_string(),
+            "CREATE TABLE b (x)".to_string(),
+        ];
+        let shown = statements.join(";\n");
+        let mut dialog = ApplySql::new(session, "t", String::new())
+            .statements(shown, statements)
+            .atomic(true);
+        assert!(dialog.runs_atomic());
+        dialog.ran_atomic = dialog.runs_atomic();
+        assert!(dialog.rolled_back());
+        // Edited, the text runs as an ordinary script: a failure keeps what ran before it.
+        dialog.sql.push_str(";\nCREATE TABLE c (x)");
+        assert!(!dialog.runs_atomic());
+        dialog.ran_atomic = dialog.runs_atomic();
+        assert!(!dialog.rolled_back());
     }
 }

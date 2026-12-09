@@ -267,7 +267,11 @@ Copies tables from one connection to another, of the same engine or a different 
   ("The target connection could not be opened…") instead of waiting. Dropped tables open the
   dialog with the connection they were dropped on as the target (and the schema, when dropped on
   a schema); a saved connection that is not open is connected first. Read-only connections and
-  the tables' own connection take no drop.
+  the tables' own connection take no drop. A table that would be copied into itself (the
+  target is its own connection and, with no schema typed or the source's schema, the same
+  name) disables Run with the reason ("… would be copied into itself: choose another
+  connection, schema or table name."), and the copy refuses it too (`GGS-TRF-0038`), so Empty
+  first or Drop and create never empty the table being read.
 
 ## Run SQL file
 
@@ -366,7 +370,9 @@ Copies tables from one connection to another, of the same engine or a different 
   script of any size: one larger than 32 MB is copied to a temporary file the apply dialog runs
   a window at a time (shown as a read-only preview). Open in editor refuses a script larger than
   32 MB with "The sync script is … MB; scripts larger than 32 MB cannot be opened in an editor"
-  (`GGS-ADM-0106`). Closing the dialog cancels a comparison still running. The MCP `data_compare` tool
+  (`GGS-ADM-0106`). Whatever its size, the target's safety rules judge the script as the data
+  change its INSERT, UPDATE and DELETE statements are, never as a change of structure. The
+  preview of a large script stops between whole statements. Closing the dialog cancels a comparison still running. The MCP `data_compare` tool
   returns the counts and the first statements of the script. Two result grids can also be
   compared from the results area (key columns, ignored columns, numeric tolerance, only
   differences).
@@ -378,7 +384,10 @@ Collects objects from several connections and deploys them together.
 - **Where:** context menu on any object (except databases and schemas) > Add to deployment cart;
   the Deployment cart panel opens.
 - **How:**
-  - For each object choose DDL and/or Data, with an optional WHERE filter for the data.
+  - For each object choose DDL and/or Data, with an optional WHERE filter for the data. Only
+    tables carry data: on a view Data is disabled ("Only tables carry data: a view's rows come
+    from its query."), and the script, Copy to connection and its safety check all follow that
+    one rule.
   - Script before and Script after run around the deployment.
   - Export script writes one deployment script, reading the rows a batch at a time into a
     temporary file (it can be cancelled in the Task Center); **Open in editor** opens it when it
@@ -394,7 +403,9 @@ Collects objects from several connections and deploys them together.
     written through one connection of the action's own, as in Copy data, so none of it lands in
     a transaction left open in the editor.
   - Compare compares the cart's tables with a connection's: each table is listed as
-    "only in the cart", "identical" or "different", with the script that would align it.
+    "only in the cart", "identical" or "different", with the script that would align it. A
+    table the connection has but whose definition could not be read is listed as "could not be
+    read" with the error, never as only in the cart.
   - Object and connection names written into the script's comments have their line breaks
     replaced, so a quoted name can never end a comment and become SQL.
   - Save the cart to a file, Open a cart file, Empty the cart. The cart is kept between launches;
@@ -427,8 +438,17 @@ Collects objects from several connections and deploys them together.
   hold that many more rows", `GGS-ADM-0103`). A key the database fills (identity, or a default
   such as a sequence) is left out, so the rows insert next to existing ones. A text primary key
   and a text column of a unique index or UNIQUE constraint carry a mark made of a token
-  drawn for the run and the row number (an e-mail address keeps its domain), cut to the
-  column's size, so they repeat neither within a run nor across runs. A number or date column of
+  drawn for the run and the row number (an e-mail address keeps its domain), so they repeat
+  neither within a run nor across runs. A column too narrow for the whole mark gets the row
+  number in base 36 at a fixed width after as much of the token as fits; one that cannot hold
+  that many different values is refused ("The unique column … holds … characters, enough for …
+  different values only", `GGS-ADM-0109`). A key, unique index or UNIQUE constraint whose
+  columns all come from foreign keys never repeats its parent rows: one fed by a single foreign
+  key draws each parent row once, one spread over several (a junction table's composite key)
+  draws each combination once, and several such sets (overlapping ones included) each stay
+  distinct on their own (a row is drawn again while any set would repeat); when the parents run out the generator says so ("The foreign key
+  … must not repeat its parent rows, and the parent tables give only … different ones",
+  `GGS-ADM-0110`). A number or date column of
   a unique index or UNIQUE constraint counts on from the largest value the table holds (whole
   numbers, the integer part of a decimal, days for dates and timestamps), under the same range
   check as keys. A decimal with no integer digit (`NUMERIC(2,2)`) gets fractions below one. The

@@ -65,13 +65,14 @@ read or opened.
 
 In the unified layout you can create, rename and delete folders (New folder, Delete folder) and
 drag connections into them. Renaming a folder moves the folders below it too, empty ones
-included.
+included; renamed onto an existing folder, the two merge. The New folder field takes the focus
+when it opens; Escape in it, or the close button, cancels it.
 
 The Columns layout draws only the rows in view of each column, so a schema of thousands of
 objects scrolls as freely as the default tree. A level that could not be read shows the error
-with Retry, as the tree does. A connection opened from a layout shows "Connecting…" until it
+with Retry, as the tree does, the connection's first level included. A connection opened from a layout shows "Connecting…" until it
 is open; a failed connect or a cancelled password prompt clears it. Refresh drops row counts
-still being read, so old counts never come back into the refreshed tree. Its Details pane shows Name, Type (the localized
+still being read and stops their query, so old counts never come back into the refreshed tree. Its Details pane shows Name, Type (the localized
 kind of object), Schema and Qualified name.
 
 ## Properties panel
@@ -387,6 +388,8 @@ Steps through a stored routine line by line.
   selection, Export Data…, Transfer data to…, ER Diagram, Maintenance, Engine; collation (MySQL),
   Move to schema… (PostgreSQL, DuckDB, SQL Server, MySQL), Empty (TRUNCATE)… and Drop….
 - **Notes:** each action runs over every selected object and reports failures one by one.
+  Export Data… exports every table, view and materialized view in the selection and is enabled
+  as soon as there is one; otherwise it is disabled with "Pick at least one table or view.".
 
 ## Generate scripts
 

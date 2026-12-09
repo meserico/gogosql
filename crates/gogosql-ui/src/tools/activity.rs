@@ -340,6 +340,10 @@ struct MessageRow {
     is_error: bool,
 }
 
+/// The lines of one message the Messages tool draws at most; the rest is counted in one line
+/// (Copy all still copies the whole text), so one huge message cannot grow the list unbounded.
+const MESSAGE_LINES: usize = 2000;
+
 /// The height of a line of the Messages tool (fixed, so only the lines in view are laid out).
 const MESSAGE_ROW: f32 = 18.0;
 
@@ -400,12 +404,22 @@ impl MessagesTool {
                 text: lines.next().unwrap_or_default().to_string(),
                 is_error: m.is_error,
             });
-            for line in lines {
+            for line in lines.by_ref().take(MESSAGE_LINES - 1) {
                 self.rows.push_back(MessageRow {
                     seq: m.seq,
                     time: String::new(),
                     source: String::new(),
                     text: line.to_string(),
+                    is_error: m.is_error,
+                });
+            }
+            let more = lines.count();
+            if more > 0 {
+                self.rows.push_back(MessageRow {
+                    seq: m.seq,
+                    time: String::new(),
+                    source: String::new(),
+                    text: crate::i18n::tf("Messages_MoreLines", &[&more]),
                     is_error: m.is_error,
                 });
             }
@@ -546,5 +560,15 @@ mod tests {
         tool.errors_only = true;
         tool.refresh(&state);
         assert!(tool.texts().is_empty());
+        // One message of many lines is drawn up to the cap, the rest counted.
+        tool.errors_only = false;
+        state.clear_messages();
+        let huge = (0..super::MESSAGE_LINES + 500)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        state.add_message("s", huge, false);
+        tool.refresh(&state);
+        assert_eq!(tool.texts().len(), super::MESSAGE_LINES + 1);
     }
 }

@@ -316,6 +316,14 @@ impl AppState {
     pub fn save_settings(&self) {
         self.stores.save_settings(&self.settings);
     }
+
+    /// The one place the explorer layout changes: stored and saved only when it differs.
+    pub fn set_explorer_layout(&mut self, layout: gogosql_abstractions::ExplorerLayout) {
+        if self.settings.ext.explorer_layout != layout {
+            self.settings.ext.explorer_layout = layout;
+            self.save_settings();
+        }
+    }
 }
 
 /// A short-lived notification with a title key and an optional message: what

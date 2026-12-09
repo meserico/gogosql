@@ -314,9 +314,7 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
                 let current = state.settings.ext.explorer_layout;
                 for layout in gogosql_abstractions::ExplorerLayout::ALL {
                     if ui.radio(current == layout, t(layout.key())).clicked() {
-                        state.settings.ext.explorer_layout = layout;
-                        state.save_settings();
-                        state.send(AppCommand::ShowTool(ToolKind::Explorer));
+                        state.send(AppCommand::SetExplorerLayout(layout));
                         ui.close();
                     }
                 }

@@ -237,7 +237,9 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   Enable/Disable, Run now and Delete job (each previewed first). A change is all or nothing:
   SQL Server Agent's statements run in one transaction rolled back when one fails (a step
   database that does not exist leaves no half-made job), and pgAgent and pg_cron changes run in
-  one transaction too. Since that transaction would end yours as well, saving an Agent job with a
+  one transaction too. Statements edited in the Review and apply dialog run as an ordinary
+  script instead: when one fails after others ran, the explorer is read again, since what ran
+  stays applied. Since that transaction would end yours as well, saving an Agent job with a
   transaction of your own open on the connection is refused before anything runs ("This script
   runs in a transaction of its own and is undone whole if it fails: commit or roll back the open
   transaction first", `GGS-SES-0010`); the `XACT_ABORT` setting the Agent statements switch on is

@@ -2588,6 +2588,8 @@
   "Compare_ScriptSaved": "The migration script was saved",
   "Transfer_IncludeColumn": "Include column {0}",
   "Admin_NoTerminalEmulator": "No terminal emulator was found. Install one (for example xterm or gnome-terminal) and try again.",
+  "Admin_FakeTextRangeFull": "The unique column {0} holds {1} characters, enough for {2} different values only. Generate fewer rows.",
+  "Admin_FakeParentsRunOut": "The foreign key {0} must not repeat its parent rows, and the parent tables give only {1} different ones. Generate fewer rows.",
   "Admin_FakeKeyRangeFull": "The key column {0} cannot hold that many more rows: its type stops at {1}. Generate fewer rows.",
   "Compare_NoDefinition": "{0}: the definition is not available, so the object is not synchronized.",
   "Compare_ReadFailed": "{0}: the definition could not be read ({1}), so the object is not synchronized.",
@@ -2693,6 +2695,7 @@
   "Error_UpsertKeyNotWritable": "The upsert is keyed on column {0}, which the target table fills itself (an identity generated ALWAYS or a computed column), so no row can carry it: key the upsert on other columns or turn it off.",
   "Error_ScriptNoDefinition": "The engine gave no definition for this table, so it is not in the script.",
   "Error_ScriptKindUnsupported": "This engine cannot script objects of this kind.",
+  "Error_CopyIntoSource": "{0} would be copied into itself: choose another connection, schema or table name.",
   "Error_ScriptKindNotScripted": "Objects of this kind are not put in a structure script.",
   "Error_CopyTargetStopped": "The target stopped accepting rows.",
   "Error_CopyConstraintsNotRestored": "The rows were copied, but the constraint checks of {0} could not be switched back on.",
@@ -2783,5 +2786,9 @@
   "Error_InvalidPort": "'{0}' is not a port number (1 to 65535).",
   "Debugger_Reconnect": "Reconnect",
   "Debugger_SessionClosed": "The connection of this debugger is closed. Reconnect to read the routine again.",
-  "Error_PluginNamed": "Plugin \"{0}\": {1}"
+  "Error_PluginNamed": "Plugin \"{0}\": {1}",
+  "Cart_CompareReadFailed": "{0}: could not be read ({1})",
+  "Cart_DataTablesOnly": "Only tables carry data: a view's rows come from its query.",
+  "Props_ReferencesTruncated": "Only the first {0} tables of the schema were searched for incoming keys.",
+  "Messages_MoreLines": "… {0} more lines"
 }

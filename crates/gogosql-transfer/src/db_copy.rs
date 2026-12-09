@@ -681,6 +681,34 @@ impl<'a> ConstraintGuard<'a> {
     }
 }
 
+/// Whether `map` would write into the very table it reads: the target is the source's own
+/// connection and the target name (in the target schema, or with none typed the schema the
+/// unqualified name falls back to, taken to be the source's) names the source table. The one
+/// rule of every copy path ([`copy_table`] refuses it; the dialog disables Run with the
+/// reason): emptying, dropping or appending to the table being read loses or loops its rows.
+pub fn copies_into_source(source: &Session, target: &Session, map: &TableMap) -> bool {
+    map.names_source(source.descriptor().id == target.descriptor().id)
+}
+
+impl TableMap {
+    /// Whether the target names the source table itself, when both sides are the same
+    /// connection (`same_connection`); see [`copies_into_source`].
+    pub fn names_source(&self, same_connection: bool) -> bool {
+        if !same_connection {
+            return false;
+        }
+        let source = &self.source_definition;
+        let same_schema = match self.target_schema.as_deref().map(str::trim) {
+            None | Some("") => true,
+            Some(schema) => source
+                .schema_name
+                .as_deref()
+                .is_none_or(|s| s.eq_ignore_ascii_case(schema)),
+        };
+        same_schema && self.target_name.trim().eq_ignore_ascii_case(&source.name)
+    }
+}
+
 /// Copies one table. `progress` gets the rows written so far; `cancel` stops the source query
 /// itself as well as the writes between batches. Returns the number of rows written.
 pub fn copy_table(
@@ -691,6 +719,9 @@ pub fn copy_table(
     cancel: &CancellationToken,
     progress: &mut dyn FnMut(u64),
 ) -> GgsResult<u64> {
+    if copies_into_source(source, target.session(), map) {
+        return Err(TransferError::CopyIntoSource(map.source_definition.name.clone()).into());
+    }
     let columns: Vec<&ColumnMap> = map.columns.iter().filter(|c| c.include).collect();
     if columns.is_empty() {
         return Ok(0);
@@ -1001,6 +1032,35 @@ fn literal_row(dialect: &dyn Dialect, row: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_into_its_own_source_table_is_recognised() {
+        let definition = TableDefinition {
+            name: "Orders".into(),
+            schema_name: Some("public".into()),
+            ..TableDefinition::default()
+        };
+        let node = MetadataNode::new("t", "Orders", gogosql_abstractions::MetadataNodeKind::Table);
+        let mut map = plan_table(
+            &node,
+            definition,
+            Engine::PostgreSql,
+            Engine::PostgreSql,
+            None,
+        );
+        // Same connection, no schema typed, same name: the source itself.
+        assert!(map.names_source(true));
+        assert!(!map.names_source(false));
+        map.target_schema = Some("PUBLIC".into());
+        map.target_name = "orders ".into();
+        assert!(map.names_source(true));
+        // Another schema or another name is a real copy.
+        map.target_schema = Some("archive".into());
+        assert!(!map.names_source(true));
+        map.target_schema = None;
+        map.target_name = "orders_copy".into();
+        assert!(!map.names_source(true));
+    }
 
     #[test]
     fn copy_progress_counts_only_the_rows_committed() {

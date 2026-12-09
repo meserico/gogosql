@@ -875,6 +875,10 @@ impl GoGoSqlApp {
                 self.state.history_version += 1;
             }
             AppCommand::ShowTool(kind) => docking::show_tool(&mut self.dock, kind),
+            AppCommand::SetExplorerLayout(layout) => {
+                self.state.set_explorer_layout(layout);
+                docking::show_tool(&mut self.dock, crate::docking::ToolKind::Explorer);
+            }
             AppCommand::ResetLayout => {
                 let mut documents: Vec<Box<dyn Document>> = Vec::new();
                 let old = std::mem::replace(&mut self.dock, DockState::new(Vec::new()));

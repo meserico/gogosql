@@ -2588,6 +2588,8 @@
   "Compare_ScriptSaved": "Se guardó el script de migración",
   "Transfer_IncludeColumn": "Incluir la columna {0}",
   "Admin_NoTerminalEmulator": "No se encontró ningún emulador de terminal. Instale uno (por ejemplo xterm o gnome-terminal) e inténtelo de nuevo.",
+  "Admin_FakeTextRangeFull": "La columna única {0} admite {1} caracteres, suficientes solo para {2} valores distintos. Genere menos filas.",
+  "Admin_FakeParentsRunOut": "La clave foránea {0} no puede repetir sus filas padre, y las tablas padre solo ofrecen {1} distintas. Genere menos filas.",
   "Admin_FakeKeyRangeFull": "La columna clave {0} no admite tantas filas más: su tipo llega hasta {1}. Genere menos filas.",
   "Compare_NoDefinition": "{0}: la definición no está disponible, así que el objeto no se sincroniza.",
   "Compare_ReadFailed": "{0}: no se pudo leer la definición ({1}), así que el objeto no se sincroniza.",
@@ -2693,6 +2695,7 @@
   "Error_UpsertKeyNotWritable": "El upsert usa como clave la columna {0}, que la tabla de destino rellena por sí misma (una identidad generada ALWAYS o una columna calculada), así que ninguna fila puede llevarla: usa otras columnas como clave o desactiva el upsert.",
   "Error_ScriptNoDefinition": "El motor no dio ninguna definición para esta tabla, así que no está en el script.",
   "Error_ScriptKindUnsupported": "Este motor no puede generar el script de objetos de este tipo.",
+  "Error_CopyIntoSource": "{0} se copiaría sobre sí misma: elige otra conexión, otro esquema u otro nombre de tabla.",
   "Error_ScriptKindNotScripted": "Los objetos de este tipo no se incluyen en un script de estructura.",
   "Error_CopyTargetStopped": "El destino ha dejado de aceptar filas.",
   "Error_CopyConstraintsNotRestored": "Las filas se han copiado, pero no se han podido reactivar las comprobaciones de restricciones de {0}.",
@@ -2783,5 +2786,9 @@
   "Error_InvalidPort": "'{0}' no es un número de puerto (de 1 a 65535).",
   "Debugger_Reconnect": "Reconectar",
   "Debugger_SessionClosed": "La conexión de este depurador está cerrada. Reconéctate para volver a leer la rutina.",
-  "Error_PluginNamed": "Plugin \"{0}\": {1}"
+  "Error_PluginNamed": "Plugin \"{0}\": {1}",
+  "Cart_CompareReadFailed": "{0}: no se pudo leer ({1})",
+  "Cart_DataTablesOnly": "Solo las tablas llevan datos: las filas de una vista vienen de su consulta.",
+  "Props_ReferencesTruncated": "Solo se buscaron claves entrantes en las primeras {0} tablas del esquema.",
+  "Messages_MoreLines": "… {0} líneas más"
 }

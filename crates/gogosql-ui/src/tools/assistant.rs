@@ -26,6 +26,9 @@ pub struct AssistantTool {
     /// The question in flight, on the task service (shown in the Task Center, cancellable).
     waiting: Option<Pending<String>>,
     task: Option<Task>,
+    /// The session the question was asked on: its answer runs or opens there only, never on
+    /// whichever connection is active when it arrives.
+    asked_on: Option<uuid::Uuid>,
 }
 
 impl AssistantTool {
@@ -44,8 +47,7 @@ impl AssistantTool {
         cancel: &gogosql_abstractions::CancellationToken,
     ) -> GgsResult<String> {
         use std::fmt::Write;
-        let tables =
-            crate::documents::canvas::collect_tables(session, None, cancel).unwrap_or_default();
+        let tables = crate::documents::canvas::collect_tables(session, None, cancel)?;
         let mut out = String::new();
         for n in tables.iter().take(200) {
             cancel.check()?;
@@ -72,6 +74,7 @@ impl AssistantTool {
         let secrets = state.stores.app_secrets();
         let session: Option<Arc<Session>> =
             state.active_session.and_then(|id| state.find_session(id));
+        self.asked_on = session.as_ref().map(|s| s.id());
         let engine = session
             .as_ref()
             .map(|s| s.provider().id().to_string())
@@ -122,8 +125,7 @@ impl AssistantTool {
                     if self.task == Some(Task::WriteSql)
                         && state.settings.ext.ai.auto_run_reads
                         && let Some(sql) = &self.sql
-                        && let Some(found) =
-                            state.active_session.and_then(|id| state.find_session(id))
+                        && let Some(found) = self.asked_on.and_then(|id| state.find_session(id))
                         && is_read(&found, sql)
                     {
                         let session = Some(found);
@@ -175,10 +177,10 @@ impl AssistantTool {
             {
                 self.ask(state, Task::WriteSql);
             }
-            if widgets::button(ui, None, t("Assistant_Explain")).clicked() && !busy {
+            if widgets::button_enabled(ui, !busy, None, t("Assistant_Explain")).clicked() {
                 self.ask(state, Task::Explain);
             }
-            if widgets::button(ui, None, t("Assistant_ExplainError")).clicked() && !busy {
+            if widgets::button_enabled(ui, !busy, None, t("Assistant_ExplainError")).clicked() {
                 self.ask(state, Task::ExplainError);
             }
         });
@@ -206,7 +208,8 @@ impl AssistantTool {
                     )
                     .clicked()
                 {
-                    let session = state.active_session.and_then(|id| state.find_session(id));
+                    // On the session it was asked on; without a connection if that one closed.
+                    let session = self.asked_on.and_then(|id| state.find_session(id));
                     state.send(AppCommand::NewQuery(EditorRequest {
                         session,
                         sql: Some(sql.clone()),

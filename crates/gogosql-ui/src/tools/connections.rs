@@ -16,8 +16,8 @@ use gogosql_abstractions::ConnectionDescriptor;
 pub struct ConnectionsTool {
     selected: Option<uuid::Uuid>,
     filter: String,
-    /// The folder typed in a row's "Move to folder" field.
-    folder_edit: String,
+    /// The folder typed in a row's "Move to folder" field, for the connection it belongs to.
+    folder_edit: FolderEdit,
     /// A folder being renamed: (old path, new name).
     renaming: Option<(String, String)>,
     /// The saved connections grouped by folder and filtered, rebuilt only when the list or the
@@ -25,11 +25,19 @@ pub struct ConnectionsTool {
     view: Option<SavedView>,
 }
 
-/// The saved list as the panel shows it: indices into `source`, by folder.
+/// The "Move to folder" field's text and the connection it was typed for: the text belongs to
+/// one connection, so opening another connection's menu starts from that one's folder.
+pub(crate) type FolderEdit = Option<(uuid::Uuid, String)>;
+
+/// A saved connection as the panel lists it: its index in the saved list and its open session.
+type SavedRow = (usize, Option<std::sync::Arc<gogosql_data::Session>>);
+
+/// The saved list as the panel shows it: indices into `source`, by folder, each with its open
+/// session looked up once per change of the list or the sessions (never per row per frame).
 struct SavedView {
     source: std::sync::Arc<Vec<ConnectionDescriptor>>,
     filter: String,
-    folders: Vec<(String, Vec<usize>)>,
+    folders: Vec<(String, Vec<SavedRow>)>,
     /// The sessions the list was built with, and the open ones that are not saved.
     sessions: crate::state::SessionsKey,
     unsaved: Vec<std::sync::Arc<gogosql_data::Session>>,
@@ -52,19 +60,20 @@ impl SavedView {
         filter: &str,
         state: &AppState,
     ) -> Self {
-        let unsaved = state
-            .sessions()
+        let sessions = state.sessions();
+        let unsaved = sessions
             .iter()
             .filter(|s| !source.iter().any(|d| d.id == s.descriptor().id))
             .cloned()
             .collect();
         let needle = filter.trim().to_lowercase();
-        let mut map: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+        let mut map: std::collections::BTreeMap<String, Vec<SavedRow>> = Default::default();
         for (i, d) in source.iter().enumerate() {
             if needle.is_empty() || d.display_name.to_lowercase().contains(&needle) {
                 let folder =
                     gogosql_abstractions::connection_options::connection_folder(d).join("/");
-                map.entry(folder).or_default().push(i);
+                let open = sessions.iter().find(|s| s.descriptor().id == d.id).cloned();
+                map.entry(folder).or_default().push((i, open));
             }
         }
         Self {
@@ -237,9 +246,6 @@ impl ConnectionsTool {
             });
         });
 
-        let sessions = state.sessions();
-        let open_of =
-            |d: &ConnectionDescriptor| sessions.iter().find(|s| s.descriptor().id == d.id).cloned();
         let all = state.saved_connections.clone();
         if !self
             .view
@@ -309,12 +315,9 @@ impl ConnectionsTool {
                             );
                             drop_target(ui, &saved_header, state, "");
                             for (folder, indices) in &view.folders {
-                                let list: Vec<&ConnectionDescriptor> =
-                                    indices.iter().map(|&i| &all[i]).collect();
                                 if folder.is_empty() {
-                                    for descriptor in list.iter().copied() {
-                                        let session = open_of(descriptor);
-                                        self.row(ui, state, descriptor, session, Some(""));
+                                    for (i, session) in indices {
+                                        self.row(ui, state, &all[*i], session.clone(), Some(""));
                                     }
                                     continue;
                                 }
@@ -328,13 +331,20 @@ impl ConnectionsTool {
                                 .id_salt(("connection_folder", &folder))
                                 .default_open(true)
                                 .show(ui, |ui| {
-                                    for descriptor in list.iter().copied() {
-                                        let session = open_of(descriptor);
-                                        self.row(ui, state, descriptor, session, Some(folder));
+                                    for (i, session) in indices {
+                                        self.row(
+                                            ui,
+                                            state,
+                                            &all[*i],
+                                            session.clone(),
+                                            Some(folder),
+                                        );
                                     }
                                 });
                                 drop_target(ui, &header.header_response, state, folder);
                                 header.header_response.context_menu(|ui| {
+                                    let list: Vec<&ConnectionDescriptor> =
+                                        indices.iter().map(|(i, _)| &all[*i]).collect();
                                     folder_query_entry(ui, state, &list);
                                     ui.separator();
                                     if let Some((from, to)) =
@@ -367,7 +377,7 @@ impl ConnectionsTool {
             .find(&descriptor.provider_id)
             .map(|pr| t(pr.display_name_key()))
             .unwrap_or_default();
-        // Looked up once per frame by the caller, not once per row.
+        // Looked up when the list was built, not per frame.
         let open = session.is_some();
         let mut connect = false;
         // Saved rows can be dragged onto a folder (or another row of it); the menu's "Move to
@@ -489,6 +499,27 @@ impl ConnectionsTool {
     }
 }
 
+/// The "Move to folder" field of a connection's menu, started from the connection's own folder
+/// whenever it belongs to another connection. Returns the folder when OK was pressed.
+pub(crate) fn move_to_folder_entry(
+    ui: &mut Ui,
+    edit: &mut FolderEdit,
+    descriptor: &ConnectionDescriptor,
+) -> Option<String> {
+    if edit.as_ref().is_none_or(|(id, _)| *id != descriptor.id) {
+        let folder =
+            gogosql_abstractions::connection_options::connection_folder(descriptor).join("/");
+        *edit = Some((descriptor.id, folder));
+    }
+    if let Some((_, text)) = edit.as_mut() {
+        crate::widgets::name_field(ui.text_edit_singleline(text), t("Connection_MoveToFolder"));
+    }
+    if ui.button(t("Common_Ok")).clicked() {
+        return edit.take().map(|(_, text)| text);
+    }
+    None
+}
+
 /// The actions of a connection (connect or disconnect, new query, folder, edit, duplicate,
 /// forget), shared by the Connections tool and every explorer layout that lists connections.
 pub(crate) fn connection_menu(
@@ -497,7 +528,7 @@ pub(crate) fn connection_menu(
     descriptor: &ConnectionDescriptor,
     session: Option<&std::sync::Arc<gogosql_data::Session>>,
     saved: bool,
-    folder_edit: &mut String,
+    folder_edit: &mut FolderEdit,
 ) {
     let p = Palette::of(ui.ctx());
     let open = session.is_some();
@@ -538,14 +569,10 @@ pub(crate) fn connection_menu(
             ui.close();
         }
         ui.menu_button(t("Connection_MoveToFolder"), |ui| {
-            crate::widgets::name_field(
-                ui.text_edit_singleline(folder_edit),
-                t("Connection_MoveToFolder"),
-            );
-            if ui.button(t("Common_Ok")).clicked() {
+            if let Some(folder) = move_to_folder_entry(ui, folder_edit, descriptor) {
                 state.send(wb(W::MoveConnection {
                     id: descriptor.id,
-                    folder: std::mem::take(folder_edit),
+                    folder,
                 }));
                 ui.close();
             }
@@ -585,7 +612,38 @@ pub(crate) fn connection_menu(
 
 #[cfg(test)]
 mod tests {
-    use super::rename_folder_entry;
+    use super::{FolderEdit, move_to_folder_entry, rename_folder_entry};
+
+    #[test]
+    fn the_move_field_belongs_to_the_connection_whose_menu_is_open() {
+        let descriptor = |name: &str| gogosql_abstractions::ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: name.into(),
+            provider_id: gogosql_abstractions::ProviderId::new("sqlite"),
+            parameters: Default::default(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        let (a, b) = (descriptor("a"), descriptor("b"));
+        let mut h = egui_kittest::Harness::new_ui_state(
+            |ui,
+             s: &mut (
+                Vec<gogosql_abstractions::ConnectionDescriptor>,
+                usize,
+                FolderEdit,
+            )| {
+                let d = s.0[s.1].clone();
+                let _ = move_to_folder_entry(ui, &mut s.2, &d);
+            },
+            (vec![a.clone(), b.clone()], 0, None),
+        );
+        h.run();
+        // Text typed for A, its menu closed without OK.
+        h.state_mut().2.as_mut().unwrap().1 = "typed for A".into();
+        h.state_mut().1 = 1;
+        h.run();
+        assert_eq!(h.state().2, Some((b.id, String::new())));
+    }
 
     #[test]
     fn the_rename_field_belongs_to_the_folder_whose_menu_is_open() {

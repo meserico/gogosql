@@ -316,9 +316,19 @@ Every statement that ran is recorded and searchable.
 
 - **Where:** View > Query History.
 - **How:** search by statement, connection or error; open an entry in a new editor; "Remove from
-  history"; "Clear history" (asks first).
+  history"; "Clear history" (asks first). Hovering an entry shows its statement, or its error
+  (with connection names masked in privacy mode), cut to 1200 characters.
 - **Limits:** the newest 5000 statements, and at most 32 MB of text in all (the oldest go
   first). A statement longer than 64 KB is kept cut, ending with `/* … truncated */`.
+
+## Messages panel
+
+What the engines and the application said, newest at the bottom.
+
+- **Where:** View > Messages.
+- **How:** Errors only, Copy all, Clear. Only the lines in view are drawn.
+- **Limits:** a message shows at most 2000 lines, then "… N more lines"; Copy all copies the
+  whole text.
 
 ## Query with its own connection
 
@@ -392,6 +402,8 @@ Per-run measures to compare one version of a query with the previous one.
     could not be read from the system keychain." (`GGS-AI-0006`) with the keychain's message and
     a **Retry** button, never an empty key.
   - **Open in a new editor** opens the SQL of the answer; a single read-only statement runs by
-    itself when **Run generated reads automatically** is on and a connection is active: the text
-    is split with that connection's dialect and must pass the same check a read-only connection
-    applies.
+    itself when **Run generated reads automatically** is on: the text is split with the dialect
+    of the connection the question was asked on and must pass the same check a read-only
+    connection applies. An answer belongs to that connection: it runs and opens there even if
+    another connection became active meanwhile, and opens without a connection (never runs) if
+    that one was closed. Explain query and Explain error are disabled while a question runs.

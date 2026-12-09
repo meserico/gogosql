@@ -109,7 +109,9 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
 
 - **Where:** Properties panel > References tab of a table.
 - **How:** shows the foreign keys that leave the table and those that point at it from other
-  tables of the same schema.
+  tables of the same schema (a key counts only when its table and schema are this table's).
+  At most the first 500 tables of the schema are searched; a larger schema says "Only the first
+  500 tables of the schema were searched for incoming keys."
 
 ## Query builder
 

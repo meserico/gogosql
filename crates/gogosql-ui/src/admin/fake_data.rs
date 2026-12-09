@@ -157,29 +157,71 @@ fn run_token(rng: &mut Rng) -> String {
     token
 }
 
-/// `text` made unique with `token` and `row`, within `limit` characters: an e-mail address
-/// keeps its domain, anything else ends with the mark.
-fn unique_text(text: &str, token: &str, row: usize, limit: usize) -> String {
-    let mark = format!("{token}{row:x}");
+/// What makes the values of a unique text column distinct: the run's token (see
+/// [`run_token`]) and how many rows the run writes.
+struct UniqueMark {
+    token: String,
+    rows: usize,
+}
+
+/// `text` made unique with the run token and `row`, within `limit` characters: an e-mail
+/// address keeps its domain, anything else ends with the mark. A column too narrow for the
+/// whole mark gets the row number in base 36 at the fixed width `rows` needs, after as much of
+/// the token as still fits: distinct within the run up to [`narrow_capacity`] rows, which
+/// [`generate`] checks.
+fn unique_text(text: &str, mark: &UniqueMark, row: usize, limit: usize) -> String {
+    let full = format!("{}{row:x}", mark.token);
     let (local, domain) = text.split_once('@').map_or((text, ""), |(l, d)| (l, d));
     let tail = if domain.is_empty() {
         String::new()
     } else {
         format!("@{domain}")
     };
-    let room = limit.saturating_sub(mark.chars().count() + tail.chars().count() + 1);
+    // Decided by the run's widest mark, so every row of the column takes the same form.
+    let widest = mark.token.chars().count() + format!("{:x}", mark.rows.saturating_sub(1)).len();
+    let fixed = full.chars().count() + tail.chars().count();
+    if widest + tail.chars().count() > limit {
+        let limit = limit.max(1);
+        let width = base36_digits(mark.rows.saturating_sub(1)).min(limit);
+        let mut out: String = mark.token.chars().take(limit - width).collect();
+        out.push_str(&base36(row, width));
+        return out;
+    }
+    let room = limit.saturating_sub(fixed + 1);
     let head: String = local.chars().take(room).collect();
-    let joined = if head.is_empty() {
-        format!("{mark}{tail}")
+    if head.is_empty() {
+        format!("{full}{tail}")
     } else {
-        format!("{head}.{mark}{tail}")
-    };
-    // A column too narrow for the mark keeps its last characters, where the row number is.
-    let n = joined.chars().count();
-    joined
-        .chars()
-        .skip(n.saturating_sub(limit.max(1)))
-        .collect()
+        format!("{head}.{full}{tail}")
+    }
+}
+
+/// How many base-36 digits `n` takes (at least one).
+fn base36_digits(mut n: usize) -> usize {
+    let mut digits = 1;
+    while n >= 36 {
+        n /= 36;
+        digits += 1;
+    }
+    digits
+}
+
+/// `n` in base 36, left-padded with zeros to `width` digits.
+fn base36(mut n: usize, width: usize) -> String {
+    let mut digits = vec![b'0'; width];
+    for d in digits.iter_mut().rev() {
+        *d = b"0123456789abcdefghijklmnopqrstuvwxyz"[n % 36];
+        n /= 36;
+    }
+    String::from_utf8(digits).unwrap_or_default()
+}
+
+/// How many different values a unique text column of `limit` characters can take: one per
+/// base-36 number of that width.
+fn narrow_capacity(limit: usize) -> usize {
+    36usize
+        .checked_pow(limit.max(1) as u32)
+        .unwrap_or(usize::MAX)
 }
 
 /// A value for `column` in row `row`. With `unique` set (a key, or a column of a unique index or
@@ -190,7 +232,7 @@ fn value_for(
     column: &ColumnDefinition,
     row: usize,
     key_base: i64,
-    unique: Option<&str>,
+    unique: Option<&UniqueMark>,
     rng: &mut Rng,
 ) -> Value {
     let name = column.name.to_lowercase();
@@ -201,7 +243,7 @@ fn value_for(
     };
     let fit = |s: String| -> Value {
         Value::Text(match unique {
-            Some(token) => unique_text(&s, token, row, limit),
+            Some(mark) => unique_text(&s, mark, row, limit),
             None => s.chars().take(limit.max(1)).collect(),
         })
     };
@@ -548,22 +590,37 @@ fn generate(
             })
         })
         .collect();
-    let token = run_token(&mut rng);
+    // A unique text column holds at most 36^width different values (see [`unique_text`]).
+    for c in &cols {
+        if let TypeFamily::Text(Some(limit)) = family_of(&c.type_name)
+            && is_unique(def, c)
+            && count > narrow_capacity(limit as usize)
+        {
+            return Err(GgsError::detailed(
+                gogosql_abstractions::ErrorDetail::new("Admin_FakeTextRangeFull")
+                    .arg(&c.name)
+                    .arg(limit)
+                    .arg(narrow_capacity(limit as usize))
+                    .code("GGS-ADM-0109"),
+            ));
+        }
+    }
+    let mut draws = ParentDraws::plan(def, &cols, &sources, parents, count, &mut rng)?;
+    let mark = UniqueMark {
+        token: run_token(&mut rng),
+        rows: count,
+    };
     // Keys and columns of a unique index or constraint must not repeat.
-    let unique: Vec<Option<&str>> = cols
+    let unique: Vec<Option<&UniqueMark>> = cols
         .iter()
-        .map(|c| is_unique(def, c).then_some(token.as_str()))
+        .map(|c| is_unique(def, c).then_some(&mark))
         .collect();
     let mut picked = vec![0usize; parents.len()];
     let head = format!("INSERT INTO {table} ({list}) VALUES (");
     let mut script = String::with_capacity(count * (head.len() + 16 * cols.len() + 4));
     let mut statement = String::with_capacity(head.len() + 16 * cols.len() + 4);
     for row in 0..count {
-        for (k, p) in parents.iter().enumerate() {
-            if !p.tuples.is_empty() {
-                picked[k] = rng.below(p.tuples.len() as u64) as usize;
-            }
-        }
+        draws.pick(row, parents, &mut picked, &mut rng)?;
         statement.clear();
         statement.push_str(&head);
         for (n, (((c, source), base), unique)) in cols
@@ -595,6 +652,245 @@ fn generate(
         script.push('\n');
     }
     Ok(script)
+}
+
+/// How each foreign key's parent tuple is chosen per row. A key, unique index or unique
+/// constraint whose columns all come from foreign keys must not repeat: a set fed by one
+/// foreign key draws that key's tuples without repetition; a set spread over several (a
+/// junction table's composite key) draws distinct combinations of their tuples. Both walk a
+/// random permutation (`offset + row * stride` modulo the size, `stride` coprime to it), so
+/// nothing is materialised. Other foreign keys draw freely.
+struct ParentDraws {
+    /// Foreign keys drawn without repetition, with their walk.
+    alone: Vec<(usize, Walk)>,
+    /// Foreign keys whose combination must not repeat, and the walk over the product of their
+    /// tuple counts (mixed radix, first key fastest): the one set spread over several keys.
+    grouped: Option<(Vec<usize>, Walk)>,
+    /// Several such sets, overlapping or not: each one's foreign keys with the combinations it
+    /// has used (at most one per row). Their keys are drawn at random and drawn again, up to
+    /// [`REDRAWS`] times, while any set would repeat.
+    checked: Vec<(Vec<usize>, std::collections::HashSet<Vec<usize>>)>,
+    /// The foreign key names of the checked sets, for the error.
+    checked_names: String,
+}
+
+/// How many times a row's foreign keys are drawn again before the generator gives up.
+const REDRAWS: usize = 1000;
+
+/// A permutation of `0..n` walked one step per row.
+struct Walk {
+    n: u128,
+    stride: u128,
+    offset: u128,
+}
+
+fn gcd(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+impl Walk {
+    fn new(n: u128, rng: &mut Rng) -> Self {
+        let n = n.max(1);
+        let mut stride = u128::from(rng.next()) % n;
+        while gcd(stride.max(1), n) != 1 {
+            stride += 1;
+        }
+        Self {
+            n,
+            stride: stride.max(1),
+            offset: u128::from(rng.next()) % n,
+        }
+    }
+
+    fn at(&self, row: usize) -> u128 {
+        (self.offset + (row as u128 % self.n) * self.stride % self.n) % self.n
+    }
+}
+
+impl ParentDraws {
+    /// Works out which foreign keys must not repeat for `def`'s unique sets, and refuses a
+    /// `count` their parents cannot give in different values.
+    fn plan(
+        def: &TableDefinition,
+        cols: &[&ColumnDefinition],
+        sources: &[Option<(usize, usize)>],
+        parents: &[ParentKeys],
+        count: usize,
+        rng: &mut Rng,
+    ) -> GgsResult<Self> {
+        let source_of = |name: &str| {
+            cols.iter()
+                .position(|c| c.name == name)
+                .and_then(|i| sources[i])
+                .map(|(k, _)| k)
+        };
+        // Each unique set fed by foreign keys only, as the foreign keys feeding it.
+        let mut sets: Vec<Vec<String>> = Vec::new();
+        let pk: Vec<String> = def
+            .columns
+            .iter()
+            .filter(|c| c.is_primary_key)
+            .map(|c| c.name.clone())
+            .collect();
+        sets.push(pk);
+        sets.extend(
+            def.indexes
+                .iter()
+                .filter(|i| i.is_unique)
+                .map(|i| i.columns.iter().map(|c| c.name.clone()).collect()),
+        );
+        sets.extend(
+            def.constraints
+                .iter()
+                .filter(|k| k.kind == gogosql_abstractions::TableConstraintKind::Unique)
+                .map(|k| k.columns.clone()),
+        );
+        let fed: Vec<Vec<usize>> = sets
+            .iter()
+            .filter(|set| !set.is_empty())
+            .filter_map(|set| {
+                let mut keys: Vec<usize> = set
+                    .iter()
+                    .map(|c| source_of(c))
+                    .collect::<Option<Vec<_>>>()?;
+                keys.sort_unstable();
+                keys.dedup();
+                Some(keys)
+            })
+            .collect();
+        let mut alone: Vec<usize> = fed.iter().filter(|k| k.len() == 1).map(|k| k[0]).collect();
+        alone.sort_unstable();
+        alone.dedup();
+        // A set holding a key drawn alone never repeats already.
+        let mut multi: Vec<Vec<usize>> = fed
+            .into_iter()
+            .filter(|k| k.len() > 1 && !k.iter().any(|x| alone.contains(x)))
+            .collect();
+        multi.sort();
+        multi.dedup();
+        let run_out = |fk: &str, most: u128| {
+            GgsError::detailed(
+                gogosql_abstractions::ErrorDetail::new("Admin_FakeParentsRunOut")
+                    .arg(fk)
+                    .arg(most.min(usize::MAX as u128) as usize)
+                    .code("GGS-ADM-0110"),
+            )
+        };
+        let name_of = |k: usize| {
+            def.foreign_keys
+                .get(k)
+                .map(|f| f.name.clone())
+                .unwrap_or_default()
+        };
+        let mut draws = Self {
+            alone: Vec::new(),
+            grouped: None,
+            checked: Vec::new(),
+            checked_names: String::new(),
+        };
+        for k in alone {
+            let n = parents[k].tuples.len() as u128;
+            if count as u128 > n {
+                return Err(run_out(&name_of(k), n));
+            }
+            draws.alone.push((k, Walk::new(n, rng)));
+        }
+        for set in &multi {
+            let product = set.iter().fold(1u128, |p, k| {
+                p.saturating_mul(parents[*k].tuples.len() as u128)
+            });
+            if count as u128 > product {
+                let names: Vec<String> = set.iter().map(|k| name_of(*k)).collect();
+                return Err(run_out(&names.join(", "), product));
+            }
+        }
+        match multi.len() {
+            0 => {}
+            // One set: an exact walk over its combinations, no redraw ever needed.
+            1 => {
+                let set = multi.remove(0);
+                let product = set.iter().fold(1u128, |p, k| {
+                    p.saturating_mul(parents[*k].tuples.len() as u128)
+                });
+                // Capped so a step never overflows; distinct numbers below the cap are still
+                // distinct combinations.
+                draws.grouped = Some((set, Walk::new(product.min(1 << 100), rng)));
+            }
+            _ => {
+                let mut keys: Vec<usize> = multi.iter().flatten().copied().collect();
+                keys.sort_unstable();
+                keys.dedup();
+                draws.checked_names = keys
+                    .iter()
+                    .map(|k| name_of(*k))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                draws.checked = multi
+                    .into_iter()
+                    .map(|set| (set, std::collections::HashSet::with_capacity(count)))
+                    .collect();
+            }
+        }
+        Ok(draws)
+    }
+
+    /// The tuple index of every foreign key for row `row`; refused when the checked sets find
+    /// no unused combination within [`REDRAWS`] draws.
+    fn pick(
+        &mut self,
+        row: usize,
+        parents: &[ParentKeys],
+        picked: &mut [usize],
+        rng: &mut Rng,
+    ) -> GgsResult<()> {
+        let draw = |picked: &mut [usize], rng: &mut Rng| {
+            for (k, p) in parents.iter().enumerate() {
+                if !p.tuples.is_empty() {
+                    picked[k] = rng.below(p.tuples.len() as u64) as usize;
+                }
+            }
+        };
+        draw(picked, rng);
+        for (k, walk) in &self.alone {
+            picked[*k] = walk.at(row) as usize;
+        }
+        if let Some((keys, walk)) = &self.grouped {
+            let mut combo = walk.at(row);
+            for k in keys {
+                let n = parents[*k].tuples.len() as u128;
+                picked[*k] = (combo % n) as usize;
+                combo /= n;
+            }
+        }
+        if self.checked.is_empty() {
+            return Ok(());
+        }
+        let alone: Vec<(usize, usize)> = self.alone.iter().map(|(k, _)| (*k, picked[*k])).collect();
+        for _ in 0..REDRAWS {
+            let fresh = self.checked.iter().all(|(set, used)| {
+                !used.contains(&set.iter().map(|k| picked[*k]).collect::<Vec<_>>())
+            });
+            if fresh {
+                for (set, used) in &mut self.checked {
+                    used.insert(set.iter().map(|k| picked[*k]).collect());
+                }
+                return Ok(());
+            }
+            draw(picked, rng);
+            for (k, i) in &alone {
+                picked[*k] = *i;
+            }
+        }
+        Err(GgsError::detailed(
+            gogosql_abstractions::ErrorDetail::new("Admin_FakeParentsRunOut")
+                .arg(&self.checked_names)
+                .arg(row)
+                .code("GGS-ADM-0110"),
+        ))
+    }
 }
 
 pub struct FakeData {
@@ -828,7 +1124,11 @@ mod tests {
             assert!(mail.contains("@example.com"), "{mail}");
             assert!(seen.insert(mail.to_string()), "{line}");
         }
-        assert!(unique_text("abcdefgh", "zzzzzz", 3, 4).chars().count() <= 4);
+        let mark = UniqueMark {
+            token: "zzzzzz".into(),
+            rows: 10,
+        };
+        assert_eq!(unique_text("abcdefgh", &mark, 3, 4), "zzz3");
     }
 
     #[test]
@@ -888,5 +1188,165 @@ mod tests {
         // 89 more fractions do not fit in NUMERIC(2,2) past 0.10.
         assert!(generate(dialect.as_ref(), &def, 90, &[], &bases).is_err());
         assert_eq!(ordinal(family_of("numeric(2,2)"), "0.5"), Some(50));
+    }
+
+    fn fk(name: &str, column: &str, parent: &str) -> ForeignKeyDefinition {
+        ForeignKeyDefinition {
+            name: name.into(),
+            original_name: None,
+            columns: vec![column.into()],
+            referenced_schema: None,
+            referenced_table: parent.into(),
+            referenced_columns: vec!["id".into()],
+            on_delete: Default::default(),
+            on_update: Default::default(),
+            deferral: Default::default(),
+            match_kind: Default::default(),
+        }
+    }
+
+    fn parent(column: &str, n: i64) -> ParentKeys {
+        ParentKeys {
+            columns: vec![column.into()],
+            tuples: (1..=n).map(|i| vec![Value::Int(i)]).collect(),
+        }
+    }
+
+    fn values(script: &str) -> Vec<String> {
+        script
+            .lines()
+            .map(|l| {
+                l.split("VALUES (")
+                    .nth(1)
+                    .unwrap()
+                    .trim_end_matches(");")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_junction_table_gets_distinct_parent_pairs_and_says_when_they_run_out() {
+        let dialect = gogosql_providers::all()[0].dialect();
+        let mut a = ColumnDefinition::new("a_id", "integer");
+        a.is_primary_key = true;
+        let mut b = ColumnDefinition::new("b_id", "integer");
+        b.is_primary_key = true;
+        let def = TableDefinition {
+            name: "ab".into(),
+            columns: vec![a, b],
+            foreign_keys: vec![fk("fk_a", "a_id", "a"), fk("fk_b", "b_id", "b")],
+            ..TableDefinition::default()
+        };
+        let parents = [parent("a_id", 5), parent("b_id", 4)];
+        // Every one of the 20 pairs, none twice.
+        let script = generate(dialect.as_ref(), &def, 20, &parents, &[]).unwrap();
+        let rows = values(&script);
+        let distinct: std::collections::HashSet<_> = rows.iter().collect();
+        assert_eq!(distinct.len(), 20, "{script}");
+        let GgsError::Detailed(e) =
+            generate(dialect.as_ref(), &def, 21, &parents, &[]).unwrap_err()
+        else {
+            panic!("a coded error");
+        };
+        assert_eq!(e.code.as_deref(), Some("GGS-ADM-0110"));
+    }
+
+    #[test]
+    fn a_key_that_is_a_foreign_key_never_repeats_its_parent() {
+        let dialect = gogosql_providers::all()[0].dialect();
+        let mut id = ColumnDefinition::new("id", "integer");
+        id.is_primary_key = true;
+        let def = TableDefinition {
+            name: "detail".into(),
+            columns: vec![id, ColumnDefinition::new("note", "text")],
+            foreign_keys: vec![fk("fk_id", "id", "master")],
+            ..TableDefinition::default()
+        };
+        let parents = [parent("id", 30)];
+        let script = generate(dialect.as_ref(), &def, 30, &parents, &[]).unwrap();
+        let keys: std::collections::HashSet<String> = values(&script)
+            .iter()
+            .map(|v| v.split(", ").next().unwrap().to_string())
+            .collect();
+        assert_eq!(keys.len(), 30, "{script}");
+        assert!(generate(dialect.as_ref(), &def, 31, &parents, &[]).is_err());
+    }
+
+    #[test]
+    fn narrow_unique_text_counts_within_its_width() {
+        let dialect = gogosql_providers::all()[0].dialect();
+        let mut code = ColumnDefinition::new("code", "char(2)");
+        code.is_primary_key = true;
+        let def = TableDefinition {
+            name: "t".into(),
+            columns: vec![code],
+            ..TableDefinition::default()
+        };
+        // 36 * 36 two-character codes, every one used once.
+        let script = generate(dialect.as_ref(), &def, 1296, &[], &[]).unwrap();
+        let rows = values(&script);
+        assert!(
+            rows.iter().all(|v| v.chars().count() == 4),
+            "quoted, two characters"
+        );
+        let distinct: std::collections::HashSet<_> = rows.iter().collect();
+        assert_eq!(distinct.len(), 1296);
+        let GgsError::Detailed(e) = generate(dialect.as_ref(), &def, 1297, &[], &[]).unwrap_err()
+        else {
+            panic!("a coded error");
+        };
+        assert_eq!(e.code.as_deref(), Some("GGS-ADM-0109"));
+        // Past 4096 rows a CHAR(4) code still never repeats.
+        let mut wide = def.clone();
+        wide.columns[0].type_name = "char(4)".into();
+        let script = generate(dialect.as_ref(), &wide, 5000, &[], &[]).unwrap();
+        let distinct: std::collections::HashSet<_> = values(&script).into_iter().collect();
+        assert_eq!(distinct.len(), 5000);
+    }
+
+    #[test]
+    fn overlapping_foreign_key_sets_each_stay_distinct() {
+        let dialect = gogosql_providers::all()[0].dialect();
+        // UNIQUE (a, b) and UNIQUE (b, c), every column a foreign key.
+        let def = TableDefinition {
+            name: "abc".into(),
+            columns: ["a_id", "b_id", "c_id"]
+                .iter()
+                .map(|c| ColumnDefinition::new(*c, "integer"))
+                .collect(),
+            foreign_keys: vec![
+                fk("fk_a", "a_id", "a"),
+                fk("fk_b", "b_id", "b"),
+                fk("fk_c", "c_id", "c"),
+            ],
+            constraints: [["a_id", "b_id"], ["b_id", "c_id"]]
+                .iter()
+                .map(|cols| gogosql_abstractions::TableConstraintDefinition {
+                    kind: gogosql_abstractions::TableConstraintKind::Unique,
+                    columns: cols.iter().map(|c| (*c).to_string()).collect(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..TableDefinition::default()
+        };
+        let parents = [parent("a_id", 4), parent("b_id", 3), parent("c_id", 4)];
+        let script = generate(dialect.as_ref(), &def, 10, &parents, &[]).unwrap();
+        let rows: Vec<Vec<String>> = values(&script)
+            .iter()
+            .map(|v| v.split(", ").map(str::to_string).collect())
+            .collect();
+        let ab: std::collections::HashSet<_> = rows.iter().map(|r| (&r[0], &r[1])).collect();
+        let bc: std::collections::HashSet<_> = rows.iter().map(|r| (&r[1], &r[2])).collect();
+        assert_eq!((ab.len(), bc.len()), (10, 10), "{script}");
+        // 12 pairs each at most: a thirteenth row is refused before anything is drawn.
+        assert!(generate(dialect.as_ref(), &def, 13, &parents, &[]).is_err());
+        // With two c parents only (b, c) has 6 pairs: the redraws give up with the coded error.
+        let few = [parent("a_id", 4), parent("b_id", 3), parent("c_id", 2)];
+        let GgsError::Detailed(e) = generate(dialect.as_ref(), &def, 7, &few, &[]).unwrap_err()
+        else {
+            panic!("a coded error");
+        };
+        assert_eq!(e.code.as_deref(), Some("GGS-ADM-0110"));
     }
 }

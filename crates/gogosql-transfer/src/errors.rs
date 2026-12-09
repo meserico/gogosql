@@ -81,6 +81,9 @@ pub enum TransferError {
     /// Objects of this kind (a sequence, a trigger, an index…) are never put in a structure
     /// script.
     ScriptKindNotScripted,
+    /// A database copy whose target is its own source table (same connection, schema and
+    /// name): preparing the target would empty or drop the rows before they are read.
+    CopyIntoSource(String),
     /// Anything else that stops a transfer: the technical detail is shown as the argument.
     Failed(String),
 }
@@ -169,6 +172,11 @@ impl From<TransferError> for GgsError {
                 .technical("This engine does not script objects of this kind."),
             E::ScriptKindNotScripted => detail("GGS-TRF-0037", "Error_ScriptKindNotScripted")
                 .technical("Objects of this kind are not scripted."),
+            E::CopyIntoSource(table) => detail("GGS-TRF-0038", "Error_CopyIntoSource")
+                .arg(&table)
+                .technical(format!(
+                    "{table} is both the source and the target of the copy."
+                )),
             E::Failed(d) => detail("GGS-TRF-0100", "Error_TransferFailed")
                 .arg(&d)
                 .technical(d),

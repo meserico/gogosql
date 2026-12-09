@@ -20,6 +20,8 @@ pub mod schema_compare;
 pub mod script_stream;
 pub mod sequence;
 pub mod terminal;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod transfer;
 pub mod users;
 

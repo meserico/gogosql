@@ -68,10 +68,13 @@ impl SessionsPage {
         let p = Palette::of(ui.ctx());
         ui.painter()
             .rect_filled(ui.max_rect(), CornerRadius::ZERO, p.workbench);
-        if loaded
-            && self.renaming.is_none()
+        // Escape closes the innermost open mode: a pending deletion is cancelled before the
+        // page itself is left (renaming and creating handle Escape in their own fields).
+        if self.renaming.is_none()
             && self.creating.is_none()
+            && (self.confirm_delete.is_some() || loaded)
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            && self.confirm_delete.take().is_none()
         {
             state.send(wb(W::HideWorkSessions));
         }

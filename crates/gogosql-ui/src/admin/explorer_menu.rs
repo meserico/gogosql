@@ -744,6 +744,18 @@ fn drop_command(
     dialog.boxed()
 }
 
+/// What the export wizard gets for a selection: every relation in it, nothing else.
+fn export_sources(nodes: &[MetadataNode]) -> Vec<gogosql_abstractions::ExportSource> {
+    nodes
+        .iter()
+        .filter(|n| n.is_relation())
+        .map(|n| gogosql_abstractions::ExportSource::Table {
+            qualified_name: n.qualified_name.clone().unwrap_or_else(|| n.name.clone()),
+            display_name: n.name.clone(),
+        })
+        .collect()
+}
+
 /// The entries for a selection of several objects.
 pub fn bulk_menu(
     ui: &mut Ui,
@@ -790,21 +802,17 @@ pub fn bulk_menu(
         .filter(|n| n.kind == MetadataNodeKind::Table)
         .cloned()
         .collect();
+    // The export wizard reads any relation (tables, views, materialized views): one rule decides
+    // both whether the entry is offered and what it exports.
+    let exportable = nodes.iter().any(MetadataNode::is_relation);
     if entry(
         ui,
         icons::EXPORT,
         t("Menu_Tools_Export"),
-        !tables.is_empty(),
-        &unsupported(),
+        exportable,
+        t("Validation_PickObjects"),
     ) {
-        let sources = nodes
-            .iter()
-            .filter(|n| n.is_relation())
-            .map(|n| gogosql_abstractions::ExportSource::Table {
-                qualified_name: n.qualified_name.clone().unwrap_or_else(|| n.name.clone()),
-                display_name: n.name.clone(),
-            })
-            .collect();
+        let sources = export_sources(nodes);
         out.push(AppCommand::ExportWizard {
             session: Some(session.clone()),
             sources,
@@ -1249,4 +1257,24 @@ pub fn container_menu(
             }
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(name: &str, kind: MetadataNodeKind) -> MetadataNode {
+        MetadataNode::new(name, name, kind)
+    }
+
+    #[test]
+    fn a_views_only_selection_is_exported() {
+        let nodes = [
+            node("v", MetadataNodeKind::View),
+            node("p", MetadataNodeKind::Procedure),
+        ];
+        let sources = export_sources(&nodes);
+        assert_eq!(sources.len(), 1, "the view, not the procedure");
+        assert!(nodes.iter().any(MetadataNode::is_relation));
+    }
 }

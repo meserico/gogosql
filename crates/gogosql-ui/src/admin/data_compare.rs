@@ -394,18 +394,30 @@ impl Outcome {
             p.copy_into(file.as_file_mut())?;
         }
         std::io::Write::flush(file.as_file_mut())?;
-        let mut preview = String::new();
-        for p in self.parts(insert, update, delete) {
-            p.read_into_limited(&mut preview, super::script_stream::PREVIEW_BYTES)?;
-            if preview.len() >= super::script_stream::PREVIEW_BYTES {
-                break;
-            }
-        }
         Ok(ForApply::Spooled {
             path: Arc::new(file.into_temp_path()),
             size,
-            preview,
+            preview: self.preview_text(insert, update, delete, super::script_stream::PREVIEW_BYTES),
         })
+    }
+
+    /// The start of the script for the kinds chosen, at most `max` bytes, cut only between
+    /// whole statements (taken from [`Outcome::preview`], a true prefix of the script); a first
+    /// statement longer than `max` alone shows its own start.
+    fn preview_text(&self, insert: bool, update: bool, delete: bool, max: usize) -> String {
+        let mut text = String::new();
+        for statement in self.preview(insert, update, delete) {
+            let len = statement.len() + script::END.len();
+            if text.len() + len > max {
+                if text.is_empty() {
+                    text.push_str(super::script_stream::preview_of(statement, max));
+                }
+                break;
+            }
+            text.push_str(statement);
+            text.push_str(script::END);
+        }
+        text
     }
 
     /// The first statements of the script for the kinds chosen, from the in-memory preview: a
@@ -419,6 +431,14 @@ impl Outcome {
             }
         }
         out
+    }
+
+    /// What every sync script does for the safety rules, read from the kinds of the statements
+    /// the comparison writes (only INSERT, UPDATE and DELETE), never from the script's size.
+    pub(crate) fn operation() -> crate::workspace::safety::Operation {
+        crate::workspace::safety::Operation::of_kinds([
+            gogosql_abstractions::StatementKind::DataModification,
+        ])
     }
 
     pub fn statement_count(&self, insert: bool, update: bool, delete: bool) -> usize {
@@ -542,30 +562,27 @@ impl Overlay for DataCompare {
                     (ScriptUse::OpenInEditor, ForApply::Whole(sql)) => {
                         open_query(&target, t("Admin_CompareData").to_string(), sql, false)
                     }
-                    (_, ForApply::Whole(sql)) => ApplySql::new(target, t("Admin_CompareData"), sql)
-                        .destructive()
-                        .boxed(),
-                    (
-                        _,
-                        ForApply::Spooled {
-                            path,
-                            size,
-                            preview,
-                        },
-                    ) => ApplySql::streamed(
-                        target,
-                        t("Admin_CompareData"),
-                        super::script_stream::ScriptSource::Spool(path),
-                        size,
-                        preview,
-                    )
-                    .destructive()
-                    // The spooled script only changes rows.
-                    .operation(crate::workspace::safety::Operation {
-                        data: true,
-                        ..Default::default()
-                    })
-                    .boxed(),
+                    (_, script) => {
+                        let dialog = match script {
+                            ForApply::Whole(sql) => {
+                                ApplySql::new(target, t("Admin_CompareData"), sql)
+                            }
+                            ForApply::Spooled {
+                                path,
+                                size,
+                                preview,
+                            } => ApplySql::streamed(
+                                target,
+                                t("Admin_CompareData"),
+                                super::script_stream::ScriptSource::Spool(path),
+                                size,
+                                preview,
+                            ),
+                        };
+                        // Whatever its size, the script holds only the INSERT, UPDATE and
+                        // DELETE statements the comparison wrote: the rules judge it by them.
+                        dialog.destructive().operation(Outcome::operation()).boxed()
+                    }
                 }),
                 Err(e) => self.error = Some(crate::results::file_io::error_text(&e)),
             }
@@ -751,7 +768,7 @@ impl Overlay for DataCompare {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gogosql_abstractions::{ColumnDefinition, ConnectionDescriptor, ProviderId};
+    use gogosql_abstractions::ColumnDefinition;
 
     #[test]
     fn a_null_key_is_its_own_value_and_found_with_is_null() {
@@ -768,27 +785,7 @@ mod tests {
         );
     }
 
-    fn open(dir: &std::path::Path, name: &str) -> Arc<Session> {
-        let provider = gogosql_providers::all()
-            .into_iter()
-            .find(|p| p.id() == ProviderId::new("sqlite"))
-            .expect("sqlite provider");
-        let descriptor = ConnectionDescriptor {
-            id: uuid::Uuid::new_v4(),
-            display_name: name.into(),
-            provider_id: provider.id(),
-            parameters: [(
-                "DataSource".to_string(),
-                dir.join(format!("{name}.db")).display().to_string(),
-            )]
-            .into(),
-            environment: Default::default(),
-            is_read_only: false,
-        };
-        let s = Arc::new(Session::new(provider, descriptor));
-        s.open(&CancellationToken::none()).expect("open");
-        s
-    }
+    use super::super::test_support::sqlite as open;
 
     fn raw(s: &Session, sql: &str) {
         s.with_connection(|c| c.execute(sql, &[]))
@@ -853,6 +850,12 @@ mod tests {
             "{script}"
         );
         assert!(script.contains("VALUES (2, 'two')"), "{script}");
+        // The rules judge every sync script as the data change its statements are.
+        let kinds = crate::workspace::safety::Operation::of_kinds(
+            b.dialect().split(&script).iter().map(|s| s.kind),
+        );
+        assert_eq!(kinds, Outcome::operation());
+        assert!(!Outcome::operation().structure && Outcome::operation().data);
         // Applied, the script makes the target equal the source.
         raw(&b, &script);
         let again = compare(&a, &b, SortLimits::default());
@@ -908,6 +911,26 @@ mod tests {
             o.statement_count(true, true, true)
         );
         assert!(text.starts_with(preview[0]));
+    }
+
+    #[test]
+    fn the_apply_preview_stops_between_statements() {
+        let mut o = Outcome::new().unwrap();
+        // Multi-byte text, so a byte cut would land inside a character.
+        o.deletes
+            .push("DELETE FROM t WHERE k = 'àèì'".into())
+            .unwrap();
+        o.deletes
+            .push("DELETE FROM t WHERE k = 'òù'".into())
+            .unwrap();
+        o.inserts.push("INSERT INTO t VALUES ('é')".into()).unwrap();
+        o.finish().unwrap();
+        let first = "DELETE FROM t WHERE k = 'àèì';\n";
+        // Room for one and a half statements: only the whole first one, never the inserts.
+        let text = o.preview_text(true, true, true, first.len() + 10);
+        assert_eq!(text, first);
+        let all = o.preview_text(true, true, true, 1 << 20);
+        assert_eq!(all, o.script(true, true, true).unwrap());
     }
 
     #[test]

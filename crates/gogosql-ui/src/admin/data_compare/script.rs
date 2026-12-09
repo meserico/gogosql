@@ -9,7 +9,7 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 pub(crate) const PREVIEW: usize = 200;
 
 /// The text that ends each statement in the script.
-const END: &str = ";\n";
+pub(crate) const END: &str = ";\n";
 
 pub(crate) struct ScriptPart {
     writer: Option<BufWriter<File>>,
@@ -62,25 +62,6 @@ impl ScriptPart {
         let mut f = file.try_clone()?;
         f.seek(SeekFrom::Start(0))?;
         io::copy(&mut f.take(self.bytes), out)?;
-        Ok(())
-    }
-
-    /// Appends the start of the spooled text to `out` until it holds `max` bytes, cut on a
-    /// character boundary.
-    pub(crate) fn read_into_limited(&self, out: &mut String, max: usize) -> io::Result<()> {
-        let Some(file) = &self.file else {
-            return Ok(());
-        };
-        let room = max.saturating_sub(out.len()) as u64;
-        let mut f = file.try_clone()?;
-        f.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::new();
-        f.take(self.bytes.min(room)).read_to_end(&mut bytes)?;
-        let text = match std::str::from_utf8(&bytes) {
-            Ok(text) => text,
-            Err(e) => std::str::from_utf8(&bytes[..e.valid_up_to()]).unwrap_or_default(),
-        };
-        out.push_str(text);
         Ok(())
     }
 

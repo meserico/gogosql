@@ -239,6 +239,12 @@ fn qualified(session: &Session, node: &MetadataNode) -> String {
     })
 }
 
+/// Whether an item's rows travel with it: only tables carry data (a view's rows come from its
+/// query). The one rule the panel, the deployment script, "Copy to" and its safety check share.
+fn carries_data(item: &CartItem) -> bool {
+    item.include_data && item.node.kind == MetadataNodeKind::Table
+}
+
 fn select_rows(session: &Session, item: &CartItem) -> String {
     let mut sql = format!("SELECT * FROM {}", qualified(session, &item.node));
     if !item.filter.trim().is_empty() {
@@ -290,7 +296,7 @@ fn deployment_script(
             out.write_all(b"\n")?;
             out.write_all(ddl.trim().as_bytes())?;
         }
-        if item.include_data && item.node.is_relation() {
+        if carries_data(item) {
             let table = qualified(&session, &item.node);
             let sql = select_rows(&session, item);
             let mut list: Option<String> = None;
@@ -388,10 +394,7 @@ fn run_script(
 fn copy_operation(cart: &Cart) -> Operation {
     Operation {
         structure: cart.items.iter().any(|i| i.include_ddl),
-        import: cart
-            .items
-            .iter()
-            .any(|i| i.include_data && i.node.is_relation()),
+        import: cart.items.iter().any(carries_data),
         scripts: !cart.pre_script.trim().is_empty() || !cart.post_script.trim().is_empty(),
         data: false,
     }
@@ -432,7 +435,7 @@ fn copy_to(
             } else {
                 gogosql_transfer::db_copy::TargetMode::Append
             };
-            if item.include_data {
+            if carries_data(item) {
                 let options = gogosql_transfer::db_copy::CopyOptions {
                     mode,
                     source_filter: item.filter.clone(),
@@ -515,7 +518,29 @@ fn compare_with(
         for c in &mut wanted.columns {
             c.type_name = gogosql_transfer::db_copy::map_type(&c.type_name, se, te);
         }
-        match existing.and_then(|n| target.table_definition(&n).ok().flatten()) {
+        // A table the target has but whose definition could not be read is reported as such,
+        // never as missing (that would script a CREATE for a table that exists).
+        let current = match existing {
+            None => None,
+            Some(n) => match target.table_definition(&n) {
+                Ok(found) => found,
+                Err(error) => {
+                    cancel.check()?;
+                    out.push(format!(
+                        "-- {}",
+                        tf(
+                            "Cart_CompareReadFailed",
+                            &[
+                                &comment_safe(&item.node.name),
+                                &comment_safe(&error_text(&error)),
+                            ],
+                        )
+                    ));
+                    continue;
+                }
+            },
+        };
+        match current {
             None => {
                 wanted.foreign_keys.clear();
                 out.push(comment_line("Cart_CompareOnlyInCart", &item.node.name));
@@ -877,12 +902,20 @@ impl CartTool {
                                 changed |=
                                     ui.checkbox(&mut item.include_ddl, t("Cart_Ddl")).changed();
                                 if item.node.is_relation() {
+                                    let table = item.node.kind == MetadataNodeKind::Table;
                                     changed |= ui
-                                        .checkbox(&mut item.include_data, t("Cart_Data"))
+                                        .add_enabled(
+                                            table,
+                                            egui::Checkbox::new(
+                                                &mut item.include_data,
+                                                t("Cart_Data"),
+                                            ),
+                                        )
+                                        .on_disabled_hover_text(t("Cart_DataTablesOnly"))
                                         .changed();
                                     changed |= crate::widgets::name_field(
                                         ui.add_enabled(
-                                            item.include_data,
+                                            carries_data(item),
                                             egui::TextEdit::singleline(&mut item.filter)
                                                 .hint_text(t("Cart_FilterHint"))
                                                 .desired_width(220.0),
@@ -1050,6 +1083,10 @@ mod tests {
                 data: false,
             }
         );
+        // A view's rows never travel: its Data flag declares no import.
+        cart.items.push(item(false, true, MetadataNodeKind::View));
+        assert!(!copy_operation(&cart).import);
+        assert!(!carries_data(&cart.items[1]));
         cart.items.push(item(false, true, MetadataNodeKind::Table));
         cart.post_script = "UPDATE t SET a = 1;".into();
         let op = copy_operation(&cart);

@@ -2588,6 +2588,8 @@
   "Compare_ScriptSaved": "Das Migrationsskript wurde gespeichert",
   "Transfer_IncludeColumn": "Spalte {0} einbeziehen",
   "Admin_NoTerminalEmulator": "Es wurde kein Terminalemulator gefunden. Installieren Sie einen (zum Beispiel xterm oder gnome-terminal) und versuchen Sie es erneut.",
+  "Admin_FakeTextRangeFull": "Die eindeutige Spalte {0} fasst {1} Zeichen, genug für nur {2} verschiedene Werte. Erzeugen Sie weniger Zeilen.",
+  "Admin_FakeParentsRunOut": "Der Fremdschlüssel {0} darf seine übergeordneten Zeilen nicht wiederholen, und die übergeordneten Tabellen bieten nur {1} verschiedene. Erzeugen Sie weniger Zeilen.",
   "Admin_FakeKeyRangeFull": "Die Schlüsselspalte {0} kann nicht so viele weitere Zeilen aufnehmen: ihr Typ endet bei {1}. Erzeugen Sie weniger Zeilen.",
   "Compare_NoDefinition": "{0}: Die Definition ist nicht verfügbar, daher wird das Objekt nicht synchronisiert.",
   "Compare_ReadFailed": "{0}: Die Definition konnte nicht gelesen werden ({1}), daher wird das Objekt nicht synchronisiert.",
@@ -2693,6 +2695,7 @@
   "Error_UpsertKeyNotWritable": "Das Upsert verwendet die Spalte {0} als Schlüssel, die die Zieltabelle selbst füllt (eine mit ALWAYS generierte Identität oder eine berechnete Spalte), daher kann keine Zeile sie enthalten: Verwenden Sie andere Spalten als Schlüssel oder schalten Sie das Upsert aus.",
   "Error_ScriptNoDefinition": "Die Engine hat keine Definition für diese Tabelle geliefert, daher ist sie nicht im Skript.",
   "Error_ScriptKindUnsupported": "Diese Engine kann für Objekte dieser Art kein Skript erzeugen.",
+  "Error_CopyIntoSource": "{0} würde in sich selbst kopiert: Wählen Sie eine andere Verbindung, ein anderes Schema oder einen anderen Tabellennamen.",
   "Error_ScriptKindNotScripted": "Objekte dieser Art werden nicht in ein Strukturskript aufgenommen.",
   "Error_CopyTargetStopped": "Das Ziel nimmt keine Zeilen mehr an.",
   "Error_CopyConstraintsNotRestored": "Die Zeilen wurden kopiert, aber die Constraint-Prüfungen von {0} konnten nicht wieder eingeschaltet werden.",
@@ -2783,5 +2786,9 @@
   "Error_InvalidPort": "„{0}“ ist keine Portnummer (1 bis 65535).",
   "Debugger_Reconnect": "Neu verbinden",
   "Debugger_SessionClosed": "Die Verbindung dieses Debuggers ist geschlossen. Verbinden Sie sich neu, um die Routine erneut zu lesen.",
-  "Error_PluginNamed": "Plugin „{0}“: {1}"
+  "Error_PluginNamed": "Plugin „{0}“: {1}",
+  "Cart_CompareReadFailed": "{0}: konnte nicht gelesen werden ({1})",
+  "Cart_DataTablesOnly": "Nur Tabellen enthalten Daten: Die Zeilen einer Sicht stammen aus ihrer Abfrage.",
+  "Props_ReferencesTruncated": "Nur die ersten {0} Tabellen des Schemas wurden nach eingehenden Schlüsseln durchsucht.",
+  "Messages_MoreLines": "… {0} weitere Zeilen"
 }

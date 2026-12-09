@@ -1076,8 +1076,10 @@ impl ExplorerTool {
                 .owner(session.id().to_string());
             tree.counts_loading.insert(
                 key,
-                state.spawn(descriptor, move |_, _| {
-                    let (_, rows) = worker.with_connection(|c| c.query(&sql, &[]))?;
+                // Cancellable: a refresh drops the pending and stops the query with it.
+                state.spawn(descriptor, move |_, cancel| {
+                    let (_, rows) =
+                        worker.with_connection_cancellable(cancel, |c| c.query(&sql, &[]))?;
                     Ok(rows
                         .into_iter()
                         .filter_map(|r| {
@@ -1220,8 +1222,6 @@ fn visible_set(tree: &Tree, filter: &str) -> HashMap<String, bool> {
     out
 }
 
-/// What double-clicking an object does: tables open in the data editor, views are selected
-/// from, routines open in their editor.
 /// The package a node is or belongs to (an Oracle package, its specification or its body).
 fn package_name(node: &MetadataNode) -> Option<&str> {
     node.annotation
@@ -1248,6 +1248,8 @@ fn package_editor_command(session: &Arc<Session>, node: &MetadataNode) -> Option
     )))
 }
 
+/// What double-clicking an object does: tables open in the data editor, views are selected
+/// from, routines open in their editor.
 fn open_command(session: &Arc<Session>, node: &MetadataNode) -> Option<AppCommand> {
     match node.kind {
         MetadataNodeKind::Table => Some(AppCommand::OpenDataEditor {

@@ -21,6 +21,15 @@ pub const MAX_VISIBLE: usize = 4;
 const WIDTH: f32 = 360.0;
 /// How far a toast slides while entering or leaving.
 const SLIDE: f32 = 32.0;
+/// How many toasts are drawn at once (the staying ones and those still leaving). Each slot owns
+/// one egui area, reused by whichever toast sits in it: egui never forgets an area, so one per
+/// toast would grow its layer list (sorted every frame) for the life of the process.
+pub const AREA_POOL: usize = MAX_VISIBLE * 2;
+
+/// The area of a drawing slot (0 is the newest toast, at the top).
+fn slot_area(slot: usize) -> Id {
+    Id::unique(("toast_slot", slot))
+}
 
 /// How long a toast stays when the notification does not say.
 pub fn lifetime_of(severity: NotificationSeverity) -> f64 {
@@ -178,7 +187,14 @@ pub fn show(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, state: &mut
     if let Some(wait) = queue.next_expiry(now) {
         ctx.request_repaint_after_secs(wait as f32);
     }
+    if draw(ctx, area, queue, now) {
+        state.send(AppCommand::ShowTool(ToolKind::Notifications));
+    }
+}
 
+/// Draws the toasts and applies their clicks; `true` when one was clicked to open the
+/// notification centre.
+fn draw(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, now: f64) -> bool {
     let p = Palette::of(ctx);
     // Inside the window whatever its size: narrower than a toast, the toast narrows; the
     // entering/leaving slide is clipped at the window's edge rather than drawn past it.
@@ -188,7 +204,7 @@ pub fn show(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, state: &mut
     let mut to_dismiss = Vec::new();
     let mut open_center = false;
     // Newest first: the top-right corner is where the eye lands.
-    for toast in queue.toasts.iter().rev() {
+    for (slot, toast) in queue.toasts.iter().rev().take(AREA_POOL).enumerate() {
         let n = &toast.entry.notification;
         let enter = crate::motion::since(ctx, now, toast.shown_at, Speed::Gentle);
         let leave = toast
@@ -199,13 +215,14 @@ pub fn show(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, state: &mut
 
         let texts = toast.texts();
         let (title, message) = (&texts.1, &texts.2);
+        // Widgets are keyed by the notification, the area by the slot it is drawn in.
         let id = Id::unique(("toast", toast.entry.id));
         if y > area.bottom() - 40.0 {
             break;
         }
         // Tooltip order: above the dialogs' backdrop and cards, which are re-raised to the top
         // of the foreground every frame and would otherwise cover the toast.
-        let area_response = egui::Area::new(id)
+        let area_response = egui::Area::new(slot_area(slot))
             .order(Order::Tooltip)
             .fixed_pos(Pos2::new(
                 (x_right - width + slide).max(area.left() + 12.0),
@@ -326,9 +343,7 @@ pub fn show(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, state: &mut
     for id in to_dismiss {
         queue.dismiss(id, now);
     }
-    if open_center {
-        state.send(AppCommand::ShowTool(ToolKind::Notifications));
-    }
+    open_center
 }
 
 #[cfg(test)]
@@ -367,6 +382,38 @@ mod tests {
         assert_eq!(q.visible_count(), 0);
         q.tick(13.0, 0.2);
         assert!(q.toasts.is_empty());
+    }
+
+    #[test]
+    fn the_number_of_areas_stays_bounded_after_many_toasts() {
+        let ctx = egui::Context::default();
+        let mut q = ToastQueue::default();
+        let area = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0));
+        let mut time = 0.0;
+        let mut layers = 0;
+        for _ in 0..200 {
+            q.push(entry(NotificationSeverity::Information), time);
+            q.tick(time, 1.0);
+            let input = egui::RawInput {
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                draw(ui.ctx(), area, &mut q, time);
+            });
+            out.textures_delta.clear();
+            layers = ctx.memory(|m| m.layer_ids().len());
+            time += 0.05;
+        }
+        assert!(
+            q.toasts.len() > AREA_POOL,
+            "more toasts than slots were queued"
+        );
+        assert!(
+            layers <= AREA_POOL + 2,
+            "{layers} layers for {} slots",
+            AREA_POOL
+        );
     }
 
     #[test]

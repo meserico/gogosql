@@ -2588,6 +2588,8 @@
   "Compare_ScriptSaved": "Lo script di migrazione è stato salvato",
   "Transfer_IncludeColumn": "Includi la colonna {0}",
   "Admin_NoTerminalEmulator": "Nessun emulatore di terminale trovato. Installane uno (ad esempio xterm o gnome-terminal) e riprova.",
+  "Admin_FakeTextRangeFull": "La colonna univoca {0} contiene {1} caratteri, sufficienti solo per {2} valori diversi. Genera meno righe.",
+  "Admin_FakeParentsRunOut": "La chiave esterna {0} non può ripetere le righe padre, e le tabelle padre ne offrono solo {1} diverse. Genera meno righe.",
   "Admin_FakeKeyRangeFull": "La colonna chiave {0} non può contenere così tante righe in più: il suo tipo arriva fino a {1}. Genera meno righe.",
   "Compare_NoDefinition": "{0}: la definizione non è disponibile, quindi l'oggetto non viene sincronizzato.",
   "Compare_ReadFailed": "{0}: impossibile leggere la definizione ({1}), quindi l'oggetto non viene sincronizzato.",
@@ -2693,6 +2695,7 @@
   "Error_UpsertKeyNotWritable": "L'upsert usa come chiave la colonna {0}, che la tabella di destinazione riempie da sé (un'identity generata ALWAYS o una colonna calcolata), quindi nessuna riga può portarla: usa altre colonne come chiave o disattiva l'upsert.",
   "Error_ScriptNoDefinition": "Il motore non ha fornito alcuna definizione per questa tabella, quindi non è nello script.",
   "Error_ScriptKindUnsupported": "Questo motore non sa generare lo script di oggetti di questo tipo.",
+  "Error_CopyIntoSource": "{0} verrebbe copiata su sé stessa: scegli un'altra connessione, schema o nome di tabella.",
   "Error_ScriptKindNotScripted": "Gli oggetti di questo tipo non vengono inseriti in uno script di struttura.",
   "Error_CopyTargetStopped": "La destinazione ha smesso di accettare righe.",
   "Error_CopyConstraintsNotRestored": "Le righe sono state copiate, ma i controlli dei vincoli di {0} non sono stati riattivati.",
@@ -2783,5 +2786,9 @@
   "Error_InvalidPort": "'{0}' non è un numero di porta (da 1 a 65535).",
   "Debugger_Reconnect": "Riconnetti",
   "Debugger_SessionClosed": "La connessione di questo debugger è chiusa. Riconnettiti per rileggere la routine.",
-  "Error_PluginNamed": "Plugin \"{0}\": {1}"
+  "Error_PluginNamed": "Plugin \"{0}\": {1}",
+  "Cart_CompareReadFailed": "{0}: lettura non riuscita ({1})",
+  "Cart_DataTablesOnly": "Solo le tabelle hanno dati: le righe di una vista vengono dalla sua query.",
+  "Props_ReferencesTruncated": "Le chiavi in ingresso sono state cercate solo nelle prime {0} tabelle dello schema.",
+  "Messages_MoreLines": "… altre {0} righe"
 }

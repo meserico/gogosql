@@ -199,6 +199,8 @@ pub enum AppCommand {
 
     // ---- shell -------------------------------------------------------------------------------
     ShowTool(ToolKind),
+    /// Switches the object explorer's layout, saves it and brings the explorer forward.
+    SetExplorerLayout(gogosql_abstractions::ExplorerLayout),
     ResetLayout,
     ShowPreferences,
     ShowAbout,
@@ -324,6 +326,7 @@ impl AppCommand {
             Self::Debugger(DebuggerAction::Continue) => "DebuggerContinue",
             Self::Debugger(DebuggerAction::Stop) => "DebuggerStop",
             Self::ShowTool(_) => "ShowTool",
+            Self::SetExplorerLayout(_) => "SetExplorerLayout",
             Self::ResetLayout => "ResetLayout",
             Self::ShowPreferences => "ShowPreferences",
             Self::ShowAbout => "ShowAbout",

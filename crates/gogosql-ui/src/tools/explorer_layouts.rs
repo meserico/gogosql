@@ -31,8 +31,10 @@ pub(super) struct LayoutView {
     new_folder: Option<String>,
     /// A folder being renamed: (old name, new name).
     renaming: Option<(String, String)>,
-    /// The text of the connection menu's "Move to folder" field.
-    folder_edit: String,
+    /// The text of the connection menu's "Move to folder" field, for its connection.
+    folder_edit: crate::tools::connections::FolderEdit,
+    /// The new-folder field was just opened: it takes the focus once.
+    focus_new_folder: bool,
     /// Folders the user closed (unified layout).
     collapsed_folders: HashSet<String>,
     /// The nodes selected in each column, for `columns_session` (columns layout). Kept whole,
@@ -542,9 +544,10 @@ impl LayoutStrategy for Unified {
                 .clicked()
             {
                 tool.layout_view.new_folder = Some(String::new());
+                tool.layout_view.focus_new_folder = true;
             }
         });
-        if let Some(name) = tool.layout_view.new_folder.as_mut() {
+        if let Some(mut name) = tool.layout_view.new_folder.take() {
             let mut done = None;
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(8, 4))
@@ -552,28 +555,33 @@ impl LayoutStrategy for Unified {
                     ui.horizontal(|ui| {
                         let r = crate::widgets::name_field(
                             ui.add(
-                                egui::TextEdit::singleline(name)
+                                egui::TextEdit::singleline(&mut name)
                                     .hint_text(t("Explorer_NewFolder"))
                                     .desired_width((ui.available_width() - 70.0).max(80.0)),
                             ),
                             t("Explorer_NewFolder"),
                         );
-                        r.request_focus();
+                        // Focused once when opened, so the rest of the panel stays usable.
+                        if std::mem::take(&mut tool.layout_view.focus_new_folder) {
+                            r.request_focus();
+                        }
                         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        // Escape cancels only when it left this field, not any popup.
+                        let escape =
+                            r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
                         if ui.button(t("Common_Ok")).clicked() || enter {
                             done = Some(true);
                         }
                         if ui
                             .add(IconButton::new(icons::CLOSE, t("Common_Close")))
                             .clicked()
-                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            || escape
                         {
                             done = Some(false);
                         }
                     });
                 });
             if let Some(create) = done {
-                let name = tool.layout_view.new_folder.take().unwrap_or_default();
                 let name = name.trim().trim_matches('/').to_string();
                 if create
                     && !name.is_empty()
@@ -583,6 +591,8 @@ impl LayoutStrategy for Unified {
                     prefs.folders.push(name);
                     prefs.save(state);
                 }
+            } else {
+                tool.layout_view.new_folder = Some(name);
             }
         }
         tool.filter_bar(ui, state, current.as_ref());
@@ -642,6 +652,16 @@ impl LayoutStrategy for Unified {
     }
 }
 
+/// Renames folder `from` (and those below it) to `to` in the user's folder list; a folder
+/// renamed onto one that exists merges with it instead of being listed twice.
+fn rename_user_folders(folders: &mut Vec<String>, from: &str, to: &str) {
+    let mut seen = HashSet::new();
+    let renamed = std::mem::take(folders)
+        .into_iter()
+        .map(|f| crate::tools::connections::renamed_folder(&f, from, to).unwrap_or(f));
+    folders.extend(renamed.filter(|f| seen.insert(f.clone())));
+}
+
 /// Rename and delete of a user folder (its connections move back to the top level).
 fn folder_menu(
     tool: &mut ExplorerTool,
@@ -661,12 +681,7 @@ fn folder_menu(
             // The folder and the empty user folders below it move together, by the same rule
             // the connections inside them follow.
             if let Some(prefs) = tool.prefs.as_mut() {
-                for f in prefs.folders.iter_mut() {
-                    if let Some(renamed) = crate::tools::connections::renamed_folder(f, &from, &to)
-                    {
-                        *f = renamed;
-                    }
-                }
+                rename_user_folders(&mut prefs.folders, &from, &to);
                 prefs.save(state);
             }
             let collapsed = std::mem::take(&mut tool.layout_view.collapsed_folders);
@@ -1239,7 +1254,9 @@ impl LayoutStrategy for Columns {
                         } else {
                             tree.children.get(parent)
                         };
-                        if nodes.is_none() && !tree.loading.contains_key(parent) {
+                        // A failed root read leaves an empty list behind: its error shows too.
+                        let root_failed = level == 0 && tree.errors.contains_key(ROOT);
+                        if root_failed || (nodes.is_none() && !tree.loading.contains_key(parent)) {
                             // A level that failed to read shows why, with Retry (as the tree
                             // does); otherwise a leaf was selected: no further column.
                             if let Some(error) = tree.errors.get(parent) {
@@ -1337,10 +1354,15 @@ impl LayoutStrategy for Columns {
         if let Some(id) = select_session {
             state.explorer_session = Some(id);
         }
-        // Retry: forgetting the error makes the next frame read the level again.
+        // Retry: forgetting the error makes the next frame read the level again (the roots,
+        // kept empty after a failure, are dropped so they are read again too).
         if let (Some(id), Some(s)) = (retry, &current)
             && let Some(tree) = tool.trees.get_mut(&s.id())
         {
+            if id == ROOT {
+                tree.roots = None;
+                tree.version += 1;
+            }
             tree.errors.remove(&id);
         }
         if let Some(d) = connect_to {
@@ -1363,5 +1385,17 @@ impl LayoutStrategy for Columns {
         if let Some(s) = &current {
             tool.apply_actions(ui, state, s, actions);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rename_user_folders;
+
+    #[test]
+    fn a_folder_renamed_onto_another_is_listed_once() {
+        let mut folders = vec!["a".to_string(), "b".into(), "a/sub".into(), "c".into()];
+        rename_user_folders(&mut folders, "a", "b");
+        assert_eq!(folders, ["b", "b/sub", "c"]);
     }
 }

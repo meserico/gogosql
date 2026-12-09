@@ -198,6 +198,17 @@ impl TransferData {
         }
     }
 
+    /// Why the copy cannot run because an included table would be written into itself (the
+    /// target is the source's own connection and names the same table), by the copy's own rule
+    /// ([`db_copy::copies_into_source`]), which also refuses it when the copy runs.
+    fn writes_into_source(&self, target: &Session) -> Option<String> {
+        self.maps
+            .iter()
+            .filter(|m| m.include)
+            .find(|m| db_copy::copies_into_source(&self.source, target, m))
+            .map(|m| tf("Error_CopyIntoSource", &[&m.source_definition.name]))
+    }
+
     /// The target schema typed or prefilled.
     pub fn target_schema(&self) -> &str {
         &self.target_schema
@@ -565,9 +576,10 @@ impl Overlay for TransferData {
             .as_ref()
             .map(|s| safety::gate(state, s.descriptor(), self.operation()))
             .unwrap_or_default();
-        let refusal = target
-            .as_ref()
-            .and_then(|s| gate.refusal_text(s.descriptor()));
+        let refusal = target.as_ref().and_then(|s| {
+            gate.refusal_text(s.descriptor())
+                .or_else(|| self.writes_into_source(s))
+        });
         if let Some(reason) = &refusal {
             ui.label(RichText::new(reason).color(p.warning));
         } else if gate.confirm
@@ -611,5 +623,41 @@ impl Overlay for TransferData {
             },
         );
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gogosql_abstractions::{MetadataNodeKind, TableDefinition};
+
+    use super::super::test_support::sqlite;
+
+    #[test]
+    fn a_copy_into_the_source_table_itself_is_refused_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, other) = (sqlite(dir.path(), "a"), sqlite(dir.path(), "b"));
+        let node = MetadataNode::new("t", "t", MetadataNodeKind::Table);
+        let definition = TableDefinition {
+            name: "t".into(),
+            ..TableDefinition::default()
+        };
+        let mut dialog = TransferData::new(source.clone(), vec![node.clone()]);
+        dialog.maps = vec![db_copy::plan_table(
+            &node,
+            definition,
+            Engine::Sqlite,
+            Engine::Sqlite,
+            None,
+        )];
+        assert!(dialog.writes_into_source(&source).is_some());
+        assert!(dialog.writes_into_source(&other).is_none());
+        // Renamed, the same connection is a real copy.
+        dialog.maps[0].target_name = "t_copy".into();
+        assert!(dialog.writes_into_source(&source).is_none());
+        // Left out, the table no longer counts.
+        dialog.maps[0].target_name = "t".into();
+        dialog.maps[0].include = false;
+        assert!(dialog.writes_into_source(&source).is_none());
     }
 }
