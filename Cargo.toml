@@ -22,7 +22,7 @@ exclude = ["crates/vendor"]
 [workspace.package]
 version = "0.9.1"
 edition = "2024"
-license = "LicenseRef-proprietary"
+license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
 gogosql-abstractions = { path = "crates/gogosql-abstractions" }

@@ -169,6 +169,7 @@ def build(version: str, binary: Path, duckdb: Path, out: Path) -> Path:
         metainfo = LINUX_DIR / f"{APP_ID}.metainfo.xml"
         # appimagetool and appdir-lint look for the AppStream file only under its older name.
         install(metainfo, share / "metainfo" / f"{APP_ID}.appdata.xml", 0o644)
+        install(ROOT / "LICENSE", share / "doc" / "gogosql" / "LICENSE", 0o644)
         # The icon in every size the desktop asks for, so it stays sharp in menus and docks.
         for icon in sorted((LINUX_DIR / "icons").glob("*.png")):
             size = icon.stem

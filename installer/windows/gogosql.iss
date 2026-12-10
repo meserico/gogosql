@@ -43,6 +43,7 @@ DisableProgramGroupPage=yes
 UninstallDisplayIcon={app}\gogosql.ico
 UninstallDisplayName={#Product}
 SetupIconFile={#Root}\crates\gogosql-ui\assets\gogosql.ico
+LicenseFile={#Root}\LICENSE
 OutputDir={#Root}\artifacts\installer
 OutputBaseFilename=GoGoSql-{#Version}-x64-setup
 Compression=lzma2/max
@@ -76,6 +77,7 @@ Source: "{#Binary}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DuckDbDll}"; DestDir: "{app}"; Flags: ignoreversion
 #endif
 Source: "{#Root}\crates\gogosql-ui\assets\gogosql.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Root}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#Product}"; Filename: "{app}\{#Executable}"; IconFilename: "{app}\gogosql.ico"

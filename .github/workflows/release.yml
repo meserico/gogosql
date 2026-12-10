@@ -132,6 +132,7 @@ jobs:
           install_name_tool -id @rpath/libduckdb.dylib "$app/Contents/Frameworks/libduckdb.dylib"
           # The ready-made icon, every size up to 1024 px for Retina displays.
           cp assets/icon/gogosql.icns "$app/Contents/Resources/gogosql.icns"
+          cp LICENSE "$app/Contents/Resources/LICENSE"
       - name: Sign
         env:
           CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}

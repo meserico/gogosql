@@ -136,3 +136,7 @@ rules and screenshots are in [docs/development/releasing.md](docs/development/re
 | `assets`, `installer` | Icons, installer and AppImage files |
 | `dev`, `scripts` | Development databases and integration tests (Python scripts) |
 | `docs` | Feature descriptions, roadmap, architecture and plugin API ([index](docs/README.md)) |
+
+## License
+
+GoGoSql is free software under the [GNU General Public License v3.0 or later](LICENSE).
