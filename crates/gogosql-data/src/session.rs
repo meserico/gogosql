@@ -336,6 +336,22 @@ pub struct Session {
     opening: Mutex<()>,
     /// The keep-alive is reopening the dead connection on its own thread.
     reconnecting: AtomicBool,
+    /// The database this session is positioned on when it is one of the explorer's database
+    /// sessions ([`Session::database_session`]); `None` for a connection the user opened.
+    scope: Option<String>,
+    /// The database the connection opens, where the engine lists databases in the explorer.
+    own_database: Option<String>,
+    /// The further databases the explorer lists under this connection.
+    databases: RwLock<Vec<String>>,
+    /// The sessions positioned on other databases of the server, made on first use, by
+    /// lower-cased name.
+    database_sessions: Mutex<HashMap<String, Arc<Session>>>,
+    /// Set on a database session when the session that made it closed: it then never opens
+    /// again on use.
+    retired: AtomicBool,
+    /// Holds ([`databases::DatabaseHold`]) keeping a database session closed (its database is
+    /// being dropped): it does not open on use while one is alive.
+    held: AtomicU64,
 }
 
 /// A server-side cursor the session keeps open: **Iterator** (GoF) over the rest of a result,
@@ -398,6 +414,26 @@ pub struct CursorBatch {
 
 impl Session {
     pub fn new(provider: Arc<dyn DatabaseProvider>, descriptor: ConnectionDescriptor) -> Self {
+        Self::build(provider, descriptor, None)
+    }
+
+    /// A session of `descriptor`; `scope` names the database of a database session.
+    fn build(
+        provider: Arc<dyn DatabaseProvider>,
+        descriptor: ConnectionDescriptor,
+        scope: Option<String>,
+    ) -> Self {
+        let own_database = provider.default_database(&descriptor);
+        // The connection's own database is listed first anyway, never a second time.
+        let databases = match (&own_database, &scope) {
+            (Some(own), None) => {
+                gogosql_abstractions::connection_options::explorer_databases(&descriptor)
+                    .into_iter()
+                    .filter(|d| !d.eq_ignore_ascii_case(own))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
         let dialect = provider.dialect();
         let translators = TranslatorChain::for_engine(provider.exception_translators());
         Self {
@@ -430,6 +466,12 @@ impl Session {
             lifetime: Mutex::new(CancellationToken::new()),
             opening: Mutex::new(()),
             reconnecting: AtomicBool::new(false),
+            scope,
+            own_database,
+            databases: RwLock::new(databases),
+            database_sessions: Mutex::new(HashMap::new()),
+            retired: AtomicBool::new(false),
+            held: AtomicU64::new(0),
         }
     }
 
@@ -640,6 +682,7 @@ impl Session {
         *self.completion_cache.lock() = CompletionCache::default();
         self.set_state(SessionState::Disconnected);
         *self.tunnel.lock() = None;
+        self.retire_database_sessions();
         tracing::info!(session = %self.id, "session closed");
     }
 
@@ -781,6 +824,9 @@ impl Session {
     /// monitors, MCP, tools) gets the same error and leaves the state for the user to see, so a
     /// background read that drops its error can never make the next run reconnect silently.
     fn reopen_if_lost(&self, cancel: &CancellationToken, report: LostReport) -> GgsResult<()> {
+        if self.opens_on_use() {
+            return self.open(cancel);
+        }
         if self.state() != SessionState::Broken || !self.reopen_on_use.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -825,6 +871,9 @@ impl Session {
     /// take a full connect or tunnel timeout, runs on a thread of its own (one per session at a
     /// time), so one slow server never stalls the pings of the others.
     pub fn keep_alive_tick(self: &Arc<Self>) {
+        for session in self.database_sessions() {
+            session.keep_alive_tick();
+        }
         let seconds: u64 = self
             .descriptor
             .parameter(
@@ -2376,7 +2425,12 @@ impl Session {
         let mut roots = self.with_reader_cancellable(cancel, |conn| {
             catalog.roots(conn, dialect.as_ref(), &self.descriptor)
         })?;
-        if let Some(folder) = self.jobs_folder(cancel)? {
+        self.place_under_database(&mut roots);
+        // The server's jobs sit beside the databases when the explorer lists them
+        // ([`Session::explorer_roots`]), not inside one.
+        if self.own_database.is_none()
+            && let Some(folder) = self.jobs_folder(cancel)?
+        {
             roots.push(folder);
         }
         self.metadata_cache
@@ -2395,6 +2449,12 @@ impl Session {
         node: &MetadataNode,
         cancel: &CancellationToken,
     ) -> GgsResult<Vec<MetadataNode>> {
+        if let Some(owner) = self.owner_of(node) {
+            return owner.children_cancellable(node, cancel);
+        }
+        if self.is_own_database_node(node) {
+            return self.roots_cancellable(cancel);
+        }
         if let Some(cached) = self.metadata_cache.lock().get(&node.id) {
             return Ok(cached.clone());
         }
@@ -2403,9 +2463,11 @@ impl Session {
         } else {
             let catalog = self.provider.catalog();
             let dialect = self.dialect();
-            self.with_reader_cancellable(cancel, |conn| {
+            let mut children = self.with_reader_cancellable(cancel, |conn| {
                 catalog.children(conn, dialect.as_ref(), node)
-            })?
+            })?;
+            self.stamp_database(&mut children);
+            children
         };
         self.metadata_cache
             .lock()
@@ -2500,12 +2562,18 @@ impl Session {
     }
 
     pub fn detail(&self, node: &MetadataNode) -> GgsResult<Option<ObjectDetail>> {
+        if let Some(owner) = self.owner_of(node) {
+            return owner.detail(node);
+        }
         let catalog = self.provider.catalog();
         let dialect = self.dialect();
         self.with_reader(|conn| catalog.detail(conn, dialect.as_ref(), node))
     }
 
     pub fn routine_definition(&self, node: &MetadataNode) -> GgsResult<Option<RoutineDefinition>> {
+        if let Some(owner) = self.owner_of(node) {
+            return owner.routine_definition(node);
+        }
         let catalog = self.provider.catalog();
         let dialect = self.dialect();
         self.with_reader(|conn| catalog.routine_definition(conn, dialect.as_ref(), node))
@@ -2521,6 +2589,9 @@ impl Session {
         node: &MetadataNode,
         cancel: &CancellationToken,
     ) -> GgsResult<Option<TableDefinition>> {
+        if let Some(owner) = self.owner_of(node) {
+            return owner.table_definition_cancellable(node, cancel);
+        }
         let catalog = self.provider.catalog();
         let dialect = self.dialect();
         self.with_reader_cancellable(cancel, |conn| {
@@ -2581,6 +2652,14 @@ impl Session {
                 out.push(hit);
             }
         }
+        // Where the explorer lists databases, the way to a hit starts at its database's node.
+        if let Some(own) = self.default_database() {
+            let database = MetadataNode::database_id(own);
+            for (_, path) in &mut out {
+                path.insert(0, database.clone());
+            }
+        }
+        self.find_in_databases(text, limit, &mut out, cancel)?;
         Ok(Some(out))
     }
 
@@ -2653,12 +2732,33 @@ impl Session {
 
     /// Drops cached children of `scope` and of every node below it; `None` drops everything.
     pub fn invalidate(&self, scope: Option<&MetadataNode>) {
+        if let Some(node) = scope
+            && let Some(owner) = self.owner_of(node)
+        {
+            // A database node stands for everything its session read.
+            let below =
+                (node.kind != gogosql_abstractions::MetadataNodeKind::Database).then_some(node);
+            owner.invalidate(below);
+            return;
+        }
         // Whatever completion read from the catalogue is stale along with it.
         *self.completion_cache.lock() = CompletionCache::default();
         let mut cache = self.metadata_cache.lock();
-        let Some(scope) = scope else {
-            cache.clear();
-            return;
+        let scope = match scope {
+            None => {
+                cache.clear();
+                drop(cache);
+                for session in self.database_sessions() {
+                    session.invalidate(None);
+                }
+                return;
+            }
+            // Everything this session read lies in its own database.
+            Some(node) if self.is_own_database_node(node) => {
+                cache.clear();
+                return;
+            }
+            Some(node) => node,
         };
         // Dropping the subtree root is not enough: descendants cached under their own ids would
         // otherwise survive a refresh and keep showing objects that no longer exist.
@@ -2673,6 +2773,9 @@ impl Session {
     }
 
     pub fn script(&self, node: &MetadataNode, kind: ScriptKind) -> GgsResult<Option<String>> {
+        if let Some(owner) = self.owner_of(node) {
+            return owner.script(node, kind);
+        }
         let scripter = self.provider.scripter();
         if !scripter.can_script(node, kind) {
             return Ok(None);
@@ -2834,6 +2937,9 @@ pub fn read_only_refusal(statement: &StatementInfo) -> ErrorDetail {
     detail.statement_offset = Some(statement.start_offset);
     detail
 }
+
+mod databases;
+pub use databases::DatabaseHold;
 
 #[cfg(test)]
 mod tests;

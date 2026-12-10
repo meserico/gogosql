@@ -486,9 +486,18 @@ impl GoGoSqlApp {
     }
 
     fn disconnect(&mut self, session_id: uuid::Uuid) {
-        let Some(session) = self.state.find_session(session_id) else {
+        // A database session of the explorer disconnects with its connection.
+        let Some(session) = self.state.connections.connection_of(session_id) else {
             return;
         };
+        if self.state.find_session(session.id()).is_none() {
+            return;
+        }
+        let session_id = session.id();
+        for database in session.database_sessions() {
+            self.session_gone(database.id());
+            self.state.tasks.cancel_owned_by(&database.id().to_string());
+        }
         self.session_gone(session_id);
         // Hidden from every view at once; the manager drops it when the close finishes.
         self.state.mark_closing(session_id);
@@ -785,6 +794,36 @@ impl GoGoSqlApp {
             AppCommand::InvalidateExplorer { session_id } => {
                 self.tools.explorer.invalidate(&self.state, session_id)
             }
+            AppCommand::AddExplorerDatabases {
+                connection,
+                databases,
+            } => work::change_explorer_databases(self, connection, |list| list.extend(databases)),
+            AppCommand::DropListedDatabase { session, node } => {
+                if let Some(connection) = self.state.connections.connection_of(session.id()) {
+                    // The explorer's own connection to the database would keep it in use: it
+                    // is closed, and kept closed (nothing reads the tree into it again) until
+                    // the drop has run or the dialog goes.
+                    let hold = node
+                        .database_name()
+                        .and_then(|name| connection.hold_database_closed(name));
+                    let admin = connection.provider().admin();
+                    let mut dialog = crate::admin::explorer_menu::drop_dialog(
+                        &connection,
+                        admin.as_ref(),
+                        std::slice::from_ref(&node),
+                    );
+                    if let Some(hold) = hold {
+                        dialog = dialog.holding(Box::new(hold));
+                    }
+                    self.dispatch(dialog.boxed());
+                }
+            }
+            AppCommand::RemoveExplorerDatabase {
+                connection,
+                database,
+            } => work::change_explorer_databases(self, connection, |list| {
+                list.retain(|d| !d.eq_ignore_ascii_case(&database))
+            }),
             AppCommand::ShowProperties { session, node } => {
                 self.tools.properties.show_node(&self.state, session, node);
             }
@@ -876,14 +915,24 @@ impl GoGoSqlApp {
                     editor.insert_snippet(&body);
                 }
             }
-            AppCommand::OpenHistoryEntry { sql, connection_id } => {
-                let session = connection_id.and_then(|id| {
-                    self.state
-                        .sessions()
-                        .iter()
-                        .find(|&s| s.descriptor().id == id)
-                        .cloned()
-                });
+            AppCommand::OpenHistoryEntry {
+                sql,
+                connection_id,
+                database,
+            } => {
+                // Back on the database it ran in; never the connection's own in its place.
+                let session = connection_id
+                    .and_then(|id| {
+                        self.state
+                            .sessions()
+                            .iter()
+                            .find(|&s| s.descriptor().id == id)
+                            .cloned()
+                    })
+                    .and_then(|s| match &database {
+                        Some(database) => s.database_session(database),
+                        None => Some(s),
+                    });
                 self.new_query(EditorRequest {
                     session,
                     sql: Some(sql),

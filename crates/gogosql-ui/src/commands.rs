@@ -167,6 +167,24 @@ pub enum AppCommand {
     InvalidateExplorer {
         session_id: uuid::Uuid,
     },
+    /// Adds databases to the explorer tree of a saved connection (engines that list several
+    /// databases of a server: SQL Server). Saved with the connection.
+    AddExplorerDatabases {
+        connection: uuid::Uuid,
+        databases: Vec<String>,
+    },
+    /// Drops a database added to a connection's explorer tree, through the connection (the
+    /// explorer's session positioned on it lets go first, when idle). `session` is that
+    /// database's session.
+    DropListedDatabase {
+        session: Arc<Session>,
+        node: MetadataNode,
+    },
+    /// Takes an added database out of a connection's explorer tree; the server is not touched.
+    RemoveExplorerDatabase {
+        connection: uuid::Uuid,
+        database: String,
+    },
     ShowProperties {
         session: Arc<Session>,
         node: MetadataNode,
@@ -203,6 +221,8 @@ pub enum AppCommand {
     OpenHistoryEntry {
         sql: String,
         connection_id: Option<uuid::Uuid>,
+        /// The database it ran in, when the explorer added it beside the connection's own.
+        database: Option<String>,
     },
     ClearHistory,
     /// Sent to the routine debugger in front; nothing happens when another document is.
@@ -338,6 +358,9 @@ impl AppCommand {
             Self::ReloadSavedConnections => "ReloadSavedConnections",
             Self::RefreshExplorer => "RefreshExplorer",
             Self::InvalidateExplorer { .. } => "InvalidateExplorer",
+            Self::AddExplorerDatabases { .. } => "AddExplorerDatabases",
+            Self::RemoveExplorerDatabase { .. } => "RemoveExplorerDatabase",
+            Self::DropListedDatabase { .. } => "DropListedDatabase",
             Self::ShowProperties { .. } => "ShowProperties",
             Self::Script { .. } => "Script",
             Self::OpenDataEditor { .. } => "OpenDataEditor",

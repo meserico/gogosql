@@ -476,6 +476,7 @@ impl Document for ViewEditorDocument {
     fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
         Some(super::snapshot::DocumentSnapshot::ViewEditor {
             connection_id: super::connection_id(&self.session),
+            database: super::database_of(&self.session),
             node: self.node.clone(),
         })
     }
@@ -1032,6 +1033,7 @@ impl Document for RoutineEditorDocument {
     fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
         Some(super::snapshot::DocumentSnapshot::RoutineEditor {
             connection_id: super::connection_id(&self.session),
+            database: super::database_of(&self.session),
             node: self.node.clone(),
         })
     }

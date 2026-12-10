@@ -340,6 +340,7 @@ impl Document for ActivityMonitorDocument {
     fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
         Some(super::snapshot::DocumentSnapshot::ActivityMonitor {
             connection_id: super::connection_id(&self.session),
+            database: super::database_of(&self.session),
         })
     }
 

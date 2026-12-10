@@ -1754,6 +1754,7 @@ impl Document for TableDesignerDocument {
     fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
         Some(super::snapshot::DocumentSnapshot::TableDesigner {
             connection_id: super::connection_id(&self.session),
+            database: super::database_of(&self.session),
             node: self.node.clone(),
             schema: self
                 .design

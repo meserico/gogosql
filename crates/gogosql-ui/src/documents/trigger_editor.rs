@@ -251,6 +251,7 @@ impl Document for TriggerEditorDocument {
     fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
         Some(super::snapshot::DocumentSnapshot::TriggerEditor {
             connection_id: super::connection_id(&self.session),
+            database: super::database_of(&self.session),
             node: self.node.clone(),
         })
     }

@@ -337,6 +337,10 @@ pub struct ExportHistoryEntry {
     pub continue_on_error: bool,
     pub max_rows: u64,
     pub row_count: u64,
+    /// The database of the server it was exported from, when that was one the object
+    /// explorer added beside the connection's own: repeating it reads that database again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
 }
 
 impl Default for ExportHistoryEntry {
@@ -360,6 +364,7 @@ impl Default for ExportHistoryEntry {
             continue_on_error: true,
             max_rows: 0,
             row_count: 0,
+            database: None,
         }
     }
 }
@@ -404,6 +409,10 @@ pub struct ImportHistoryEntry {
     pub relax: Vec<String>,
     /// The CREATE TABLE of a new target, as the user edited it.
     pub create_statement: Option<String>,
+    /// The database of the server it was imported into, when that was one the object
+    /// explorer added beside the connection's own: repeating it targets that database again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
 }
 
 impl Default for ImportHistoryEntry {
@@ -426,6 +435,7 @@ impl Default for ImportHistoryEntry {
             rejected_file: String::new(),
             relax: Vec::new(),
             create_statement: None,
+            database: None,
         }
     }
 }

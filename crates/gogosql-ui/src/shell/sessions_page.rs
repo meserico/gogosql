@@ -440,7 +440,7 @@ impl SessionsPage {
                 let name = t(&format!("Sessions_Color_{c}"));
                 let on = shown == theme::SessionColor::Palette(c);
                 let r = ui.add(
-                    IconButton::new(if on { "◉" } else { "●" }, name)
+                    IconButton::new(if on { ph::RADIO_BUTTON } else { "●" }, name)
                         .color(p.session(c))
                         .selected(on)
                         .size(Vec2::new(24.0, 24.0)),
@@ -456,7 +456,11 @@ impl SessionsPage {
             };
             let r = ui.add(
                 IconButton::new(
-                    if custom.is_some() { "◉" } else { ph::PALETTE },
+                    if custom.is_some() {
+                        ph::RADIO_BUTTON
+                    } else {
+                        ph::PALETTE
+                    },
                     t("ColorPicker_Custom"),
                 )
                 .color(custom.map_or(p.muted, theme::rgb))

@@ -12,5 +12,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 chrono.workspace = true
 uuid.workspace = true
-tracing.workspace = true
 bitflags.workspace = true
+
+# Only the Unix directory sync in `atomic_file` logs.
+[target.'cfg(unix)'.dependencies]
+tracing.workspace = true

@@ -41,6 +41,13 @@ to '<new>'`; upstream swapped the two, and the SQL Server driver reads the new d
 
 The native-tls / OpenSSL backend is not patched (GoGoSql builds tiberius with `rustls` only).
 
+`src/sql_browser/tokio.rs`: `connect_named` tries the resolved addresses in a staggered race
+(RFC 8305: each started 250 ms after the previous, the first to connect wins; `futures-util`
+gains its `alloc` feature for `FuturesUnordered`). Upstream tried them one by one, so an
+address that never answers (`localhost` resolving to `::1` first while the server listens on
+IPv4 only) used up the whole connection timeout. When every address fails, the last error is
+returned instead of a bare "Could not resolve server host".
+
 ## Upgrading
 
 Copy the new release from `~/.cargo/registry/src/*/tiberius-<version>`, re-apply the changes

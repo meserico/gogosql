@@ -688,6 +688,16 @@ fn drop_command(
     admin: &dyn ObjectAdmin,
     nodes: &[MetadataNode],
 ) -> AppCommand {
+    drop_dialog(session, admin, nodes).boxed()
+}
+
+/// The dialog dropping `nodes` on `session`: what [`drop_command`] opens, for a caller that
+/// adds to it (a database added to the explorer keeps its session closed while it runs).
+pub(crate) fn drop_dialog(
+    session: &Arc<Session>,
+    admin: &dyn ObjectAdmin,
+    nodes: &[MetadataNode],
+) -> ApplySql {
     let d = session.dialect();
     // Only the objects the engine can drop are named in the title and run; the others are
     // listed in the message as skipped.
@@ -741,7 +751,7 @@ fn drop_command(
             }),
         );
     }
-    dialog.boxed()
+    dialog
 }
 
 /// What the export wizard gets for a selection: every relation in it, nothing else.
@@ -1031,18 +1041,30 @@ pub fn container_menu(
             }
             if node.kind == MetadataNodeKind::Database {
                 let drop = admin.drop_database(d, &node.name);
+                // The database a connection opens cannot be dropped through that connection.
+                let own = node.is_default_database();
+                let reason = if own {
+                    t("Admin_DropOwnDatabase").to_string()
+                } else {
+                    unsupported()
+                };
                 if entry(
                     ui,
                     icons::DELETE,
                     t("Admin_DropDatabase"),
-                    drop.is_some(),
-                    &unsupported(),
+                    drop.is_some() && !own,
+                    &reason,
                 ) {
-                    out.push(drop_command(
-                        session,
-                        admin.as_ref(),
-                        std::slice::from_ref(node),
-                    ));
+                    out.push(if node.database_name().is_some() {
+                        // A database added to the tree is dropped through the connection, not
+                        // through the explorer's session positioned on it.
+                        AppCommand::DropListedDatabase {
+                            session: session.clone(),
+                            node: node.clone(),
+                        }
+                    } else {
+                        drop_command(session, admin.as_ref(), std::slice::from_ref(node))
+                    });
                 }
             }
             ui.separator();

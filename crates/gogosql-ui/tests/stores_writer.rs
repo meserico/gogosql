@@ -14,6 +14,7 @@ fn item(sql: &str) -> HistoryItem {
         rows: None,
         succeeded: true,
         error: None,
+        database: None,
     }
 }
 

@@ -124,6 +124,8 @@ which must exist; the folder for a write), so another spelling of the same place
 its target, and refused when:
 
 - it is a hidden file, or inside a hidden folder of the home folder (`~/.ssh`, `~/.config`);
+  the system's temporary folder is not held to the folder rule even where the home holds it
+  (Windows), so a hidden file is still refused there but a `.tmp…` folder is not;
 - it is inside the app's own data folder (`GOGOSQL_DATA_DIR` when set), the platform's
   configuration, data and cache folders (`%APPDATA%` and `%LOCALAPPDATA%` on Windows) or the
   system configuration (`/etc`, `%ProgramData%`, `%SystemRoot%`);

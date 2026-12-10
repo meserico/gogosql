@@ -33,6 +33,10 @@ pub struct QueryHistoryEntry {
     /// The engine's message when the statement failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The database it ran in, when that was a database the explorer added beside the
+    /// connection's own (reopening the entry positions the editor there again).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
 }
 
 impl Default for QueryHistoryEntry {
@@ -47,6 +51,7 @@ impl Default for QueryHistoryEntry {
             row_count: None,
             succeeded: true,
             error: None,
+            database: None,
         }
     }
 }

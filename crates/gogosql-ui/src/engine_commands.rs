@@ -15,6 +15,9 @@ pub enum EngineCommand {
     ListenNotify,
     /// SQL Server's Query Store.
     QueryStore,
+    /// "Add database…": further databases of the server in the connection's explorer tree
+    /// (engines whose explorer lists databases: SQL Server).
+    AddDatabase,
     /// SQLCMD mode of the SQL editor (SQL Server).
     Sqlcmd,
     /// Explain analyze of the SQL editor: engines whose plan reader runs the statement.
@@ -23,12 +26,13 @@ pub enum EngineCommand {
 
 impl EngineCommand {
     /// Commands acting on a connection: the explorer's connection and database menus.
-    pub const CONNECTION: [Self; 2] = [Self::ListenNotify, Self::QueryStore];
+    pub const CONNECTION: [Self; 3] = [Self::ListenNotify, Self::QueryStore, Self::AddDatabase];
     /// Commands acting on the SQL editor: its own menu.
     pub const EDITOR: [Self; 2] = [Self::Sqlcmd, Self::ExplainAnalyze];
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::ListenNotify,
         Self::QueryStore,
+        Self::AddDatabase,
         Self::Sqlcmd,
         Self::ExplainAnalyze,
     ];
@@ -39,6 +43,7 @@ impl EngineCommand {
             Self::ListenNotify => workbench::engine_of(session) == Engine::PostgreSql,
             Self::QueryStore | Self::Sqlcmd => workbench::engine_of(session) == Engine::SqlServer,
             Self::ExplainAnalyze => session.can_analyze(),
+            Self::AddDatabase => session.lists_databases(),
         }
     }
 
@@ -46,6 +51,7 @@ impl EngineCommand {
         match self {
             Self::ListenNotify => "PgListen_Title",
             Self::QueryStore => "QueryStore_Title",
+            Self::AddDatabase => "Explorer_AddDatabase",
             Self::Sqlcmd => "Editor_Sqlcmd",
             Self::ExplainAnalyze => "Plan_ExplainAnalyze",
         }
@@ -55,6 +61,7 @@ impl EngineCommand {
         match self {
             Self::ListenNotify => egui_phosphor::regular::BROADCAST,
             Self::QueryStore => egui_phosphor::regular::VAULT,
+            Self::AddDatabase => icons::DATABASE_ADD,
             Self::Sqlcmd => icons::TERMINAL,
             Self::ExplainAnalyze => icons::EXPLAIN,
         }
@@ -65,6 +72,7 @@ impl EngineCommand {
         match self {
             Self::ListenNotify => AppCommand::ListenNotify(session.clone()),
             Self::QueryStore => workbench::cmd(StudioCommand::OpenQueryStore(session.id())),
+            Self::AddDatabase => crate::overlays::add_databases::AddDatabases::command(session),
             Self::Sqlcmd => workbench::op(EditorOp::ToggleSqlcmd),
             Self::ExplainAnalyze => {
                 workbench::op(EditorOp::ExplainWith(workbench::prefs::analyze_options()))

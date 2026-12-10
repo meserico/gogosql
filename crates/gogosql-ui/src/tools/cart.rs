@@ -227,7 +227,8 @@ fn session_for(sessions: &[Arc<Session>], item: &CartItem) -> GgsResult<Arc<Sess
     sessions
         .iter()
         .find(|s| s.descriptor().id == item.connection_id)
-        .cloned()
+        // An object of a database added to the explorer is read on that database.
+        .map(|s| s.for_node(&item.node))
         .ok_or_else(|| not_open(item))
 }
 

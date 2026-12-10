@@ -458,9 +458,15 @@ fn hover_card(session: &Session, word: &str) -> GgsResult<Option<String>> {
             node.qualified_name.clone().unwrap_or(node.name.clone())
         );
         for c in def.columns.iter().take(14) {
+            // The key mark comes from the icon font: an emoji has no glyph on every system.
             out.push_str(&format!(
-                "  {}{}  {}{}\n",
-                if c.is_primary_key { "🔑 " } else { "" },
+                "  {}{}{}  {}{}\n",
+                if c.is_primary_key {
+                    crate::icons::KEY
+                } else {
+                    ""
+                },
+                if c.is_primary_key { " " } else { "" },
                 c.name,
                 c.type_name,
                 if c.is_nullable { "" } else { " NOT NULL" }
@@ -486,7 +492,7 @@ fn hover_card(session: &Session, word: &str) -> GgsResult<Option<String>> {
             format!(
                 "{} {}\n{}",
                 node_kind_label(n.kind),
-                n.qualified_name.clone().unwrap_or(n.name.clone()),
+                n.reference_name().unwrap_or(&n.name),
                 path.join(" › ")
             )
         }))

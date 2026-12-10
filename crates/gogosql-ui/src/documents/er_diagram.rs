@@ -2209,16 +2209,14 @@ impl ErDiagramDocument {
                         } else {
                             FontId::proportional(12.0 * zoom)
                         };
-                        painter.text(
-                            row.left_center() + vec2(22.0 * zoom, 0.0),
-                            Align2::LEFT_CENTER,
+                        crate::widgets::paint_name_and_annotation(
+                            &painter,
+                            row.left() + 22.0 * zoom,
+                            row.right() - 8.0 * zoom,
+                            row.center().y,
                             &column.name,
                             font,
                             name_color,
-                        );
-                        painter.text(
-                            row.right_center() - vec2(8.0 * zoom, 0.0),
-                            Align2::RIGHT_CENTER,
                             type_text,
                             FontId::monospace(10.0 * zoom),
                             p.muted,
@@ -2633,6 +2631,7 @@ impl Document for ErDiagramDocument {
         };
         Some(super::snapshot::DocumentSnapshot::ErDiagram {
             connection_id: super::connection_id(&self.session),
+            database: super::database_of(&self.session),
             schema,
             tables,
             depth: self.depth,

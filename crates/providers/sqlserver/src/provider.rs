@@ -487,6 +487,30 @@ impl DatabaseProvider for SqlServerProvider {
         crate::import::import(text)
     }
 
+    /// The database the connection opens: the explorer lists it first, then the databases
+    /// added with "Add database…".
+    fn default_database(&self, descriptor: &ConnectionDescriptor) -> Option<String> {
+        Some(descriptor.parameter(DATABASE_PARAMETER, "master"))
+    }
+
+    /// The same login opening database `name`: the explorer's database sessions connect with
+    /// it, so their reads and the work started from their nodes never switch the database of
+    /// the user's session.
+    fn database_descriptor(
+        &self,
+        descriptor: &ConnectionDescriptor,
+        name: &str,
+    ) -> Option<ConnectionDescriptor> {
+        let mut scoped = descriptor.clone();
+        scoped
+            .parameters
+            .insert(DATABASE_PARAMETER.to_string(), name.to_string());
+        scoped
+            .parameters
+            .remove(gogosql_abstractions::connection_options::EXPLORER_DATABASES);
+        Some(scoped)
+    }
+
     fn describe_connection(&self, descriptor: &ConnectionDescriptor) -> String {
         match Endpoint::from_descriptor(descriptor) {
             Ok(endpoint) => endpoint.describe(),

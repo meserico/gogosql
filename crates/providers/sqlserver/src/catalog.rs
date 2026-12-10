@@ -25,10 +25,22 @@ pub const VIEWS_SUFFIX: &str = "/views";
 pub const ROUTINES_SUFFIX: &str = "/routines";
 pub const SEQUENCES_SUFFIX: &str = "/sequences";
 pub const TRIGGERS_SUFFIX: &str = "/triggers";
-/// The database's users, a root folder beside the schemas.
+/// The database's users, a root folder beside the schemas (the last segment of its id: the
+/// session puts the roots under their database's node).
 pub const USERS_FOLDER: &str = "security:users";
 /// The database's roles, a root folder beside the schemas.
 pub const ROLES_FOLDER: &str = "security:roles";
+
+/// The databases the login can open: online, and with access granted to it.
+pub const ACCESSIBLE_DATABASES_QUERY: &str = "SELECT name FROM sys.databases \
+     WHERE state_desc = 'ONLINE' AND HAS_DBACCESS(name) = 1 ORDER BY name";
+
+/// Whether `node` is the root folder `folder` ([`USERS_FOLDER`], [`ROLES_FOLDER`]).
+fn is_root_folder(node: &MetadataNode, folder: &str) -> bool {
+    node.id
+        .strip_suffix(folder)
+        .is_some_and(|head| head.is_empty() || head.ends_with('/'))
+}
 
 /// The schemas that hold engine internals and are hidden from the tree.
 pub const SYSTEM_SCHEMAS: &[&str] = &[
@@ -572,6 +584,15 @@ impl CatalogReader for SqlServerCatalog {
         )
     }
 
+    fn accessible_databases(
+        &self,
+        conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+    ) -> GgsResult<Option<Vec<String>>> {
+        conn.query_strings(ACCESSIBLE_DATABASES_QUERY, &[])
+            .map(Some)
+    }
+
     fn find_objects(
         &self,
         conn: &mut dyn DriverConnection,
@@ -613,7 +634,8 @@ impl CatalogReader for SqlServerCatalog {
             })
             .map(|schema| {
                 let mut node = MetadataNode::new(
-                    format!("{SCHEMA_PREFIX}{schema}"),
+                    // Escaped like every child id: a `/` in the name must not read as a level.
+                    format!("{SCHEMA_PREFIX}{}", MetadataNode::escape_segment(&schema)),
                     schema.clone(),
                     MetadataNodeKind::Schema,
                 );
@@ -642,10 +664,10 @@ impl CatalogReader for SqlServerCatalog {
                 folder(node, SEQUENCES_SUFFIX, "Metadata_Sequences"),
                 folder(node, TRIGGERS_SUFFIX, "Metadata_Triggers"),
             ]),
-            MetadataNodeKind::Folder if node.id == USERS_FOLDER => {
+            MetadataNodeKind::Folder if is_root_folder(node, USERS_FOLDER) => {
                 self.principals(conn, dialect, node, MetadataNodeKind::User)
             }
-            MetadataNodeKind::Folder if node.id == ROLES_FOLDER => {
+            MetadataNodeKind::Folder if is_root_folder(node, ROLES_FOLDER) => {
                 self.principals(conn, dialect, node, MetadataNodeKind::Role)
             }
             MetadataNodeKind::Folder if node.id.ends_with(TABLES_SUFFIX) => {
@@ -867,6 +889,24 @@ mod tests {
             v(scale),
             v(dt),
         ]
+    }
+
+    #[test]
+    fn root_folders_are_found_under_their_database() {
+        let at = |id: &str| MetadataNode::folder(id, "Metadata_Users", None);
+        assert!(is_root_folder(&at(USERS_FOLDER), USERS_FOLDER));
+        assert!(is_root_folder(
+            &at("databases/sales/security:users"),
+            USERS_FOLDER
+        ));
+        assert!(!is_root_folder(
+            &at("databases/sales/xsecurity:users"),
+            USERS_FOLDER
+        ));
+        assert!(!is_root_folder(
+            &at("databases/sales/security:roles"),
+            USERS_FOLDER
+        ));
     }
 
     #[test]

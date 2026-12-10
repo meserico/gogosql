@@ -533,6 +533,7 @@ fn manual_commit_is_refused_without_transactions() {
         fail_connect: Default::default(),
         explains: Default::default(),
         per_connection: Default::default(),
+        lists_databases: Default::default(),
         id: "fake",
     });
     let s = open(&provider, false);
@@ -1767,4 +1768,190 @@ fn a_cancelled_search_stops_the_walk() {
         .unwrap_err()
         .is_cancelled()
     );
+}
+
+// ---- databases listed in the explorer --------------------------------------------------------
+
+/// A connection of a fake engine listing its server's databases, with `added` in the tree.
+fn listing(added: &[&str]) -> (Arc<FakeProvider>, Arc<Session>) {
+    let provider = FakeProvider::new();
+    provider.lists_databases.store(true, Ordering::SeqCst);
+    let mut d = descriptor(false);
+    let added: Vec<String> = added.iter().map(|a| a.to_string()).collect();
+    gogosql_abstractions::connection_options::set_explorer_databases(&mut d, &added);
+    let s = Arc::new(Session::new(provider.clone(), d));
+    s.open(&CancellationToken::none()).unwrap();
+    (provider, s)
+}
+
+#[test]
+fn the_explorer_lists_the_own_database_first_then_the_added_ones() {
+    let (provider, s) = listing(&["sales", "MAIN", "sales"]);
+    let roots = s.explorer_roots().unwrap();
+    let names: Vec<&str> = roots.iter().map(|n| n.name.as_str()).collect();
+    // The connection's own database is never listed twice, nor is a repeat.
+    assert_eq!(names, ["main", "sales"]);
+    assert!(roots[0].is_default_database());
+    assert!(!roots[1].is_default_database());
+    assert_eq!(roots[1].id, MetadataNode::database_id("sales"));
+    // The own database holds the catalogue's roots, under its node.
+    let own = s.children(&roots[0]).unwrap();
+    assert_eq!(own[0].id, "databases/main/schema:main");
+    assert_eq!(own[0].parent_id.as_deref(), Some("databases/main"));
+    assert!(own[0].database_name().is_none());
+    // Nothing was opened on another database yet.
+    assert_eq!(
+        *provider.server.connected_databases.lock(),
+        vec![String::new()]
+    );
+}
+
+#[test]
+fn an_added_database_is_read_through_a_session_of_its_own() {
+    let (provider, s) = listing(&["sales"]);
+    let roots = s.explorer_roots().unwrap();
+    let before = provider.server.log().len();
+    let schemas = s.children(&roots[1]).unwrap();
+    assert_eq!(schemas[0].id, "databases/sales/schema:main");
+    assert_eq!(schemas[0].database_name(), Some("sales"));
+    // A connection positioned on the database read it; the user's session ran nothing.
+    assert_eq!(
+        *provider.server.connected_databases.lock(),
+        vec![String::new(), "sales".to_string()]
+    );
+    assert_eq!(provider.server.log().len(), before);
+    // Everything below keeps the database, and its session.
+    let folders = s.children(&schemas[0]).unwrap();
+    assert!(folders.iter().all(|f| f.id.starts_with("databases/sales/")));
+    assert!(folders.iter().all(|f| f.database_name() == Some("sales")));
+    let owner = s.for_node(&folders[0]);
+    assert_ne!(owner.id(), s.id());
+    assert_eq!(owner.scope_database(), Some("sales"));
+    assert_eq!(owner.default_database(), Some("sales"));
+    assert!(owner.descriptor().display_name.ends_with("(sales)"));
+    assert!(!owner.lists_databases());
+    // The own database's nodes stay with the user's session.
+    assert_eq!(s.for_node(&roots[0]).id(), s.id());
+    assert_eq!(s.database_session("MAIN").unwrap().id(), s.id());
+}
+
+#[test]
+fn a_database_that_cannot_be_opened_fails_alone() {
+    let (_, s) = listing(&["gone", "sales"]);
+    let roots = s.explorer_roots().unwrap();
+    assert!(s.children(&roots[1]).is_err());
+    assert!(s.children(&roots[2]).is_ok());
+    assert!(s.children(&roots[0]).is_ok());
+}
+
+#[test]
+fn removing_a_database_releases_its_session_and_closing_retires_the_rest() {
+    let (provider, s) = listing(&["sales", "hr"]);
+    let roots = s.explorer_roots().unwrap();
+    s.children(&roots[1]).unwrap();
+    let hr = s.for_node(&roots[2]);
+    s.children(&roots[2]).unwrap();
+    assert_eq!(s.database_sessions().len(), 2);
+    s.set_explorer_databases(&["hr".to_string()]);
+    let names: Vec<String> = s
+        .explorer_roots()
+        .unwrap()
+        .into_iter()
+        .map(|n| n.name)
+        .collect();
+    assert_eq!(names, ["main", "hr"]);
+    // `hr` is still held (an editor on it), so it stays; `sales` was released.
+    assert_eq!(s.database_sessions().len(), 1);
+    s.close();
+    assert!(s.database_sessions().is_empty());
+    assert_eq!(hr.state(), SessionState::Disconnected);
+    // Retired: it never opens again on use.
+    let connects = provider.server.connects.load(Ordering::SeqCst);
+    assert!(hr.roots().is_err());
+    assert_eq!(provider.server.connects.load(Ordering::SeqCst), connects);
+}
+
+#[test]
+fn refreshing_an_added_database_drops_only_its_reads() {
+    let (provider, s) = listing(&["sales"]);
+    let roots = s.explorer_roots().unwrap();
+    let own = s.children(&roots[0]).unwrap();
+    let theirs = s.children(&roots[1]).unwrap();
+    s.children(&own[0]).unwrap();
+    s.children(&theirs[0]).unwrap();
+    let loads = provider.catalog.loads.load(Ordering::SeqCst);
+    s.invalidate(Some(&roots[1]));
+    s.children(&own[0]).unwrap();
+    assert_eq!(provider.catalog.loads.load(Ordering::SeqCst), loads);
+    s.children(&theirs[0]).unwrap();
+    assert!(provider.catalog.loads.load(Ordering::SeqCst) > loads);
+}
+
+#[test]
+fn a_server_search_covers_the_added_databases() {
+    let (_, s) = listing(&["sales"]);
+    let found = s.find_objects("pets", 10).unwrap().unwrap();
+    let paths: Vec<&str> = found.iter().map(|(_, path)| path[0].as_str()).collect();
+    assert_eq!(paths, ["databases/main", "databases/sales"]);
+    assert_eq!(found[1].0.database_name(), Some("sales"));
+}
+
+#[test]
+fn add_database_offers_only_what_is_not_listed() {
+    let (_, s) = listing(&["sales"]);
+    let offered = s
+        .addable_databases(&CancellationToken::none())
+        .unwrap()
+        .unwrap();
+    assert_eq!(offered, ["hr"]);
+    let (_, plain) = {
+        let provider = FakeProvider::new();
+        let s = Arc::new(Session::new(provider.clone(), descriptor(false)));
+        s.open(&CancellationToken::none()).unwrap();
+        (provider, s)
+    };
+    assert_eq!(
+        plain.addable_databases(&CancellationToken::none()).unwrap(),
+        None
+    );
+    assert!(!plain.lists_databases());
+    // Without the database level the explorer shows the catalogue's roots as before.
+    assert_eq!(plain.explorer_roots().unwrap()[0].id, "schema:main");
+}
+
+#[test]
+fn a_held_database_session_stays_closed_until_the_hold_goes() {
+    let (provider, s) = listing(&["sales"]);
+    let roots = s.explorer_roots().unwrap();
+    s.children(&roots[1]).unwrap();
+    let sales = s.for_node(&roots[1]);
+    assert_eq!(sales.state(), SessionState::Open);
+    let hold = s.hold_database_closed("sales").expect("a database session");
+    assert_eq!(hold.session().id(), sales.id());
+    assert_eq!(sales.state(), SessionState::Disconnected);
+    // A re-read while the drop is pending cannot open it again.
+    s.invalidate(Some(&roots[1]));
+    let connects = provider.server.connects.load(Ordering::SeqCst);
+    assert!(s.children(&roots[1]).is_err());
+    assert_eq!(provider.server.connects.load(Ordering::SeqCst), connects);
+    drop(hold);
+    assert!(s.children(&roots[1]).is_ok());
+    assert_eq!(
+        provider.server.connects.load(Ordering::SeqCst),
+        connects + 1
+    );
+    // Nothing to hold for the connection's own database.
+    assert!(s.hold_database_closed("main").is_none());
+}
+
+#[test]
+fn a_database_that_failed_to_open_is_tried_again() {
+    let (provider, s) = listing(&["sales"]);
+    let roots = s.explorer_roots().unwrap();
+    provider.fail_connect.store(true, Ordering::SeqCst);
+    let error = s.children(&roots[1]).unwrap_err();
+    assert!(error.to_string().contains("cannot connect"), "{error}");
+    provider.fail_connect.store(false, Ordering::SeqCst);
+    // Retry opens it now, rather than reporting a session that is not open.
+    assert!(s.children(&roots[1]).is_ok());
 }

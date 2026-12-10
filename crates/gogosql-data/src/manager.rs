@@ -117,17 +117,44 @@ impl ConnectionManager {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             removed
         };
+        let databases: Vec<uuid::Uuid> =
+            session.database_sessions().iter().map(|d| d.id()).collect();
         session.cancel_running();
         session.close();
         tracing::info!(session = %session_id, "closed session");
+        // The database sessions closed with it: whatever listens for them lets go too.
+        for id in databases {
+            self.publish(&ConnectionEvent::Closed(id));
+        }
         self.publish(&ConnectionEvent::Closed(session_id));
     }
 
+    /// The session with this id: an open connection, or one of the database sessions the
+    /// explorer made for one ([`Session::database_session`]).
     pub fn find(&self, session_id: uuid::Uuid) -> Option<Arc<Session>> {
+        let sessions = self.sessions.read();
+        sessions
+            .iter()
+            .find(|s| s.id() == session_id)
+            .cloned()
+            .or_else(|| {
+                sessions.iter().find_map(|s| {
+                    s.database_sessions()
+                        .into_iter()
+                        .find(|d| d.id() == session_id)
+                })
+            })
+    }
+
+    /// The open connection a session belongs to: itself, or the connection whose explorer made
+    /// the database session. Disconnecting acts on it.
+    pub fn connection_of(&self, session_id: uuid::Uuid) -> Option<Arc<Session>> {
         self.sessions
             .read()
             .iter()
-            .find(|s| s.id() == session_id)
+            .find(|s| {
+                s.id() == session_id || s.database_sessions().iter().any(|d| d.id() == session_id)
+            })
             .cloned()
     }
 

@@ -8,7 +8,6 @@ license.workspace = true
 gogosql-abstractions.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tracing.workspace = true
 semver = "1"
 sha2 = "0.10"
 # Checks the minisign signature of a release's SHA256SUMS against the key in installer/.

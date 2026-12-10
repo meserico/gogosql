@@ -1585,16 +1585,14 @@ impl QueryBuilderDocument {
                 } else {
                     column.name.clone()
                 };
-                painter.text(
-                    check.right_center() + vec2(6.0 * zoom, 0.0),
-                    Align2::LEFT_CENTER,
-                    name,
+                crate::widgets::paint_name_and_annotation(
+                    &painter,
+                    check.right() + 6.0 * zoom,
+                    row.right() - 6.0 * zoom,
+                    row.center().y,
+                    &name,
                     FontId::proportional(12.0 * zoom),
                     p.foreground,
-                );
-                painter.text(
-                    row.right_center() - vec2(6.0 * zoom, 0.0),
-                    Align2::RIGHT_CENTER,
                     &column.type_name,
                     FontId::monospace(10.0 * zoom),
                     p.muted,
@@ -1888,6 +1886,7 @@ impl Document for QueryBuilderDocument {
     fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
         Some(super::snapshot::DocumentSnapshot::QueryBuilder {
             connection_id: super::connection_id(&self.session),
+            database: super::database_of(&self.session),
         })
     }
 

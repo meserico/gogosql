@@ -161,8 +161,8 @@ const PROTECTED: &str =
 struct LocalGuard {
     home: Option<PathBuf>,
     protected: Vec<PathBuf>,
-    /// The temporary folder, allowed even where it lies inside a protected one (Windows keeps
-    /// it under `%LOCALAPPDATA%`).
+    /// The temporary folder, allowed even where it lies inside a protected one or under a
+    /// hidden folder rule of the home (Windows keeps it under `%LOCALAPPDATA%`).
     scratch: Option<PathBuf>,
     /// Windows and macOS volumes ignore letter case by default.
     fold_case: bool,
@@ -296,15 +296,20 @@ impl LocalGuard {
         if protected {
             return Err(PROTECTED.into());
         }
-        let hidden = self
-            .home
-            .as_deref()
-            .and_then(|h| within(&canonical, h, self.fold_case))
-            .is_some_and(|rest| {
-                rest.iter().any(
+        // The temporary folder is not the home's hidden configuration even where the home
+        // holds it (Windows keeps it under `%LOCALAPPDATA%`, and temporary folders are often
+        // named `.tmp…`): inside it only a hidden file itself is refused, as on systems whose
+        // temporary folder lies outside the home.
+        let hidden = in_scratch.is_none()
+            && self
+                .home
+                .as_deref()
+                .and_then(|h| within(&canonical, h, self.fold_case))
+                .is_some_and(|rest| {
+                    rest.iter().any(
                     |c| matches!(c, Component::Normal(n) if n.to_string_lossy().starts_with('.')),
                 )
-            });
+                });
         if hidden {
             return Err(HIDDEN.into());
         }

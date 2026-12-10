@@ -223,6 +223,97 @@ fn metadata_tree() {
     assert!(script.to_lowercase().contains("create table"), "{script}");
 }
 
+/// Databases added to the explorer: listed after the connection's own, read through a session
+/// positioned on each, while the user's session stays in its database; one that does not exist
+/// fails on its own.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn metadata_explorer_databases() {
+    let setup = session();
+    exec_raw(
+        &setup,
+        "IF DB_ID('it_other') IS NULL CREATE DATABASE it_other",
+    );
+    exec_raw(&setup, "DROP TABLE IF EXISTS it_other.dbo.only_there");
+    exec_raw(
+        &setup,
+        "CREATE TABLE it_other.dbo.only_there (id int PRIMARY KEY, name nvarchar(20))",
+    );
+    setup.close();
+    let mut params = parameters("it");
+    params.push((
+        gogosql_abstractions::connection_options::EXPLORER_DATABASES,
+        r#"["it_other","gogosql_no_such_db"]"#.to_string(),
+    ));
+    let s = open(provider(), &params);
+    let roots = s.explorer_roots().unwrap();
+    let names: Vec<&str> = roots
+        .iter()
+        .filter(|n| n.kind == MetadataNodeKind::Database)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(names, ["it", "it_other", "gogosql_no_such_db"]);
+    assert!(roots[0].is_default_database());
+    // "Add database…" offers the others the login can open, not the listed ones.
+    let addable = s
+        .addable_databases(&gogosql_abstractions::CancellationToken::none())
+        .unwrap()
+        .unwrap();
+    assert!(addable.iter().any(|d| d == "master"), "{addable:?}");
+    assert!(!addable.iter().any(|d| d == "it" || d == "it_other"));
+    // Walk the added database down to its table.
+    let schemas = s.children(&roots[1]).unwrap();
+    let dbo = schemas.iter().find(|n| n.name == "dbo").expect("dbo");
+    let tables = s
+        .children(dbo)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.display_name_key.as_deref() == Some("Metadata_Tables"))
+        .expect("tables folder");
+    let table = s
+        .children(&tables)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.name == "only_there")
+        .expect("only_there");
+    assert!(table.id.starts_with("databases/it_other/"), "{}", table.id);
+    assert_eq!(
+        table.reference_name(),
+        Some("[it_other].[dbo].[only_there]")
+    );
+    let def = s.table_definition(&table).unwrap().expect("definition");
+    assert_eq!(def.columns.len(), 2);
+    let script = s
+        .script(&table, gogosql_abstractions::ScriptKind::Create)
+        .unwrap()
+        .unwrap_or_default();
+    assert!(script.contains("only_there"), "{script}");
+    // The work on its nodes runs where they live; the user's session never moved.
+    let owner = s.for_node(&table);
+    assert_eq!(
+        rows(&owner, "SELECT DB_NAME()")[0][0].as_deref(),
+        Some("it_other")
+    );
+    assert_eq!(rows(&s, "SELECT DB_NAME()")[0][0].as_deref(), Some("it"));
+    rows(&owner, "SELECT id, name FROM dbo.only_there");
+    // A database that does not exist fails alone.
+    assert!(s.children(&roots[2]).is_err());
+    assert!(s.children(&roots[0]).is_ok());
+    // The server search reaches the added database.
+    let found = s
+        .find_objects("only_there", 20)
+        .unwrap()
+        .unwrap_or_default();
+    assert!(
+        found
+            .iter()
+            .any(|(n, path)| n.name == "only_there" && path[0] == "databases/it_other"),
+        "{found:?}"
+    );
+    s.close();
+    assert!(s.database_sessions().is_empty());
+}
+
 #[test]
 #[ignore = "needs SQL Server (scripts/integration-tests.py)"]
 fn data_editor_apply() {
@@ -237,17 +328,19 @@ fn data_editor_apply() {
 }
 
 /// A table whose trigger writes rows of its own (no `SET NOCOUNT ON`) is still editable: the
-/// trigger's counts do not read as a moved row.
+/// trigger's counts do not read as a moved row. Its objects are named `trg_edit*` only: the tests
+/// run in parallel on one database, and a table named like another test's trigger made that
+/// test's CREATE TRIGGER fail.
 #[test]
 #[ignore = "needs SQL Server (scripts/integration-tests.py)"]
 fn grid_edit_with_a_counting_trigger() {
     use gogosql_abstractions::{RowChange, RowChangeKind, Value};
     let s = session();
     exec_raw(&s, "DROP TABLE IF EXISTS dbo.trg_edit");
-    exec_raw(&s, "DROP TABLE IF EXISTS dbo.trg_audit");
+    exec_raw(&s, "DROP TABLE IF EXISTS dbo.trg_edit_log");
     exec_raw(
         &s,
-        "CREATE TABLE dbo.trg_audit (id int IDENTITY PRIMARY KEY, note nvarchar(50))",
+        "CREATE TABLE dbo.trg_edit_log (id int IDENTITY PRIMARY KEY, note nvarchar(50))",
     );
     exec_raw(
         &s,
@@ -257,7 +350,7 @@ fn grid_edit_with_a_counting_trigger() {
     exec_raw(
         &s,
         "CREATE TRIGGER dbo.trg_edit_audit ON dbo.trg_edit AFTER UPDATE AS \
-         BEGIN INSERT INTO dbo.trg_audit (note) VALUES (N'one'), (N'two'); END",
+         BEGIN INSERT INTO dbo.trg_edit_log (note) VALUES (N'one'), (N'two'); END",
     );
     let rs = result_set(&s, "SELECT id, name FROM dbo.trg_edit ORDER BY id");
     assert!(rs.identity.is_editable(), "{:?}", rs.identity);
@@ -272,7 +365,7 @@ fn grid_edit_with_a_counting_trigger() {
     let edited = rows(&s, "SELECT name FROM dbo.trg_edit WHERE id = 1");
     assert_eq!(edited[0][0].as_deref(), Some("edited"));
     assert_eq!(
-        rows(&s, "SELECT COUNT(*) FROM dbo.trg_audit")[0][0].as_deref(),
+        rows(&s, "SELECT COUNT(*) FROM dbo.trg_edit_log")[0][0].as_deref(),
         Some("2")
     );
 }

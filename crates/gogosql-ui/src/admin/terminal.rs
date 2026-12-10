@@ -18,9 +18,10 @@ pub fn open_command(cmd: NativeCommand) -> Option<AppCommand> {
     })
 }
 
-/// Starts the program in a new terminal window.
+/// Starts the program in a new terminal window. One body per system, so each ends in its own
+/// tail expression.
+#[cfg(target_os = "windows")]
 pub fn launch(cmd: &NativeCommand) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
     {
         // No `cmd /C start`: cmd.exe would reparse the line, so `&`, `|`, `^`, `<` or `>`
         // in a host or database name would run a second command. The client is started
@@ -32,9 +33,13 @@ pub fn launch(cmd: &NativeCommand) -> Result<(), String> {
         for (k, v) in &cmd.env {
             c.env(k, v);
         }
-        return c.spawn().map(super::reap).map_err(|e| e.to_string());
+        c.spawn().map(super::reap).map_err(|e| e.to_string())
     }
-    #[cfg(target_os = "macos")]
+}
+
+/// Starts the program in a new terminal window.
+#[cfg(target_os = "macos")]
+pub fn launch(cmd: &NativeCommand) -> Result<(), String> {
     {
         // Terminal.app does not pass our environment on: a throwaway script carries it.
         let dir = std::env::temp_dir();
@@ -73,7 +78,7 @@ pub fn launch(cmd: &NativeCommand) -> Result<(), String> {
             .arg("Terminal")
             .arg(&path)
             .status();
-        return match launched {
+        match launched {
             Ok(status) if status.success() => Ok(()),
             Ok(status) => {
                 let _ = std::fs::remove_file(&path);
@@ -83,9 +88,13 @@ pub fn launch(cmd: &NativeCommand) -> Result<(), String> {
                 let _ = std::fs::remove_file(&path);
                 Err(e.to_string())
             }
-        };
+        }
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+}
+
+/// Starts the program in a new terminal window.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub fn launch(cmd: &NativeCommand) -> Result<(), String> {
     {
         let candidates: [(&str, &[&str]); 8] = [
             ("x-terminal-emulator", &["-e"]),

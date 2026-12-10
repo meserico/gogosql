@@ -472,6 +472,7 @@ fn library_tools_follow_the_allow_list() {
                 row_count: None,
                 succeeded: true,
                 error: None,
+                database: None,
             })
             .unwrap();
     }

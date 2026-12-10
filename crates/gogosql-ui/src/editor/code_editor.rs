@@ -1601,13 +1601,13 @@ impl CodeEditor {
     }
 }
 
-/// What dropping an explorer object writes: its qualified name; a routine with its brackets.
+/// What dropping an explorer object writes: its qualified name (with its database, for an
+/// object of a database added to the tree); a routine with its brackets.
 pub fn drop_text(node: &gogosql_abstractions::MetadataNode) -> String {
     use gogosql_abstractions::MetadataNodeKind as K;
     let name = node
-        .qualified_name
-        .clone()
-        .unwrap_or_else(|| node.name.clone());
+        .reference_name()
+        .map_or_else(|| node.name.clone(), str::to_string);
     match node.kind {
         K::Function | K::Procedure => {
             let arguments = node

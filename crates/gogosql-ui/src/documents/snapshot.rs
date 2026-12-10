@@ -123,6 +123,10 @@ pub enum DocumentSnapshot {
         /// Char index of the caret.
         caret: usize,
         connection_id: Option<uuid::Uuid>,
+        /// The database of the server the document works on, when it was opened on one the
+        /// explorer added beside the connection's own (see `Session::database_session`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
         /// The editor's own "Maximum rows per result" (`None`: the preference).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         row_limit: Option<usize>,
@@ -134,6 +138,10 @@ pub enum DocumentSnapshot {
     #[serde(rename_all = "camelCase")]
     DataEditor {
         connection_id: uuid::Uuid,
+        /// The database of the server the document works on, when it was opened on one the
+        /// explorer added beside the connection's own (see `Session::database_session`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
         node: MetadataNode,
         filter: String,
         order: String,
@@ -145,31 +153,55 @@ pub enum DocumentSnapshot {
     #[serde(rename_all = "camelCase")]
     TableDesigner {
         connection_id: uuid::Uuid,
+        /// The database of the server the document works on, when it was opened on one the
+        /// explorer added beside the connection's own (see `Session::database_session`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
         node: Option<MetadataNode>,
         schema: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     ViewEditor {
         connection_id: uuid::Uuid,
+        /// The database of the server the document works on, when it was opened on one the
+        /// explorer added beside the connection's own (see `Session::database_session`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
         node: MetadataNode,
     },
     #[serde(rename_all = "camelCase")]
     RoutineEditor {
         connection_id: uuid::Uuid,
+        /// The database of the server the document works on, when it was opened on one the
+        /// explorer added beside the connection's own (see `Session::database_session`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
         node: MetadataNode,
     },
     #[serde(rename_all = "camelCase")]
     TriggerEditor {
         connection_id: uuid::Uuid,
+        /// The database of the server the document works on, when it was opened on one the
+        /// explorer added beside the connection's own (see `Session::database_session`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
         node: MetadataNode,
     },
     #[serde(rename_all = "camelCase")]
     QueryBuilder {
         connection_id: uuid::Uuid,
+        /// The database of the server the document works on, when it was opened on one the
+        /// explorer added beside the connection's own (see `Session::database_session`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     ErDiagram {
         connection_id: uuid::Uuid,
+        /// The database of the server the document works on, when it was opened on one the
+        /// explorer added beside the connection's own (see `Session::database_session`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
         schema: Option<String>,
         tables: Option<Vec<MetadataNode>>,
         /// Foreign-key hops of neighbours drawn around the picked tables.
@@ -179,11 +211,19 @@ pub enum DocumentSnapshot {
     #[serde(rename_all = "camelCase")]
     ActivityMonitor {
         connection_id: uuid::Uuid,
+        /// The database of the server the document works on, when it was opened on one the
+        /// explorer added beside the connection's own (see `Session::database_session`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
     },
     /// A routine debugger: it reopens in its parameter form with the values typed.
     #[serde(rename_all = "camelCase")]
     RoutineDebugger {
         connection_id: uuid::Uuid,
+        /// The database of the server the document works on, when it was opened on one the
+        /// explorer added beside the connection's own (see `Session::database_session`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
         node: MetadataNode,
         #[serde(default)]
         values: Vec<String>,
@@ -212,6 +252,10 @@ pub enum DocumentSnapshot {
     #[serde(rename_all = "camelCase")]
     QueryStore {
         connection_id: uuid::Uuid,
+        /// The database of the server the document works on, when it was opened on one the
+        /// explorer added beside the connection's own (see `Session::database_session`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        database: Option<String>,
         view: crate::documents::query_store::View,
         metric: crate::documents::query_store::Metric,
         hours: u32,
@@ -229,11 +273,30 @@ impl DocumentSnapshot {
             | Self::ViewEditor { connection_id, .. }
             | Self::RoutineEditor { connection_id, .. }
             | Self::TriggerEditor { connection_id, .. }
-            | Self::QueryBuilder { connection_id }
+            | Self::QueryBuilder { connection_id, .. }
             | Self::ErDiagram { connection_id, .. }
-            | Self::ActivityMonitor { connection_id }
+            | Self::ActivityMonitor { connection_id, .. }
             | Self::QueryStore { connection_id, .. }
             | Self::RoutineDebugger { connection_id, .. } => Some(*connection_id),
+            Self::Dashboard { .. } | Self::Monitor { .. } | Self::Welcome => None,
+        }
+    }
+
+    /// The database the document works on, when the explorer added it beside the connection's
+    /// own: a restore positions the document there again, never on the connection's database.
+    pub fn database(&self) -> Option<&str> {
+        match self {
+            Self::SqlEditor { database, .. }
+            | Self::DataEditor { database, .. }
+            | Self::TableDesigner { database, .. }
+            | Self::ViewEditor { database, .. }
+            | Self::RoutineEditor { database, .. }
+            | Self::TriggerEditor { database, .. }
+            | Self::QueryBuilder { database, .. }
+            | Self::ErDiagram { database, .. }
+            | Self::ActivityMonitor { database, .. }
+            | Self::QueryStore { database, .. }
+            | Self::RoutineDebugger { database, .. } => database.as_deref(),
             Self::Dashboard { .. } | Self::Monitor { .. } | Self::Welcome => None,
         }
     }
@@ -308,6 +371,7 @@ mod tests {
             saved_text: String::new(),
             caret: 0,
             connection_id: None,
+            database: None,
             row_limit: None,
             script: Some("orders".into()),
         };
@@ -343,6 +407,7 @@ mod tests {
             },
             DocumentSnapshot::QueryStore {
                 connection_id: uuid::Uuid::new_v4(),
+                database: None,
                 view: crate::documents::query_store::View::TopConsumers,
                 metric: crate::documents::query_store::Metric::Cpu,
                 hours: 48,

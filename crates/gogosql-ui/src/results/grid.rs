@@ -1550,16 +1550,52 @@ impl ResultGrid {
                                     String::new()
                                 };
                                 let label = format!("{pin}{state_icon}{}{arrow}", column.name);
-                                let r = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(label)
-                                                .family(crate::theme::semibold_family())
-                                                .size(12.5),
+                                // The name and the type share the line by one rule: the name
+                                // is cut short (or the type dropped) rather than drawn under it.
+                                let type_font = FontId::proportional(10.5);
+                                let (name_width, type_width) = ui.fonts_mut(|f| {
+                                    (
+                                        f.layout_no_wrap(
+                                            label.clone(),
+                                            FontId::new(12.5, crate::theme::semibold_family()),
+                                            p.foreground,
                                         )
-                                        .truncate()
-                                        .sense(Sense::click()),
+                                        .size()
+                                        .x,
+                                        f.layout_no_wrap(
+                                            type_labels[c].clone(),
+                                            type_font.clone(),
+                                            p.muted,
+                                        )
+                                        .size()
+                                        .x,
                                     )
+                                });
+                                let line = (rect.right() - 4.0) - ui.cursor().left();
+                                let (name_max, show_type) =
+                                    widgets::share_line(line, name_width, type_width);
+                                let name_rect = egui::Rect::from_min_size(
+                                    egui::pos2(ui.cursor().left(), rect.top()),
+                                    Vec2::new(name_max, rect.height()),
+                                );
+                                let r = ui
+                                    .scope_builder(
+                                        egui::UiBuilder::new()
+                                            .max_rect(name_rect)
+                                            .layout(Layout::left_to_right(Align::Center)),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(label)
+                                                        .family(crate::theme::semibold_family())
+                                                        .size(12.5),
+                                                )
+                                                .truncate()
+                                                .sense(Sense::click()),
+                                            )
+                                        },
+                                    )
+                                    .inner
                                     .on_hover_text(format!(
                                         "{}\n{}",
                                         column.name, column.engine_type_name
@@ -1612,16 +1648,12 @@ impl ResultGrid {
                                     }
                                     self.header_menu(ui, c, &mut tool_actions);
                                 });
-                                let type_rect = egui::Rect::from_min_max(
-                                    egui::pos2(rect.right() - 60.0, rect.top()),
-                                    rect.right_bottom() - Vec2::new(4.0, 0.0),
-                                );
-                                if rect.width() > 120.0 {
-                                    ui.painter_at(type_rect).text(
-                                        type_rect.right_center(),
+                                if show_type {
+                                    ui.painter().text(
+                                        egui::pos2(rect.right() - 4.0, rect.center().y),
                                         Align2::RIGHT_CENTER,
                                         type_labels[c].as_str(),
-                                        FontId::proportional(10.5),
+                                        type_font,
                                         p.muted,
                                     );
                                 }

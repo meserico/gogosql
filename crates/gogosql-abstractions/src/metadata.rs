@@ -26,6 +26,19 @@ pub enum MetadataNodeKind {
     Job,
 }
 
+/// On a node of an engine whose explorer lists several databases of one server: the database
+/// the node belongs to (set on the database nodes themselves too).
+pub const DATABASE_ATTRIBUTE: &str = "database";
+/// On a database node: present on the database the connection itself opens, which is always
+/// listed first and cannot be removed from the tree.
+pub const DEFAULT_DATABASE_ATTRIBUTE: &str = "defaultDatabase";
+/// On a node of a database other than the connection's own: its name qualified with the
+/// database, which reaches it from a session positioned anywhere on the server (dropped into an
+/// editor, copied).
+pub const FULL_NAME_ATTRIBUTE: &str = "fullName";
+/// The parent segment of database node ids.
+const DATABASES_SEGMENT: &str = "databases";
+
 /// One node of the catalogue tree. Immutable: a refresh rebuilds nodes rather than mutating them.
 ///
 /// Node ids are hierarchical and `/`-separated; invalidating a node drops every id that starts
@@ -55,6 +68,18 @@ impl MetadataNode {
         let mut id = String::with_capacity(parent_id.len() + segment.len() + 1);
         id.push_str(parent_id);
         id.push('/');
+        Self::push_escaped(&mut id, segment);
+        id
+    }
+
+    /// `segment` as it is written inside an id (see [`MetadataNode::child_id`]).
+    pub fn escape_segment(segment: &str) -> String {
+        let mut out = String::with_capacity(segment.len());
+        Self::push_escaped(&mut out, segment);
+        out
+    }
+
+    fn push_escaped(id: &mut String, segment: &str) {
         for c in segment.chars() {
             match c {
                 '%' => id.push_str("%25"),
@@ -62,7 +87,48 @@ impl MetadataNode {
                 c => id.push(c),
             }
         }
-        id
+    }
+
+    /// The id of the node of database `name` in an explorer that lists several databases;
+    /// every node of that database has an id below it.
+    pub fn database_id(name: &str) -> String {
+        Self::child_id(DATABASES_SEGMENT, name)
+    }
+
+    /// The node of database `name` (`quoted`: its name as the engine quotes it), with the
+    /// database attributes set; `is_default` for the database the connection opens.
+    pub fn database(name: &str, quoted: String, is_default: bool) -> Self {
+        let mut node = Self::new(Self::database_id(name), name, MetadataNodeKind::Database);
+        node.qualified_name = Some(quoted);
+        node.has_children = true;
+        node.attributes
+            .insert(DATABASE_ATTRIBUTE.to_string(), name.to_string());
+        if is_default {
+            node.attributes
+                .insert(DEFAULT_DATABASE_ATTRIBUTE.to_string(), "true".to_string());
+        }
+        node
+    }
+
+    /// The database the node belongs to, where the explorer lists several.
+    pub fn database_name(&self) -> Option<&str> {
+        self.attributes.get(DATABASE_ATTRIBUTE).map(String::as_str)
+    }
+
+    /// Whether this is the node of the database the connection itself opens.
+    pub fn is_default_database(&self) -> bool {
+        self.kind == MetadataNodeKind::Database
+            && self.attributes.contains_key(DEFAULT_DATABASE_ATTRIBUTE)
+    }
+
+    /// The name to write the object by where any database of the server may be the current one
+    /// (dropped into an editor, copied): qualified with its database when it belongs to one
+    /// other than the connection's own, else [`MetadataNode::qualified_name`].
+    pub fn reference_name(&self) -> Option<&str> {
+        self.attributes
+            .get(FULL_NAME_ATTRIBUTE)
+            .map(String::as_str)
+            .or(self.qualified_name.as_deref())
     }
 
     pub fn new(id: impl Into<String>, name: impl Into<String>, kind: MetadataNodeKind) -> Self {
@@ -192,5 +258,27 @@ mod tests {
         assert!(!a.starts_with(&format!("{}/", MetadataNode::child_id("db/s", "a"))));
         // A name that looks escaped stays distinct from the escaped one.
         assert_ne!(MetadataNode::child_id("db/s", "a%2Fb"), a);
+    }
+}
+
+#[cfg(test)]
+mod database_tests {
+    use super::*;
+
+    #[test]
+    fn database_nodes_carry_their_database_and_reference_names_name_it() {
+        let own = MetadataNode::database("a/b", "[a/b]".into(), true);
+        assert_eq!(own.id, "databases/a%2Fb");
+        assert_eq!(own.database_name(), Some("a/b"));
+        assert!(own.is_default_database());
+        assert!(!MetadataNode::database("x", "[x]".into(), false).is_default_database());
+        let mut table = MetadataNode::new("t", "t", MetadataNodeKind::Table);
+        table.qualified_name = Some("[dbo].[t]".into());
+        assert_eq!(table.reference_name(), Some("[dbo].[t]"));
+        table
+            .attributes
+            .insert(FULL_NAME_ATTRIBUTE.into(), "[sales].[dbo].[t]".into());
+        assert_eq!(table.reference_name(), Some("[sales].[dbo].[t]"));
+        assert_eq!(MetadataNode::escape_segment("a/b%"), "a%2Fb%25");
     }
 }

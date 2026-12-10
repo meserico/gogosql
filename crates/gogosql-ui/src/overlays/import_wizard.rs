@@ -741,10 +741,12 @@ impl ImportModel {
     pub fn describe(
         &self,
         connection: &gogosql_abstractions::ConnectionDescriptor,
+        database: Option<String>,
         row_count: u64,
     ) -> Option<ImportHistoryEntry> {
         let format_id = self.format_id.clone()?;
         Some(ImportHistoryEntry {
+            database,
             imported_at: Some(chrono::Utc::now()),
             connection_id: connection.id,
             connection_name: connection.display_name.clone(),
@@ -1425,10 +1427,11 @@ impl ImportWizard {
         };
         state.notify(notification);
         if let Some(session) = &self.session {
-            if let Some(entry) = self
-                .model
-                .describe(session.descriptor(), result.inserted_rows)
-            {
+            if let Some(entry) = self.model.describe(
+                session.descriptor(),
+                crate::documents::database_of(session),
+                result.inserted_rows,
+            ) {
                 super::transfer_history::remember(
                     state,
                     super::transfer_history::Remembered::Import(entry),
@@ -1503,7 +1506,11 @@ impl ImportWizard {
     /// a frame. A failure is reported by the task service, success by a notification.
     fn save_definition(&self, state: &AppState, path: &std::path::Path) {
         let Some(session) = &self.session else { return };
-        let Some(entry) = self.model.describe(session.descriptor(), 0) else {
+        let Some(entry) = self.model.describe(
+            session.descriptor(),
+            crate::documents::database_of(session),
+            0,
+        ) else {
             return;
         };
         let path = path.to_path_buf();
@@ -2753,7 +2760,9 @@ mod tests {
         m.rejected_file = "/tmp/rejected.csv".into();
         m.relax = vec![gogosql_data::admin::RelaxKind::Triggers];
         m.create_statement = Some("CREATE TABLE people (n TEXT)".into());
-        let entry = m.describe(&descriptor, 0).expect("a format is chosen");
+        let entry = m
+            .describe(&descriptor, None, 0)
+            .expect("a format is chosen");
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("x.ggsimport");
         import_definition::write(&path, &entry).expect("written");

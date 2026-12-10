@@ -43,6 +43,26 @@ pub trait DatabaseProvider: Send + Sync {
         false
     }
 
+    /// The database a connection of `descriptor` opens, on engines whose object explorer lists
+    /// several databases of one server under the connection (SQL Server): the tree then shows
+    /// this one first, then those added with "Add database…" (see
+    /// [`crate::Session::explorer_roots`]). `None`, the default, keeps the tree as the catalogue
+    /// reader's roots.
+    fn default_database(&self, _descriptor: &ConnectionDescriptor) -> Option<String> {
+        None
+    }
+
+    /// `descriptor` changed to open database `name` of the same server, for the session the
+    /// explorer reads and works on that database through, so the user's own session never
+    /// switches database. `None` where the engine does not list databases (the default).
+    fn database_descriptor(
+        &self,
+        _descriptor: &ConnectionDescriptor,
+        _name: &str,
+    ) -> Option<ConnectionDescriptor> {
+        None
+    }
+
     /// Whether running `sql` may change what [`DatabaseProvider::dialect_for_connection`]
     /// read from the connection (MySQL: `SET sql_mode`, `SET time_zone`). After such a statement
     /// the session asks for the connection's dialect again before the next one runs; changes the
@@ -165,6 +185,15 @@ pub trait CatalogReader: Send + Sync {
         _dialect: &dyn Dialect,
     ) -> GgsResult<Vec<String>> {
         Ok(Vec::new())
+    }
+    /// The databases of the server the login can open, sorted by name, for "Add database…";
+    /// `None` where the engine does not list databases in the explorer (the default).
+    fn accessible_databases(
+        &self,
+        _conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+    ) -> GgsResult<Option<Vec<String>>> {
+        Ok(None)
     }
     /// Finds tables, views and routines whose name contains `text` (case ignored) anywhere on the
     /// server, at most `limit` of them, so the explorer can reveal objects it never loaded.

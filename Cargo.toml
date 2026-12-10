@@ -65,6 +65,12 @@ tempfile = "3"
 [profile.dev.package."*"]
 opt-level = 2
 
+# The plugin host is built at the same level as `wasmi`: on Windows (MSVC) the interpreter,
+# optimized, crashed with an access violation when the host code that instantiates it was not
+# (debug builds and tests only; release builds optimize everything alike).
+[profile.dev.package.gogosql-plugins]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 4

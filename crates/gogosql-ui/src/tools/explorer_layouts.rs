@@ -392,31 +392,23 @@ fn connection_row(
         {
             color = theme::rgb([r, g, b]);
         }
-        painter.text(
-            egui::pos2(x, y),
-            egui::Align2::LEFT_CENTER,
+        let (note, note_color) = if tool.pending_select == Some(id) && !open {
+            (t("Explorer_Connecting"), p.muted)
+        } else {
+            (t(entry.descriptor.environment.key()), env)
+        };
+        crate::widgets::paint_name_and_annotation(
+            painter,
+            x,
+            rect.right() - 12.0,
+            y,
             &name,
             egui::FontId::new(13.0, theme::semibold_family()),
             color,
+            note,
+            egui::FontId::proportional(11.0),
+            note_color,
         );
-        let right = rect.right() - 12.0;
-        if tool.pending_select == Some(id) && !open {
-            painter.text(
-                egui::pos2(right, y),
-                egui::Align2::RIGHT_CENTER,
-                t("Explorer_Connecting"),
-                egui::FontId::proportional(11.0),
-                p.muted,
-            );
-        } else {
-            painter.text(
-                egui::pos2(right, y),
-                egui::Align2::RIGHT_CENTER,
-                t(entry.descriptor.environment.key()),
-                egui::FontId::proportional(11.0),
-                env,
-            );
-        }
     }
     if response.clicked() {
         match &entry.session {
@@ -1036,7 +1028,7 @@ impl LayoutStrategy for Columns {
         let mut retry: Option<String> = None;
         let tree = current.as_ref().map(|s| {
             let tree = trees.entry(s.id()).or_default();
-            ExplorerTool::poll(tree);
+            ExplorerTool::poll(tree, state);
             if tree.roots.is_none() && !tree.loading.contains_key(ROOT) {
                 ExplorerTool::load(tree, state, s, None);
             }
@@ -1240,14 +1232,15 @@ impl LayoutStrategy for Columns {
                                     clicked = Some((level, node.clone()));
                                 }
                                 if r.double_clicked()
-                                    && let Some(command) = open_command(session, node)
+                                    && let Some(command) =
+                                        open_command(&session.for_node(node), node)
                                 {
                                     actions.push(NodeAction::Command(command));
                                 }
                                 r.context_menu(|ui| {
                                     context_menu(
                                         ui,
-                                        session,
+                                        &session.for_node(node),
                                         node,
                                         &mut actions,
                                         view.favorites.contains(&node.id),
@@ -1284,7 +1277,7 @@ impl LayoutStrategy for Columns {
                 tree.selected = Some(node.id.clone());
                 if node.kind != MetadataNodeKind::Folder {
                     actions.push(NodeAction::Command(AppCommand::ShowProperties {
-                        session: s.clone(),
+                        session: s.for_node(&node),
                         node,
                     }));
                 }

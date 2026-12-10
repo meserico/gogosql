@@ -851,6 +851,22 @@ impl SqlEditorDocument {
                         {
                             chosen = Some(s.clone());
                         }
+                        // The databases of the connection the explorer opened (an editor
+                        // positioned on one of them runs there).
+                        for d in s.database_sessions() {
+                            if ui
+                                .selectable_label(
+                                    current == Some(d.id()),
+                                    format!(
+                                        "    {}",
+                                        crate::workspace::connection_name(d.descriptor())
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                chosen = Some(d);
+                            }
+                        }
                     }
                     if sessions.is_empty() {
                         ui.label(RichText::new(t("Connection_None")).color(p.muted));
@@ -1031,6 +1047,7 @@ fn record(state: &mut AppState, session: &Arc<Session>, result: &StatementResult
         rows,
         succeeded: !result.is_error(),
         error: error.clone(),
+        database: super::database_of(session),
     });
     state.history_version += 1;
     if let StatementResult::Messages { messages, .. } = result {
@@ -1188,6 +1205,7 @@ impl Document for SqlEditorDocument {
             saved_text: self.saved_text.clone(),
             caret: self.editor.selection().1,
             connection_id: self.session.as_ref().map(|s| super::connection_id(s)),
+            database: self.session.as_deref().and_then(super::database_of),
             row_limit: self.row_limit,
             script,
         })

@@ -52,6 +52,11 @@ struct Tree {
     counts_loading: HashMap<String, Pending<HashMap<String, String>>>,
     /// Bumped whenever `expanded` changes.
     expanded_rev: u64,
+    /// The connection's own database node was opened when the first level arrived (once: a
+    /// refresh keeps whatever the user closed since).
+    default_opened: bool,
+    /// The connection's favourites were checked against the database level once.
+    favorites_moved: bool,
     /// The rows the tree shows, in order, for what they were computed from: rebuilt only when
     /// the catalogue, the open levels, the filter or the display switches change, so a frame
     /// draws only the rows in view (a schema of thousands of tables costs a few rows).
@@ -364,6 +369,10 @@ impl ViewOptions {
 
 /// Schemas and databases the engine keeps for itself.
 fn is_system(node: &MetadataNode) -> bool {
+    // A database listed under the connection (its own, or one the user added) always shows.
+    if node.kind == MetadataNodeKind::Database && node.database_name().is_some() {
+        return false;
+    }
     if !matches!(
         node.kind,
         MetadataNodeKind::Schema | MetadataNodeKind::Database
@@ -496,7 +505,48 @@ enum NodeAction {
     DropTables {
         response: egui::Response,
         schema: String,
+        /// The session of the node dropped on (its database's, for an added database).
+        session: Arc<Session>,
     },
+}
+
+/// Favourites saved before the explorer listed the server's databases (ids without the database
+/// level) are the connection's own database's objects: they move under its node. `true` when
+/// one moved.
+fn move_favorites_under(prefs: &mut ExplorerPrefs, conn_key: &str, own_database_id: &str) -> bool {
+    let Some(list) = prefs.favorites.get_mut(conn_key) else {
+        return false;
+    };
+    let databases = MetadataNode::database_id("");
+    let mut moved = false;
+    for id in list.iter_mut() {
+        // The server's jobs stay beside the databases.
+        if !id.starts_with(databases.as_str())
+            && !id.starts_with(gogosql_data::jobs::JOBS_FOLDER_ID)
+        {
+            *id = format!("{own_database_id}/{id}");
+            moved = true;
+        }
+    }
+    moved
+}
+
+/// The tables whose row counts a row asks for: one schema of one database.
+struct CountScope {
+    /// The key the counts are kept under ([`count_scope_key`]).
+    key: String,
+    schema: Option<String>,
+    database: Option<String>,
+}
+
+/// The key a table's row count is kept under: its schema, within its database where the node
+/// lies in a database added to the tree (schemas of two databases share names: `dbo`).
+fn count_scope_key(node: &MetadataNode) -> String {
+    let schema = node.schema_name.as_deref().unwrap_or_default();
+    match node.database_name() {
+        Some(database) => format!("{database}\u{1f}{schema}"),
+        None => schema.to_string(),
+    }
 }
 
 impl ExplorerTool {
@@ -515,6 +565,18 @@ impl ExplorerTool {
         }
         if let Some(tree) = self.trees.get_mut(&session_id) {
             tree.reset();
+        }
+    }
+
+    /// Reads a session's first level again (the databases listed under it changed); what was
+    /// read below stays, so the databases still listed come back as they were.
+    pub fn reload_roots(&mut self, session_id: uuid::Uuid) {
+        if let Some(tree) = self.trees.get_mut(&session_id) {
+            if let Some(pending) = tree.loading.remove(ROOT) {
+                pending.cancel();
+            }
+            tree.roots = None;
+            tree.version += 1;
         }
     }
 
@@ -547,13 +609,16 @@ impl ExplorerTool {
             .args(&[&name]);
         let pending = state.spawn(descriptor, move |_, _| match &target {
             Some(node) => worker.children(node),
-            None => worker.roots(),
+            None => worker.explorer_roots(),
         });
         tree.errors.remove(&key);
         tree.loading.insert(key, pending);
     }
 
-    fn poll(tree: &mut Tree) {
+    /// Takes in the levels read. A level that failed shows the server's own error with its
+    /// code (a database added to the tree that no longer exists, or that the login may no
+    /// longer open, says so), as the reporter translates it.
+    fn poll(tree: &mut Tree, state: &AppState) {
         let finished: Vec<String> = tree
             .loading
             .iter()
@@ -567,6 +632,13 @@ impl ExplorerTool {
             match pending.poll() {
                 Some(Ok(nodes)) => {
                     if key == ROOT {
+                        // The database the connection opens is shown open from the start.
+                        if !std::mem::replace(&mut tree.default_opened, true) {
+                            for node in nodes.iter().filter(|n| n.is_default_database()) {
+                                tree.expanded.insert(node.id.clone());
+                            }
+                            tree.expanded_rev += 1;
+                        }
                         tree.roots = Some(nodes);
                     } else {
                         tree.children.insert(key, nodes);
@@ -575,8 +647,14 @@ impl ExplorerTool {
                 }
                 Some(Err(error)) => {
                     if !error.is_cancelled() {
-                        tree.errors
-                            .insert(key.clone(), t("Error_MetadataLoadFailed").to_string());
+                        tree.errors.insert(
+                            key.clone(),
+                            crate::overlays::error_message(
+                                state,
+                                &error,
+                                "Error_MetadataLoadFailed",
+                            ),
+                        );
                     }
                     if key == ROOT {
                         tree.roots.get_or_insert_with(Vec::new);
@@ -952,11 +1030,21 @@ impl ExplorerTool {
                             .show(ui, |ui| {
                                 for (node, path) in nodes {
                                     let caption = match &node.schema_name {
-                                        Some(schema) if !schema.is_empty() => format!(
-                                            "{}  {schema}.{}",
-                                            kind_icon(node.kind),
-                                            node.name
-                                        ),
+                                        // A hit in a database added to the tree names it.
+                                        Some(schema) if !schema.is_empty() => {
+                                            match node.database_name() {
+                                                Some(database) => format!(
+                                                    "{}  {database}.{schema}.{}",
+                                                    kind_icon(node.kind),
+                                                    node.name
+                                                ),
+                                                None => format!(
+                                                    "{}  {schema}.{}",
+                                                    kind_icon(node.kind),
+                                                    node.name
+                                                ),
+                                            }
+                                        }
                                         _ => format!("{}  {}", kind_icon(node.kind), node.name),
                                     };
                                     let selected =
@@ -982,7 +1070,7 @@ impl ExplorerTool {
             self.found = None;
         }
         if let Some(node) = open_found
-            && let Some(command) = open_command(session, &node)
+            && let Some(command) = open_command(&session.for_node(&node), &node)
         {
             state.send(command);
         }
@@ -1001,7 +1089,17 @@ impl ExplorerTool {
         let p = Palette::of(ui.ctx());
         self.filter_lowercase();
         let tree = self.trees.entry(session.id()).or_default();
-        Self::poll(tree);
+        Self::poll(tree, state);
+        if !tree.favorites_moved
+            && let (Some(roots), Some(prefs)) = (&tree.roots, self.prefs.as_mut())
+        {
+            tree.favorites_moved = true;
+            if let Some(own) = roots.iter().find(|n| n.is_default_database())
+                && move_favorites_under(prefs, &session.descriptor().id.to_string(), &own.id)
+            {
+                prefs.save(state);
+            }
+        }
         if tree.roots.is_none() && !tree.loading.contains_key(ROOT) {
             Self::load(tree, state, session, None);
         }
@@ -1078,7 +1176,7 @@ impl ExplorerTool {
         }
         let mut actions: Vec<NodeAction> = Vec::new();
         let mut to_load: Vec<MetadataNode> = Vec::new();
-        let mut to_count: Vec<Option<String>> = Vec::new();
+        let mut to_count: Vec<CountScope> = Vec::new();
         let mut shown_total = 0;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -1140,11 +1238,23 @@ impl ExplorerTool {
         for node in to_load {
             Self::load(tree, state, session, Some(&node));
         }
-        for schema in to_count {
-            let key = schema.clone().unwrap_or_default();
+        for CountScope {
+            key,
+            schema,
+            database,
+        } in to_count
+        {
             if tree.counts.contains_key(&key) || tree.counts_loading.contains_key(&key) {
                 continue;
             }
+            // Counted on the session of the tables' database.
+            let Some(session) = (match &database {
+                Some(database) => session.database_session(database),
+                None => Some(session.clone()),
+            }) else {
+                tree.counts.insert(key, HashMap::new());
+                continue;
+            };
             let admin = session.provider().admin();
             let Some(sql) = admin.table_counts_query(session.dialect().as_ref(), schema.as_deref())
             else {
@@ -1202,14 +1312,18 @@ impl ExplorerTool {
                 NodeAction::Command(command) => state.send(command),
                 NodeAction::CopyName(name) => ui.ctx().copy_text(name),
                 NodeAction::ClearMulti => tree.multi.clear(),
-                NodeAction::DropTables { response, schema } => {
+                NodeAction::DropTables {
+                    response,
+                    schema,
+                    session,
+                } => {
                     crate::admin::transfer::table_drop_target(
                         ui,
                         &response,
                         state,
                         crate::admin::transfer::DropTarget {
                             descriptor: session.descriptor(),
-                            session: Some(session),
+                            session: Some(&session),
                             schema: Some(schema),
                         },
                     );
@@ -1404,12 +1518,8 @@ fn flatten(
                 && !self_matches
                 && node.has_children
                 && tree.children.contains_key(&node.id));
-        let count_key = (view.show_counts && node.kind == MetadataNodeKind::Table).then(|| {
-            (
-                node.schema_name.clone().unwrap_or_default(),
-                node.name.to_lowercase(),
-            )
-        });
+        let count_key = (view.show_counts && node.kind == MetadataNodeKind::Table)
+            .then(|| (count_scope_key(node), node.name.to_lowercase()));
         out.push(FlatRow::Node {
             node: Box::new(node.clone()),
             depth,
@@ -1476,7 +1586,7 @@ fn draw_rows(
     tree: &mut Tree,
     session: &Arc<Session>,
     rows: &[FlatRow],
-    (actions, to_count): (&mut Vec<NodeAction>, &mut Vec<Option<String>>),
+    (actions, to_count): (&mut Vec<NodeAction>, &mut Vec<CountScope>),
     view: &ViewOptions,
     reading: bool,
 ) {
@@ -1636,7 +1746,7 @@ fn row_ui(
     row: &RowDraw<'_>,
     actions: &mut Vec<NodeAction>,
     view: &ViewOptions,
-    to_count: &mut Vec<Option<String>>,
+    to_count: &mut Vec<CountScope>,
 ) {
     let RowDraw {
         node,
@@ -1646,6 +1756,15 @@ fn row_ui(
         galley,
         count_key,
     } = *row;
+    // Everything started from a node of an added database goes to that database's session.
+    let owner;
+    let session = match node.database_name() {
+        Some(_) => {
+            owner = session.for_node(node);
+            &owner
+        }
+        None => session,
+    };
     let p = Palette::of(ui.ctx());
     let selected = tree.selected.as_deref() == Some(node.id.as_str())
         || tree.multi.iter().any(|m| m.id == node.id);
@@ -1711,15 +1830,6 @@ fn row_ui(
             galley,
             p.foreground,
         );
-        if let Some(annotation) = &node.annotation {
-            ui.painter().text(
-                egui::pos2(x + w + 8.0, y),
-                egui::Align2::LEFT_CENTER,
-                annotation,
-                egui::FontId::proportional(11.5),
-                p.muted,
-            );
-        }
         let mut right = rect.right() - 14.0;
         if view.favorites.contains(&node.id) {
             ui.painter().text(
@@ -1735,16 +1845,37 @@ fn row_ui(
             match tree.counts.get(schema) {
                 Some(map) => {
                     if let Some(text) = map.get(name) {
-                        ui.painter().text(
+                        let drawn = ui.painter().text(
                             egui::pos2(right, y),
                             egui::Align2::RIGHT_CENTER,
                             text,
                             egui::FontId::proportional(11.0),
                             p.muted,
                         );
+                        right = drawn.left() - crate::widgets::ANNOTATION_GAP;
                     }
                 }
-                None => to_count.push(node.schema_name.clone()),
+                None => to_count.push(CountScope {
+                    key: schema.clone(),
+                    schema: node.schema_name.clone(),
+                    database: node.database_name().map(str::to_string),
+                }),
+            }
+        }
+        // The annotation (a column's type) is cut short before whatever stands at the right
+        // (the favourite pin, the row count), never drawn under it.
+        if let Some(annotation) = &node.annotation {
+            let left = x + w + crate::widgets::ANNOTATION_GAP;
+            if right - left > 8.0 {
+                let galley = crate::widgets::elided(
+                    ui.painter(),
+                    annotation,
+                    egui::FontId::proportional(11.5),
+                    p.muted,
+                    right - left,
+                );
+                ui.painter()
+                    .galley(egui::pos2(left, y - galley.size().y / 2.0), galley, p.muted);
             }
         }
         if tree.loading.contains_key(&node.id) {
@@ -1770,7 +1901,9 @@ fn row_ui(
         } else if tree.multi.iter().any(|m| m.id == node.id) {
             tree.multi
                 .iter()
-                .filter(|m| m.kind == MetadataNodeKind::Table)
+                .filter(|m| {
+                    m.kind == MetadataNodeKind::Table && m.database_name() == node.database_name()
+                })
                 .cloned()
                 .collect()
         } else {
@@ -1787,6 +1920,7 @@ fn row_ui(
         actions.push(NodeAction::DropTables {
             response: response.clone(),
             schema: node.name.clone(),
+            session: session.clone(),
         });
     }
     // A file dragged from the desktop onto a table or schema opens the import wizard for it.
@@ -1868,8 +2002,16 @@ fn row_ui(
     response.context_menu(|ui| {
         tree.selected = Some(node.id.clone());
         if tree.multi.len() > 1 && tree.multi.iter().any(|m| m.id == node.id) {
+            // Only the selected objects of this node's database: the actions run on its
+            // session, and must never reach a same-named object of another database.
+            let same_database: Vec<MetadataNode> = tree
+                .multi
+                .iter()
+                .filter(|m| m.database_name() == node.database_name())
+                .cloned()
+                .collect();
             let mut out = Vec::new();
-            crate::admin::explorer_menu::bulk_menu(ui, session, &tree.multi, &mut out);
+            crate::admin::explorer_menu::bulk_menu(ui, session, &same_database, &mut out);
             if !out.is_empty() {
                 actions.extend(out.into_iter().map(NodeAction::Command));
                 actions.push(NodeAction::ClearMulti);
@@ -2144,6 +2286,25 @@ fn context_menu(
             {
                 actions.push(cmd(command));
             }
+            // An added database leaves the tree (only the tree: the server is not touched);
+            // the connection's own database cannot.
+            if node.kind == MetadataNodeKind::Database
+                && !node.is_default_database()
+                && let Some(database) = node.database_name()
+                && ui
+                    .button(format!(
+                        "{}  {}",
+                        icons::CLOSE,
+                        t("Explorer_RemoveDatabase")
+                    ))
+                    .clicked()
+            {
+                actions.push(cmd(AppCommand::RemoveExplorerDatabase {
+                    connection: session.descriptor().id,
+                    database: database.to_string(),
+                }));
+                ui.close();
+            }
             ui.separator();
             let mut out = Vec::new();
             crate::admin::explorer_menu::container_menu(ui, session, node, &mut out);
@@ -2173,9 +2334,8 @@ fn context_menu(
             .clicked()
     {
         actions.push(NodeAction::CopyName(
-            node.qualified_name
-                .clone()
-                .unwrap_or_else(|| node.name.clone()),
+            node.reference_name()
+                .map_or_else(|| node.name.clone(), str::to_string),
         ));
         ui.close();
     }

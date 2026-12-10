@@ -62,6 +62,8 @@ pub struct FakeServer {
     pub abandoned: AtomicBool,
     pub cancelled: AtomicUsize,
     pub connects: AtomicUsize,
+    /// The `Database` parameter of every connect, in order (empty when it has none).
+    pub connected_databases: Mutex<Vec<String>>,
     pub last_options: Mutex<Option<CommandOptions>>,
     pub handler: Mutex<Arc<Handler>>,
     /// Streaming yields one result set and a message, then fails.
@@ -88,6 +90,7 @@ impl FakeServer {
             abandoned: AtomicBool::new(false),
             cancelled: AtomicUsize::new(0),
             connects: AtomicUsize::new(0),
+            connected_databases: Mutex::new(Vec::new()),
             last_options: Mutex::new(None),
             handler: Mutex::new(Arc::new(default_handler)),
             partial_then_fail: AtomicBool::new(false),
@@ -272,6 +275,13 @@ impl CatalogReader for FakeCatalog {
                 .collect(),
         ))
     }
+    fn accessible_databases(
+        &self,
+        _conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+    ) -> GgsResult<Option<Vec<String>>> {
+        Ok(Some(vec!["hr".into(), "main".into(), "sales".into()]))
+    }
     fn roots(
         &self,
         _conn: &mut dyn DriverConnection,
@@ -408,6 +418,9 @@ pub struct FakeProvider {
     pub explains: AtomicBool,
     /// Its database lives in one connection only (an in-memory database).
     pub per_connection: AtomicBool,
+    /// Lists the server's databases in the explorer, as SQL Server does: the connection opens its
+    /// `Database` parameter (`main` by default).
+    pub lists_databases: AtomicBool,
     /// The provider id it answers: `fake`, or a real engine's id so engine-specific paths (the
     /// MCP wrappers) run over the fake driver.
     pub id: &'static str,
@@ -443,6 +456,7 @@ impl FakeProvider {
             fail_connect: AtomicBool::new(false),
             explains: AtomicBool::new(false),
             per_connection: AtomicBool::new(false),
+            lists_databases: AtomicBool::new(false),
             id: "fake",
         })
     }
@@ -457,6 +471,7 @@ impl FakeProvider {
             fail_connect: AtomicBool::new(false),
             explains: AtomicBool::new(false),
             per_connection: AtomicBool::new(false),
+            lists_databases: AtomicBool::new(false),
             id,
         })
     }
@@ -493,16 +508,37 @@ impl DatabaseProvider for FakeProvider {
     fn database_is_per_connection(&self, _descriptor: &ConnectionDescriptor) -> bool {
         self.per_connection.load(Ordering::SeqCst)
     }
+    fn default_database(&self, descriptor: &ConnectionDescriptor) -> Option<String> {
+        self.lists_databases
+            .load(Ordering::SeqCst)
+            .then(|| descriptor.parameter("Database", "main"))
+    }
+    fn database_descriptor(
+        &self,
+        descriptor: &ConnectionDescriptor,
+        name: &str,
+    ) -> Option<ConnectionDescriptor> {
+        if !self.lists_databases.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut scoped = descriptor.clone();
+        scoped
+            .parameters
+            .insert("Database".to_string(), name.to_string());
+        Some(scoped)
+    }
     fn connect(
         &self,
-        _descriptor: &ConnectionDescriptor,
+        descriptor: &ConnectionDescriptor,
         cancel: &CancellationToken,
     ) -> GgsResult<Box<dyn DriverConnection>> {
         cancel.check()?;
-        if self.fail_connect.load(Ordering::SeqCst) {
+        let database = descriptor.parameter("Database", "");
+        if self.fail_connect.load(Ordering::SeqCst) || database == "gone" {
             return Err(GgsError::database("cannot connect"));
         }
         self.server.connects.fetch_add(1, Ordering::SeqCst);
+        self.server.connected_databases.lock().push(database);
         if let Some(during) = self.server.during_connect.lock().as_ref() {
             during();
         }

@@ -310,17 +310,15 @@ pub fn folder_row(ui: &mut Ui, node: &FolderNode, depth: usize, open: bool) -> e
             egui::FontId::proportional(14.0),
             p.muted,
         );
-        painter.text(
-            egui::pos2(x + 36.0, y),
-            egui::Align2::LEFT_CENTER,
+        crate::widgets::paint_name_and_annotation(
+            painter,
+            x + 36.0,
+            rect.right() - 12.0,
+            y,
             &node.name,
             egui::FontId::new(13.0, theme::semibold_family()),
             p.foreground,
-        );
-        painter.text(
-            egui::pos2(rect.right() - 12.0, y),
-            egui::Align2::RIGHT_CENTER,
-            node.total.to_string(),
+            &node.total.to_string(),
             egui::FontId::proportional(11.0),
             p.muted,
         );

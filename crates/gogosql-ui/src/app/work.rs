@@ -33,12 +33,16 @@ use std::time::{Duration, Instant};
 
 mod scope;
 
+/// A SQL editor restored unconnected: the saved connection it had, and the database of that
+/// connection's server it was positioned on when the explorer added one.
+type Awaiting = (DocumentId, uuid::Uuid, Option<String>);
+
 /// A work session that is not in front: its live dock (connections stay open while the app
 /// runs), and the documents still waiting for their connection.
 struct Parked {
     dock: DockState<Tab>,
     deferred: Vec<DocumentSnapshot>,
-    awaiting: Vec<(DocumentId, uuid::Uuid)>,
+    awaiting: Vec<Awaiting>,
     active_document: Option<DocumentId>,
 }
 
@@ -49,7 +53,7 @@ pub struct WorkState {
     /// Documents of the session in front that need a connection not open yet.
     deferred: Vec<DocumentSnapshot>,
     /// SQL editors restored unconnected, and the saved connection they had.
-    awaiting: Vec<(DocumentId, uuid::Uuid)>,
+    awaiting: Vec<Awaiting>,
     /// The sessions version and the waiting counts `attach_sessions` last looked at.
     attach_mark: Option<(u64, usize, usize)>,
     /// Saved connections opened while each work session was in front.
@@ -631,12 +635,24 @@ pub fn page(app: &mut GoGoSqlApp, ui: &mut egui::Ui) -> bool {
     true
 }
 
-fn open_session_for(app: &GoGoSqlApp, connection: uuid::Uuid) -> Option<Arc<Session>> {
-    app.state
+/// The open session of a saved connection; positioned on `database` when a document worked on a
+/// database the explorer added beside the connection's own (never the connection's own
+/// database in its place).
+fn open_session_for(
+    app: &GoGoSqlApp,
+    connection: uuid::Uuid,
+    database: Option<&str>,
+) -> Option<Arc<Session>> {
+    let session = app
+        .state
         .sessions()
         .iter()
         .find(|s| s.descriptor().id == connection && s.is_open())
-        .cloned()
+        .cloned()?;
+    match database {
+        Some(database) => session.database_session(database),
+        None => Some(session),
+    }
 }
 
 /// A SQL editor from its snapshot.
@@ -797,7 +813,7 @@ fn offline_document(
 type Built = (
     DockState<Tab>,
     Vec<DocumentSnapshot>,
-    Vec<(DocumentId, uuid::Uuid)>,
+    Vec<Awaiting>,
     Option<DocumentId>,
 );
 
@@ -814,13 +830,13 @@ fn build_dock(app: &mut GoGoSqlApp, record: &WorkSessionRecord) -> Built {
         };
         let session = snapshot
             .connection_id()
-            .and_then(|c| open_session_for(app, c));
+            .and_then(|c| open_session_for(app, c, snapshot.database()));
         let doc: Option<Box<dyn Document>> = match (&snapshot, session) {
             (_, Some(session)) => document_for(app, &snapshot, session),
             (DocumentSnapshot::SqlEditor { connection_id, .. }, None) => {
                 let doc = sql_editor(app, &snapshot, None);
                 if let (Some(doc), Some(c)) = (&doc, connection_id) {
-                    awaiting.push((doc.id(), *c));
+                    awaiting.push((doc.id(), *c, snapshot.database().map(str::to_string)));
                 }
                 doc.map(|d| Box::new(d) as Box<dyn Document>)
             }
@@ -1069,28 +1085,33 @@ pub fn bind_front_editor(app: &mut GoGoSqlApp, session: &Arc<Session>, quiet: bo
         .work
         .awaiting
         .iter()
-        .find(|(d, _)| *d == front)
-        .map(|(_, c)| *c);
-    match waiting_for {
-        Some(c) if c != connection => return false,
-        Some(_) => {}
+        .find(|(d, ..)| *d == front)
+        .map(|(_, c, database)| (*c, database.clone()));
+    // An editor that was positioned on a database the explorer added goes back there.
+    let session = match waiting_for {
+        Some((c, _)) if c != connection => return false,
+        Some((_, Some(database))) => match session.database_session(&database) {
+            Some(scoped) => scoped,
+            None => return false,
+        },
+        Some(_) => session.clone(),
         None if quiet => return false,
-        None => {}
-    }
+        None => session.clone(),
+    };
     let Some(editor) = app.active_editor() else {
         return false;
     };
     if editor.session_ref().is_some() {
         return false;
     }
-    editor.set_session(Some(session.clone()));
-    app.work.awaiting.retain(|(d, _)| *d != front);
+    editor.set_session(Some(session));
+    app.work.awaiting.retain(|(d, ..)| *d != front);
     true
 }
 
 /// Marks a SQL editor as restored unconnected, waiting for its saved connection.
 pub(super) fn await_connection(app: &mut GoGoSqlApp, document: DocumentId, connection: uuid::Uuid) {
-    app.work.awaiting.push((document, connection));
+    app.work.awaiting.push((document, connection, None));
 }
 
 /// Marks a connect as a restore's quiet reconnect.
@@ -1138,7 +1159,7 @@ pub fn on_close_document(app: &mut GoGoSqlApp, id: DocumentId) {
             app.work.closed.remove(0);
         }
     }
-    app.work.awaiting.retain(|(d, _)| *d != id);
+    app.work.awaiting.retain(|(d, ..)| *d != id);
 }
 
 /// A script was written to its file: kept in the local history.
@@ -1471,8 +1492,8 @@ fn attach_sessions(app: &mut GoGoSqlApp) {
         return;
     }
     let awaiting = std::mem::take(&mut app.work.awaiting);
-    for (doc_id, connection) in awaiting {
-        match open_session_for(app, connection) {
+    for (doc_id, connection, database) in awaiting {
+        match open_session_for(app, connection, database.as_deref()) {
             Some(session) => {
                 if let Some(doc) = docking::document_mut(&mut app.dock, doc_id)
                     && let Some(editor) = doc.as_sql_editor()
@@ -1481,14 +1502,14 @@ fn attach_sessions(app: &mut GoGoSqlApp) {
                     editor.set_session(Some(session));
                 }
             }
-            None => app.work.awaiting.push((doc_id, connection)),
+            None => app.work.awaiting.push((doc_id, connection, database)),
         }
     }
     let deferred = std::mem::take(&mut app.work.deferred);
     for snapshot in deferred {
         match snapshot
             .connection_id()
-            .and_then(|c| open_session_for(app, c))
+            .and_then(|c| open_session_for(app, c, snapshot.database()))
         {
             Some(session) => {
                 let front = app.active_document;
@@ -1742,7 +1763,7 @@ fn document_ids(dock: &DockState<Tab>) -> Vec<(DocumentId, String)> {
 fn reopen(app: &mut GoGoSqlApp, snapshot: DocumentSnapshot) {
     let session = snapshot
         .connection_id()
-        .and_then(|c| open_session_for(app, c));
+        .and_then(|c| open_session_for(app, c, snapshot.database()));
     match session {
         Some(session) => {
             if let Some(doc) = document_for(app, &snapshot, session) {
@@ -1752,7 +1773,9 @@ fn reopen(app: &mut GoGoSqlApp, snapshot: DocumentSnapshot) {
         None if snapshot.works_offline() => {
             if let Some(doc) = sql_editor(app, &snapshot, None) {
                 if let Some(c) = snapshot.connection_id() {
-                    app.work.awaiting.push((doc.id(), c));
+                    app.work
+                        .awaiting
+                        .push((doc.id(), c, snapshot.database().map(str::to_string)));
                 }
                 app.open(Box::new(doc));
             } else if let Some(doc) = offline_document(app, &snapshot) {
@@ -2433,6 +2456,43 @@ fn update_connection(
     app.dispatch(AppCommand::SaveConnection(Box::new(d)));
 }
 
+/// Changes the databases a connection's explorer lists beside its own: saved with the connection
+/// (when it is saved) and applied at once to its open sessions, whose trees read their first
+/// level again.
+pub fn change_explorer_databases(
+    app: &mut GoGoSqlApp,
+    connection: uuid::Uuid,
+    change: impl FnOnce(&mut Vec<String>),
+) {
+    let open: Vec<Arc<Session>> = app
+        .state
+        .all_sessions()
+        .iter()
+        .filter(|s| s.descriptor().id == connection && s.lists_databases())
+        .cloned()
+        .collect();
+    let saved = app
+        .state
+        .saved_connections
+        .iter()
+        .find(|d| d.id == connection)
+        .map(opts::explorer_databases);
+    let Some(mut list) = saved
+        .clone()
+        .or_else(|| open.first().map(|s| s.explorer_databases()))
+    else {
+        return;
+    };
+    change(&mut list);
+    if saved.is_some() {
+        update_connection(app, connection, |d| opts::set_explorer_databases(d, &list));
+    }
+    for session in open {
+        session.set_explorer_databases(&list);
+        app.tools.explorer.reload_roots(session.id());
+    }
+}
+
 fn toggle_line_bookmark(app: &mut GoGoSqlApp) {
     let Some(editor) = app.active_editor() else {
         return;
@@ -2525,9 +2585,11 @@ fn open_bookmark(app: &mut GoGoSqlApp, bookmark: gogosql_persistence::Bookmark) 
             let Some(connection) = bookmark.connection_id else {
                 return;
             };
-            match open_session_for(app, connection) {
+            match open_session_for(app, connection, None) {
                 Some(session) => {
                     app.state.explorer_session = Some(session.id());
+                    // An object of a database added to the tree opens on that database.
+                    let session = session.for_node(&node);
                     if node.is_relation() {
                         app.dispatch(AppCommand::OpenDataEditor {
                             session: session.clone(),

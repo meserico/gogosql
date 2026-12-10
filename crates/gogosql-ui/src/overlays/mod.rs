@@ -11,6 +11,7 @@ pub const FOOTER_HEIGHT: f32 = 34.0;
 pub const PANES_MIN: egui::Vec2 = egui::vec2(640.0, 420.0);
 
 pub mod about;
+pub mod add_databases;
 pub mod confirmation;
 pub mod connection_editor;
 pub mod connections_io;

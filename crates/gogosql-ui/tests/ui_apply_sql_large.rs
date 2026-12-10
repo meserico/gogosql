@@ -31,18 +31,22 @@ struct Screen {
     overlay: Option<Box<dyn Overlay>>,
 }
 
-const ROWS: usize = 40_000;
+const ROWS: usize = 5_000;
 
-/// A script of more than [`LARGE_SCRIPT_BYTES`]: a table and many INSERTs with semicolons
-/// inside their literals.
+/// A script of more than [`LARGE_SCRIPT_BYTES`], and longer than one 4 MB read window so the
+/// stream crosses a window boundary: a table and INSERTs with semicolons inside their literals.
+/// Few statements with long rows rather than many short ones: each INSERT commits on its own,
+/// and a commit waits for the disk (on Windows 40 000 of them took over a minute).
 fn script() -> String {
+    let padding = "x; -- ".repeat(170);
     let mut sql = String::from("CREATE TABLE big (id INTEGER PRIMARY KEY, note TEXT);\n");
     for i in 0..ROWS {
         sql.push_str(&format!(
-            "INSERT INTO big (id, note) VALUES ({i}, 'row; number {i} -- not a comment');\n"
+            "INSERT INTO big (id, note) VALUES ({i}, 'row; number {i} -- not a comment {padding}');\n"
         ));
     }
     assert!(sql.len() > LARGE_SCRIPT_BYTES);
+    assert!(sql.len() > 4 * 1024 * 1024, "longer than one read window");
     sql
 }
 

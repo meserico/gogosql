@@ -34,6 +34,8 @@ pub struct HistoryItem {
     pub rows: Option<i64>,
     pub succeeded: bool,
     pub error: Option<String>,
+    /// The database it ran in, when the explorer added it beside the connection's own.
+    pub database: Option<String>,
 }
 
 impl HistoryItem {
@@ -48,6 +50,7 @@ impl HistoryItem {
             row_count: self.rows.map(|r| r.max(0) as u64),
             succeeded: self.succeeded,
             error: self.error.clone(),
+            database: self.database.clone(),
         }
     }
 
@@ -62,6 +65,7 @@ impl HistoryItem {
             rows: e.row_count.map(|r| r.min(i64::MAX as u64) as i64),
             succeeded: e.succeeded,
             error: e.error,
+            database: e.database,
         }
     }
 }

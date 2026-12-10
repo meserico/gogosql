@@ -554,9 +554,11 @@ impl ExportModel {
     pub fn history_entry(
         &self,
         session: &gogosql_abstractions::ConnectionDescriptor,
+        database: Option<String>,
         row_count: u64,
     ) -> ExportHistoryEntry {
         ExportHistoryEntry {
+            database,
             exported_at: Some(chrono::Utc::now()),
             connection_id: session.id,
             connection_name: session.display_name.clone(),
@@ -907,7 +909,11 @@ impl ExportWizard {
         };
         state.notify(notification);
         if let Some(session) = &self.session {
-            let entry = self.model.history_entry(session.descriptor(), rows);
+            let entry = self.model.history_entry(
+                session.descriptor(),
+                crate::documents::database_of(session),
+                rows,
+            );
             super::transfer_history::remember(
                 state,
                 super::transfer_history::Remembered::Export(entry),
@@ -1830,7 +1836,11 @@ impl Overlay for ExportWizard {
             && task_problem.is_none()
             && let Some(session) = &self.session
         {
-            let mut entry = self.model.history_entry(session.descriptor(), 0);
+            let mut entry = self.model.history_entry(
+                session.descriptor(),
+                crate::documents::database_of(session),
+                0,
+            );
             entry.exported_at = None;
             let name = entry
                 .objects
@@ -2144,7 +2154,7 @@ mod tests {
             environment: Default::default(),
             is_read_only: false,
         };
-        let entry = m.history_entry(&descriptor, 5);
+        let entry = m.history_entry(&descriptor, None, 5);
         assert_eq!(entry.objects.len(), 1);
         assert_eq!(entry.objects[0].kind, "View");
         assert!(entry.query.is_none());

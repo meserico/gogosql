@@ -423,7 +423,15 @@ impl CompareView {
         self.poll();
         let counts = self.counts;
         crate::widgets::toolbar(ui, |ui| {
-            ui.label(RichText::new(format!("{}  ⇄  {}", self.left.0, self.right.0)).strong());
+            ui.label(
+                RichText::new(format!(
+                    "{}  {}  {}",
+                    self.left.0,
+                    egui_phosphor::regular::ARROWS_LEFT_RIGHT,
+                    self.right.0
+                ))
+                .strong(),
+            );
             crate::widgets::toolbar_separator(ui);
             ui.menu_button(t("Compare_Keys"), |ui| {
                 for (i, c) in self.left.1.columns.iter().enumerate() {

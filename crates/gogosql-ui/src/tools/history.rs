@@ -206,6 +206,7 @@ impl HistoryTool {
             state.send(AppCommand::OpenHistoryEntry {
                 sql: item.sql,
                 connection_id: item.connection_id,
+                database: item.database,
             });
         }
         if let Some(id) = delete {

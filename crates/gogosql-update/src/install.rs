@@ -163,7 +163,12 @@ pub fn replace_file(target: &Path, package: &Path) -> Result<(), UpdateError> {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
         }
-        std::fs::File::open(&staged)?.sync_all()?;
+        // Flushed through a handle opened for writing: Windows refuses to flush a read-only
+        // one (access denied).
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&staged)?
+            .sync_all()?;
         std::fs::rename(&staged, target)
     })();
     result.map_err(|e| {

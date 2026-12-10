@@ -494,6 +494,7 @@ impl Document for QueryStoreDocument {
         let session = self.session.as_ref()?;
         Some(super::snapshot::DocumentSnapshot::QueryStore {
             connection_id: super::connection_id(session),
+            database: super::database_of(session),
             view: self.view,
             metric: self.metric,
             hours: self.hours,

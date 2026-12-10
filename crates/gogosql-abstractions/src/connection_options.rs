@@ -69,6 +69,10 @@ pub const PASSWORD_COMMAND: &str = "Session.PasswordCommand";
 pub const COLOR: &str = "Ui.Color";
 /// Folder path with `/` between levels, empty at the top (see [`connection_folder`]).
 pub const FOLDER: &str = "Ui.Folder";
+/// The further databases of the server the object explorer lists under the connection, beside
+/// the one it connects to, as a JSON array of names (see [`explorer_databases`]). Only engines
+/// whose provider names a default database use it (SQL Server).
+pub const EXPLORER_DATABASES: &str = "Ui.ExplorerDatabases";
 
 // ---- safety overrides (empty = the environment's default) -----------------------------------
 pub const SAFETY_CONFIRM: &str = "Safety.Confirm";
@@ -439,6 +443,36 @@ pub fn set_connection_folder(descriptor: &mut ConnectionDescriptor, path: &[Stri
     }
 }
 
+/// The databases added to the connection's explorer tree, in the order they were added; empty
+/// when none (or when the stored value cannot be read: the tree then shows the connection's
+/// own database only, it never fails to open).
+pub fn explorer_databases(descriptor: &ConnectionDescriptor) -> Vec<String> {
+    descriptor
+        .parameters
+        .get(EXPLORER_DATABASES)
+        .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
+        .unwrap_or_default()
+}
+
+/// Sets the databases added to the connection's explorer tree: names are trimmed, empty ones
+/// and repeats (case ignored, as the engines that use it compare database names) dropped; an
+/// empty list removes the parameter.
+pub fn set_explorer_databases(descriptor: &mut ConnectionDescriptor, names: &[String]) {
+    let mut kept: Vec<String> = Vec::with_capacity(names.len());
+    for name in names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+        if !kept.iter().any(|k| k.eq_ignore_ascii_case(name)) {
+            kept.push(name.to_string());
+        }
+    }
+    if kept.is_empty() {
+        descriptor.parameters.remove(EXPLORER_DATABASES);
+    } else if let Ok(text) = serde_json::to_string(&kept) {
+        descriptor
+            .parameters
+            .insert(EXPLORER_DATABASES.to_string(), text);
+    }
+}
+
 /// A `/`-separated path to its levels (empty levels dropped).
 pub fn split_folder(path: &str) -> Vec<String> {
     path.split('/')
@@ -648,6 +682,28 @@ impl EnvironmentRules {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn explorer_databases_round_trip_without_repeats() {
+        let mut d = descriptor(&[]);
+        assert!(explorer_databases(&d).is_empty());
+        set_explorer_databases(
+            &mut d,
+            &[
+                " sales ".into(),
+                "Sales".into(),
+                "".into(),
+                "a;b,\"c\"".into(),
+            ],
+        );
+        assert_eq!(explorer_databases(&d), ["sales", "a;b,\"c\""]);
+        set_explorer_databases(&mut d, &[]);
+        assert!(!d.parameters.contains_key(EXPLORER_DATABASES));
+        // A value that cannot be read lists nothing rather than failing.
+        d.parameters
+            .insert(EXPLORER_DATABASES.into(), "not json".into());
+        assert!(explorer_databases(&d).is_empty());
+    }
 
     fn path(text: &str) -> Vec<String> {
         split_folder(text)

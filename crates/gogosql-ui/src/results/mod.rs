@@ -509,63 +509,82 @@ impl ResultsPane {
                                         top: 4,
                                         bottom: 4,
                                     });
-                                let inner = frame.show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        let color = match &tab.content {
-                                            ResultContent::Error { .. } => p.danger,
-                                            ResultContent::Affected { .. }
-                                            | ResultContent::SchemaChange { .. } => p.success,
-                                            _ => {
-                                                if selected {
-                                                    p.tab_selected_fg
-                                                } else {
-                                                    p.tab_fg
-                                                }
-                                            }
-                                        };
-                                        let label = ui.add(
-                                            egui::Label::new(
-                                                RichText::new(format!(
-                                                    "{}  {}",
-                                                    tab.icon(),
-                                                    tab.title()
-                                                ))
-                                                .color(color)
-                                                .size(12.5),
-                                            )
-                                            .sense(Sense::click()),
-                                        );
-                                        let pin = ui.add(
-                                            IconButton::new(
-                                                if tab.pinned { icons::PIN } else { icons::UNPIN },
-                                                if tab.pinned {
-                                                    t("Results_Unpin")
-                                                } else {
-                                                    t("Results_Pin")
-                                                },
-                                            )
-                                            .selected(tab.pinned)
-                                            .size(Vec2::new(20.0, 18.0)),
-                                        );
-                                        if pin.clicked() {
-                                            tab.pinned = !tab.pinned;
-                                        }
-                                        if ui
-                                            .add(
-                                                IconButton::new(icons::CLOSE, t("Common_Close"))
-                                                    .size(Vec2::new(20.0, 18.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            close = Some(tab.id);
-                                        }
-                                        label
-                                    })
-                                    .inner
-                                });
-                                let strip = inner.response.interact(Sense::click());
-                                if inner.inner.clicked() || strip.clicked() {
+                                // The tab's own click sense is registered before its buttons (the
+                                // scope senses its background), so Pin and Close stay on top: a
+                                // sense added after them covered them and swallowed their clicks.
+                                let strip = ui.scope_builder(
+                                    egui::UiBuilder::new().sense(Sense::click()),
+                                    |ui| {
+                                        frame
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    let color = match &tab.content {
+                                                        ResultContent::Error { .. } => p.danger,
+                                                        ResultContent::Affected { .. }
+                                                        | ResultContent::SchemaChange { .. } => {
+                                                            p.success
+                                                        }
+                                                        _ => {
+                                                            if selected {
+                                                                p.tab_selected_fg
+                                                            } else {
+                                                                p.tab_fg
+                                                            }
+                                                        }
+                                                    };
+                                                    let label = ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "{}  {}",
+                                                                tab.icon(),
+                                                                tab.title()
+                                                            ))
+                                                            .color(color)
+                                                            .size(12.5),
+                                                        )
+                                                        .sense(Sense::click()),
+                                                    );
+                                                    let pin = ui.add(
+                                                        IconButton::new(
+                                                            if tab.pinned {
+                                                                icons::PIN
+                                                            } else {
+                                                                icons::UNPIN
+                                                            },
+                                                            if tab.pinned {
+                                                                t("Results_Unpin")
+                                                            } else {
+                                                                t("Results_Pin")
+                                                            },
+                                                        )
+                                                        .selected(tab.pinned)
+                                                        .size(Vec2::new(20.0, 18.0)),
+                                                    );
+                                                    if pin.clicked() {
+                                                        tab.pinned = !tab.pinned;
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            IconButton::new(
+                                                                icons::CLOSE,
+                                                                t("Common_Close"),
+                                                            )
+                                                            .size(Vec2::new(20.0, 18.0)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        close = Some(tab.id);
+                                                    }
+                                                    label
+                                                })
+                                                .inner
+                                            })
+                                            .inner
+                                    },
+                                );
+                                let inner = strip.inner;
+                                if inner.clicked() || strip.response.clicked() {
                                     self.selected = Some(tab.id);
                                 }
                                 if matches!(tab.content, ResultContent::Grid(_)) {
@@ -591,7 +610,7 @@ impl ResultsPane {
                                             }
                                         }
                                     };
-                                    inner.inner.context_menu(menu);
+                                    inner.context_menu(menu);
                                 }
                             }
                         });

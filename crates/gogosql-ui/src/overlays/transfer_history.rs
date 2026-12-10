@@ -158,6 +158,66 @@ enum Repeat {
     Import(ImportHistoryEntry),
 }
 
+impl Repeat {
+    /// The database the transfer worked on, when the explorer had added it beside the
+    /// connection's own.
+    fn database(&self) -> Option<&str> {
+        match self {
+            Self::Export(e) => e.database.as_deref(),
+            Self::Import(e) => e.database.as_deref(),
+        }
+    }
+}
+
+/// The session a repeat runs on: `session`, positioned on the transfer's database when it was
+/// one the explorer added; `None`, with a warning naming it, when that database is no longer
+/// listed under the connection (the transfer never falls back to another database silently).
+pub fn on_database(
+    state: &mut AppState,
+    session: Arc<Session>,
+    database: Option<&str>,
+) -> Option<Arc<Session>> {
+    let Some(database) = database else {
+        return Some(session);
+    };
+    let listed = session
+        .default_database()
+        .is_some_and(|d| d.eq_ignore_ascii_case(database))
+        || session
+            .explorer_databases()
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(database));
+    let scoped = listed.then(|| session.database_session(database)).flatten();
+    if scoped.is_none() {
+        state.notify(
+            Notification::new(
+                "TransferHistory_DatabaseGoneTitle",
+                NotificationSeverity::Warning,
+            )
+            .message(
+                "TransferHistory_DatabaseGone",
+                &[
+                    &database,
+                    &crate::workspace::connection_name(session.descriptor()),
+                ],
+            )
+            .dismiss_after(Duration::from_secs(10)),
+        );
+    }
+    scoped
+}
+
+/// Opens the wizard of a repeat on its connection's session, on the transfer's database. An
+/// import whose database is gone still opens, on no connection, for the user to pick one; an
+/// export does not.
+fn open_on(state: &mut AppState, session: Arc<Session>, what: Repeat) {
+    let database = what.database().map(str::to_string);
+    match on_database(state, session, database.as_deref()) {
+        Some(session) => open_wizard(state, Some(session), what),
+        None => open_wizard(state, None, what),
+    }
+}
+
 /// A repeat waiting for its saved connection to open. The connection is opened by the shell's
 /// own connect (quietly, no editor), so a connection that asks for its password every time
 /// asks for it here too.
@@ -194,7 +254,7 @@ fn repeat(state: &mut AppState, what: Repeat) -> Option<Waiting> {
         Repeat::Import(e) => (e.connection_id, e.connection_name.clone(), true),
     };
     if let Some(session) = open_session(state, id, &name, by_name) {
-        open_wizard(state, Some(session), what);
+        open_on(state, session, what);
         return None;
     }
     match saved_connection(state, id, &name, by_name) {
@@ -383,7 +443,7 @@ impl TransferHistory {
                 .cloned()
             {
                 let waiting = self.waiting.take().expect("checked above");
-                open_wizard(state, Some(session), waiting.what);
+                open_on(state, session, waiting.what);
                 return true;
             }
             if state.is_open_or_opening(connection) {

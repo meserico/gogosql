@@ -107,7 +107,11 @@ confirm; transfers and comparisons run in the background with a live log.
   and **Clear the history** rewrite the history file in the background too (Clear the history
   asks first, "Clear the history?", since it cannot be undone), as does the entry
   each finished export and import adds. With privacy mode on, the connection names in the
-  history are masked.
+  history are masked. An export or import made on a database added to a SQL Server
+  connection's tree (see [Object explorer](object-explorer.md#databases-of-a-sql-server-connection))
+  keeps that database: Repeat opens the wizard on it again. When the database is no longer in
+  the tree, "Database no longer in the tree" says so and names it; an export is then not
+  reopened, and an import opens without a connection, for you to choose one.
 
 ## Import data
 

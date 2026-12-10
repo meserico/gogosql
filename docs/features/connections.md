@@ -62,6 +62,12 @@ Saved connections can be grouped in folders and given their own colour.
     own (see [Work sessions](workspaces.md#what-a-session-keeps)).
   - The colour tints the connection's indicator in the status bar and marks its document tabs.
 
+## Databases listed in the explorer (SQL Server)
+The further databases a SQL Server connection lists in the object explorer, added with
+**Add database…** (see [Object explorer](object-explorer.md#databases-of-a-sql-server-connection)),
+are saved with the connection (as the `Ui.ExplorerDatabases` setting): editing the connection
+keeps them, and so do Duplicate, export and import.
+
 ## Importing a connection string
 A connection string copied from an application's configuration fills the editor's fields.
 

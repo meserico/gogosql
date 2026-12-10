@@ -835,3 +835,99 @@ pub fn paint_accent_edge(
         .add(edge);
     painter.add(outline);
 }
+
+// ---- a name and its annotation on one line -------------------------------------------------------
+
+/// The space kept between a name and the annotation right-aligned after it.
+pub const ANNOTATION_GAP: f32 = 8.0;
+/// The narrowest a name is squeezed to before its annotation is dropped instead.
+pub const MIN_NAME_WIDTH: f32 = 48.0;
+
+/// How a name and a quieter annotation (a column's type, a count) share one line of `available`
+/// width: the width the name may take, and whether the annotation is drawn. They never overlap:
+/// the name keeps its full width when both fit, is cut short to make room for the annotation
+/// while it keeps at least [`MIN_NAME_WIDTH`], and otherwise takes the whole line alone.
+pub fn share_line(available: f32, name: f32, annotation: f32) -> (f32, bool) {
+    if name + ANNOTATION_GAP + annotation <= available {
+        (name, true)
+    } else if available - annotation - ANNOTATION_GAP >= MIN_NAME_WIDTH {
+        (available - annotation - ANNOTATION_GAP, true)
+    } else {
+        (available.max(0.0), false)
+    }
+}
+
+/// Lays `text` out on one line no wider than `max_width`, ending in "…" when it is longer.
+pub fn elided(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_width.max(1.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    painter.layout_job(job)
+}
+
+/// One line of a painted row: `name` from `left`, `annotation` right-aligned at `right`, both
+/// centred on `y`, shared by [`share_line`] so the annotation never covers the name.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_name_and_annotation(
+    painter: &egui::Painter,
+    left: f32,
+    right: f32,
+    y: f32,
+    name: &str,
+    name_font: FontId,
+    name_color: Color32,
+    annotation: &str,
+    annotation_font: FontId,
+    annotation_color: Color32,
+) {
+    let note = painter.layout_no_wrap(annotation.to_owned(), annotation_font, annotation_color);
+    let full = painter.layout_no_wrap(name.to_owned(), name_font.clone(), name_color);
+    let (width, show_note) = share_line(right - left, full.size().x, note.size().x);
+    let galley = if full.size().x <= width {
+        full
+    } else {
+        elided(painter, name, name_font, name_color, width)
+    };
+    painter.galley(
+        Pos2::new(left, y - galley.size().y / 2.0),
+        galley,
+        name_color,
+    );
+    if show_note && !annotation.is_empty() {
+        painter.galley(
+            Pos2::new(right - note.size().x, y - note.size().y / 2.0),
+            note,
+            annotation_color,
+        );
+    }
+}
+
+#[cfg(test)]
+mod share_line_tests {
+    use super::*;
+
+    #[test]
+    fn both_fit_untouched() {
+        assert_eq!(share_line(200.0, 80.0, 50.0), (80.0, true));
+    }
+
+    #[test]
+    fn the_name_is_cut_to_make_room() {
+        assert_eq!(share_line(150.0, 140.0, 50.0), (92.0, true));
+    }
+
+    #[test]
+    fn the_annotation_goes_before_the_name_gets_too_narrow() {
+        assert_eq!(share_line(90.0, 140.0, 50.0), (90.0, false));
+    }
+}

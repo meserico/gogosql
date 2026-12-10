@@ -20,7 +20,10 @@ columns.
     Sorting, from the header or its menu, clears the selection (it would cover other rows). A view of
 more than 50,000 rows is sorted in the background: the rows stay as they were until the sorted
 order is ready.
-  - The header shows a pencil (editable) or a lock (read-only) and the column's type.
+  - The header shows a pencil (editable) or a lock (read-only) and the column's type. In a
+    narrow column the name is cut short with "…" to leave room for the type, and the type is
+    left out before the name would get narrower than a few letters; the two never overlap (the
+    same rule holds for column types in the ER diagram, the query builder and the explorer).
   - "First N rows only" warns when the result was cut at the row limit.
   - PostgreSQL `money` is shown with the number of decimals of the session's `lc_monetary`
     (none for yen, three for the Bahraini dinar), asked for each result that holds money.

@@ -91,6 +91,7 @@ optional = true
 [dependencies.futures-util]
 version = "0.3"
 features = [
+    "alloc",
     "io",
     "sink",
 ]

@@ -232,6 +232,9 @@ pub struct ApplySql {
     /// script diffs against what the server has now.
     after_partial: Vec<AppCommand>,
     succeeded: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Kept alive until the run ends (or the dialog goes without running): a database session
+    /// held closed while its database is dropped.
+    hold: Option<Box<dyn std::any::Any + Send>>,
     /// Told how the dialog ended: a run that succeeded or failed, or no run at all (closed
     /// before running, or interrupted by closing).
     report: Option<RunSignal>,
@@ -321,6 +324,7 @@ impl ApplySql {
             after: Vec::new(),
             after_partial: Vec::new(),
             succeeded: None,
+            hold: None,
             report: None,
             prepared: None,
             atomic: false,
@@ -513,6 +517,12 @@ impl ApplySql {
     }
 
     /// Sent after a successful run (besides refreshing the explorer).
+    /// Keeps `hold` alive until the run ends, or the dialog closes without running.
+    pub fn holding(mut self, hold: Box<dyn std::any::Any + Send>) -> Self {
+        self.hold = Some(hold);
+        self
+    }
+
     pub fn then(mut self, commands: Vec<AppCommand>) -> Self {
         self.after = commands;
         self
@@ -787,6 +797,7 @@ impl Overlay for ApplySql {
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
         if let Some(done) = take_finished(&mut self.running) {
+            self.hold = None;
             if let Some(signal) = &self.report {
                 let ok = done.as_ref().is_ok_and(|o| o.failed == 0);
                 signal.set(if ok {

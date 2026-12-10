@@ -1044,6 +1044,7 @@ impl Document for RoutineDebuggerDocument {
     fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
         Some(super::snapshot::DocumentSnapshot::RoutineDebugger {
             connection_id: super::connection_id(&self.session),
+            database: super::database_of(&self.session),
             node: self.node.clone(),
             values: self.values.clone(),
         })

@@ -7,7 +7,7 @@ the server shows its SQL first and asks before it runs.
 
 Commands that belong to one engine only are not in the main menus: the context menu of a
 connection or database offers them only when its engine supports them, and acts on that
-connection — LISTEN / NOTIFY on PostgreSQL, Query Store on SQL Server.
+connection — LISTEN / NOTIFY on PostgreSQL, Query Store and Add database… on SQL Server.
 
 ![Object Explorer with the Properties panel](../screenshots/08-explorer-properties.png)
 
@@ -30,6 +30,46 @@ The tree loads each level on demand and keeps what it read until you refresh it.
   its schema. Only the rows in view are drawn, so a schema of thousands of tables scrolls as
   smoothly as a small one; the list of rows is worked out again only when a level is read, a
   node opens or closes, or the filter or view options change.
+
+## Databases of a SQL Server connection
+A SQL Server connection opens one database (the **Database** field of the connection, `master`
+when empty). The tree shows it as the first database node, open from the start, with its
+schemas, Users and Roles below; further databases of the same server can be listed after it.
+
+- **Where:** context menu on the connection (Connections panel, the layouts that list
+  connections) or on its first database node > **Add database…**; context menu on an added
+  database > **Remove from tree**. Also in the command palette for a SQL Server connection.
+- **How:**
+  - **Add database…** opens "Add databases to the tree": the databases of the server that are
+    online and that the login can open (`sys.databases`, `HAS_DBACCESS`), minus the
+    connection's own and those already listed, read in the background. **Search databases**
+    narrows the list; tick any number and press **Add n databases**.
+  - **Remove from tree** only hides the database: nothing changes on the server. The
+    connection's own database cannot be removed.
+  - The list is saved with the connection, so it comes back after a restart; it is kept when
+    the connection is edited, duplicated, exported and imported.
+  - Everything started from a node of an added database works on that database: New Query
+    opens an editor positioned on it, and data, Script as, the table designer, view, routine
+    and trigger editors, Properties, ER diagram, Generate scripts, export and import, row
+    counts and the cart all use it. Copy name and dropping the node on an editor write the
+    name with its database (`[sales].[dbo].[orders]`).
+  - The SQL editor's connection list shows the databases opened this way under their
+    connection, as "Connection (database)"; a restored work session, a reopened closed tab
+    and a query opened from the history go back to their database.
+  - **Drop database…** on an added database runs through the connection. The explorer's own
+    connection to that database closes first (unless a command or a transaction is running on
+    it, which the drop then reports as "in use") and stays closed until the drop has run or the
+    dialog is closed, so nothing in the tree opens it again meanwhile. On the connection's own
+    database the entry is disabled ("The connection uses this database: drop it from a
+    connection to another database.").
+  - Find on the server searches the added databases too, and names the database of each hit.
+- **Notes:** an added database is read through a connection of its own to that database, opened
+  the first time it is used and closed with the connection, so the database of your editors'
+  session never changes behind them. A database that no longer exists or can no longer be
+  opened shows the server's own message, with its code, and Retry (which tries to
+  open it again) when expanded, and the rest of the tree works as before.
+  Favourites saved before the database level existed move under the connection's own database.
+  Hide system objects never hides a database listed under the connection.
 
 ## Filter and find
 

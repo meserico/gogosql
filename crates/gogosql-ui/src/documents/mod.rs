@@ -182,6 +182,12 @@ pub fn connection_id(session: &Session) -> uuid::Uuid {
     session.descriptor().id
 }
 
+/// The database a document on `session` is positioned on, when the explorer added it beside the
+/// connection's own (kept in the document's snapshot).
+pub fn database_of(session: &Session) -> Option<String> {
+    session.scope_database().map(str::to_string)
+}
+
 /// Hands out document ids.
 #[derive(Debug, Default)]
 pub struct DocumentIds {
