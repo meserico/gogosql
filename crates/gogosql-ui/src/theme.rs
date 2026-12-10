@@ -708,8 +708,10 @@ pub fn style_for(theme: Theme) -> Style {
     style
 }
 
-/// Installs both styles and lets the OS decide which one is shown.
+/// Installs both styles and lets the OS decide which one is shown. When the system states no
+/// preference (a plain X11 session, for one), the light theme is shown.
 pub fn install(ctx: &egui::Context) {
+    ctx.options_mut(|o| o.fallback_theme = Theme::Light);
     ctx.set_style_of(Theme::Light, style_for(Theme::Light));
     ctx.set_style_of(Theme::Dark, style_for(Theme::Dark));
     ctx.set_theme(egui::ThemePreference::System);
@@ -751,6 +753,13 @@ pub fn gradient_at(stops: &[(f32, Color32)], t: f32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_theme_when_the_system_states_no_preference() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        assert_eq!(ctx.theme(), Theme::Light);
+    }
 
     #[test]
     fn lerp_keeps_ends_and_translucent_colours() {

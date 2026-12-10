@@ -20,7 +20,8 @@ be used entirely from the keyboard and with a screen reader.
 
 - **Where:** Preferences > Appearance.
 - **How:**
-  - **Theme**: Follow the system, Light, Dark.
+  - **Theme**: Follow the system, Light, Dark. Follow the system is the default; when the
+    system states no preference (a plain X11 session, for one) it shows the light theme.
   - **High contrast** strengthens text and borders in either theme.
   - **Reduce motion** (off by default) makes every interface animation instant: dialogs
     fading and rising into place (180 ms), toasts sliding in and out (180 ms), accordion

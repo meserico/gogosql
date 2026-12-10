@@ -28,6 +28,13 @@
     <p>The interface speaks English, Italian, Spanish, French and German.</p>
   </description>
 
+  <developer id="com.meserico">
+    <name>meserico</name>
+  </developer>
+
+  <url type="homepage">https://github.com/meserico/gogosql</url>
+  <url type="bugtracker">https://github.com/meserico/gogosql/issues</url>
+
   <launchable type="desktop-id">com.meserico.gogosql.desktop</launchable>
 
   <categories>
@@ -43,6 +50,17 @@
   <requires>
     <display_length compare="ge">960</display_length>
   </requires>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>The main window</caption>
+      <image>https://raw.githubusercontent.com/meserico/gogosql/main/docs/screenshots/01-main-window.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>The SQL editor and its results</caption>
+      <image>https://raw.githubusercontent.com/meserico/gogosql/main/docs/screenshots/02-sql-editor.png</image>
+    </screenshot>
+  </screenshots>
 
   <content_rating type="oars-1.1" />
 

@@ -26,7 +26,12 @@ Linux, a pinned `appimagetool`; both are checked against the SHA-256 kept in the
 updating the `duckdb` crate needs the new release's digests there. The AppImage ships unixODBC:
 building it needs `libodbc.so.2` and `libltdl.so.7` installed (`unixodbc-dev` on Debian/Ubuntu,
 `unixODBC-devel` on Fedora) and `patchelf`, which gives the bundled libraries the rpath `$ORIGIN`:
-the AppImage sets no `LD_LIBRARY_PATH`, so the programs the app starts load the host's libraries. A pre-release version (`1.2.0-rc.1`) keeps its suffix in file names;
+the AppImage sets no `LD_LIBRARY_PATH`, so the programs the app starts load the host's libraries.
+It also needs `desktop-file-validate`, `appstreamcli` and `zsyncmake` (`desktop-file-utils`,
+`appstream` and `zsync` packages): the script validates the desktop file and the AppStream
+metainfo before packing and stops when either fails, embeds the update information
+`gh-releases-zsync|meserico|gogosql|latest|GoGoSql-*-<arch>.AppImage.zsync` and writes
+`GoGoSql-X-<arch>.AppImage.zsync` next to the AppImage (see [updates](../features/updates.md)). A pre-release version (`1.2.0-rc.1`) keeps its suffix in file names;
 the Windows version resource and the macOS bundle version get `1.2.0`.
 
 ## Release workflow
@@ -36,10 +41,21 @@ Pushing a version tag (`v1.2.3`) starts the release workflow, which builds and p
 | System | Package |
 |---|---|
 | Windows x64 | Inno Setup installer |
-| Linux x86_64 and aarch64 | AppImage |
+| Linux x86_64 and aarch64 | AppImage, with its `.zsync` file |
 | macOS Apple Silicon and Intel | signed and notarized dmg, one per architecture |
 
 The application id is `com.meserico.gogosql` (macOS bundle, Linux desktop entry and window).
+
+`SHA256SUMS` lists every asset, the `.zsync` files included.
+
+### AppImageHub
+The x86_64 AppImage is listed in the AppImageHub catalog through `data/GoGoSql` in
+`AppImage/appimage.github.io`, holding `https://github.com/meserico/gogosql`; the catalog tests
+the x86_64 `.AppImage` of the newest release. That test needs the build on Ubuntu 22.04 (the
+oldest supported LTS), the desktop file and metainfo to validate, an English interface with the C
+locale and the light theme on a plain X11 session. Its naming advice (file name starting with the
+repository name) is a convention the test does not check: the files keep the `GoGoSql-` prefix
+the in-app updater looks for.
 
 Each build job runs `gogosql-cmd.py ci-env <platform>` first: it takes the version from
 `Cargo.toml` and fails when the pushed tag names another one, and fetches the verified

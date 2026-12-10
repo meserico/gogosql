@@ -6,6 +6,12 @@ Usage: installer/linux/build-appimage.py <version> <gogosql binary> <libduckdb.s
 
 The executable must carry the rpath $ORIGIN/../lib (the release build sets it). An AppImage is a
 Linux package, so this runs on Linux; elsewhere it stops with a message saying so.
+
+Before packing, the desktop file and the AppStream metainfo are checked with
+`desktop-file-validate` and `appstreamcli validate` (desktop-file-utils and appstream packages);
+a file that fails stops the build. The image carries AppImage update information pointing at the
+GitHub releases, and `zsyncmake` (zsync package) writes `<image>.zsync` next to it, which the
+release publishes for AppImage update tools.
 """
 from __future__ import annotations
 
@@ -35,6 +41,18 @@ TOOL_SHA256 = {
 }
 
 # How `ldconfig -p` names each architecture, to pick the right copy of a shared library.
+# AppImage update information (AppImage specification, "gh-releases-zsync" transport): the newest
+# non-pre-release of meserico/gogosql, the .zsync asset of this architecture. The pattern must
+# match the asset names the release publishes (GoGoSql-<version>-<arch>.AppImage.zsync).
+UPDATE_INFORMATION = "gh-releases-zsync|meserico|gogosql|latest|GoGoSql-*-{arch}.AppImage.zsync"
+
+# The tools the build needs besides appimagetool, and the package that holds each.
+REQUIRED_TOOLS = {
+    "desktop-file-validate": "desktop-file-utils",
+    "appstreamcli": "appstream",
+    "zsyncmake": "zsync",
+}
+
 LDCONFIG_ARCH = {"x86_64": "x86-64", "aarch64": "AArch64"}
 
 # unixODBC is not installed everywhere: ship it, so the app starts without it. The executable
@@ -63,6 +81,23 @@ def install(source: Path, target: Path, mode: int) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, target)
     target.chmod(mode)
+
+
+def require_tools() -> None:
+    """Stops, naming the packages to install, unless every tool the build runs is present."""
+    missing = [package for tool, package in REQUIRED_TOOLS.items() if shutil.which(tool) is None]
+    if missing:
+        fail(f"missing tools: install {', '.join(missing)}")
+
+
+def validate(desktop: Path, metainfo: Path) -> None:
+    """Stops unless the desktop file and the metainfo pass the validators AppImage hubs run."""
+    for command in (
+        ["desktop-file-validate", str(desktop)],
+        ["appstreamcli", "validate", "--no-net", str(metainfo)],
+    ):
+        if subprocess.run(command).returncode != 0:
+            fail(f"{' '.join(command)} failed")
 
 
 def patchelf() -> str:
@@ -115,6 +150,8 @@ def build(version: str, binary: Path, duckdb: Path, out: Path) -> Path:
     if ld_arch is None:
         fail(f"unsupported architecture: {arch}")
     tool_patchelf = patchelf()
+    require_tools()
+    validate(LINUX_DIR / f"{APP_ID}.desktop", LINUX_DIR / f"{APP_ID}.metainfo.xml")
     with tempfile.TemporaryDirectory() as work:
         app = Path(work) / "AppDir"
         install(binary, app / "usr" / "bin" / "gogosql", 0o755)
@@ -130,7 +167,8 @@ def build(version: str, binary: Path, duckdb: Path, out: Path) -> Path:
         share = app / "usr" / "share"
         install(desktop, share / "applications" / desktop.name, 0o644)
         metainfo = LINUX_DIR / f"{APP_ID}.metainfo.xml"
-        install(metainfo, share / "metainfo" / metainfo.name, 0o644)
+        # appimagetool and appdir-lint look for the AppStream file only under its older name.
+        install(metainfo, share / "metainfo" / f"{APP_ID}.appdata.xml", 0o644)
         # The icon in every size the desktop asks for, so it stays sharp in menus and docks.
         for icon in sorted((LINUX_DIR / "icons").glob("*.png")):
             size = icon.stem
@@ -148,7 +186,16 @@ def build(version: str, binary: Path, duckdb: Path, out: Path) -> Path:
         out.mkdir(parents=True, exist_ok=True)
         image = out / f"GoGoSql-{version}-{arch}.AppImage"
         env = {**os.environ, "ARCH": arch, "APPIMAGE_EXTRACT_AND_RUN": "1"}
-        subprocess.run([str(tool), "--no-appstream", str(app), str(image)], env=env, check=True)
+        update = UPDATE_INFORMATION.format(arch=arch)
+        # appimagetool runs zsyncmake itself, in the current folder: run it in the output one.
+        subprocess.run(
+            [str(tool), "-u", update, str(app), str(image.resolve())],
+            env=env,
+            check=True,
+            cwd=out,
+        )
+        if not Path(f"{image}.zsync").is_file():
+            fail(f"{image}.zsync was not written")
     return image
 
 

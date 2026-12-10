@@ -50,6 +50,15 @@ is asked about first) and then:
 A copy that cannot replace itself (a development build, a distribution package, Linux outside an
 AppImage) shows **Download page** instead of Download.
 
+## AppImage update tools
+Each AppImage also carries AppImage update information,
+`gh-releases-zsync|meserico|gogosql|latest|GoGoSql-*-x86_64.AppImage.zsync` (`aarch64` on ARM),
+and every release publishes `GoGoSql-X-<arch>.AppImage.zsync` next to the AppImage. Tools that
+read it (`appimageupdatetool`, AppImageUpdate, AppImageLauncher, Gear Lever) find and apply new
+versions by themselves, downloading only the changed blocks; they verify the result against the
+`.zsync` file, not against the minisign signature. Pre-releases are not offered to them either.
+Both paths can be used: the in-app updater needs nothing installed.
+
 After an update, the first start shows **Updated to X**, with **Release notes**.
 
 ## When an update fails

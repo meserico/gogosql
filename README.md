@@ -109,7 +109,7 @@ python gogosql-cmd.py screenshots  # regenerate docs/screenshots (or a few: ... 
 ```
 
 Pushing a version tag (`v1.2.3`) starts the release workflow, which builds and publishes a Windows
-installer, AppImages for Linux x86_64 and aarch64, and signed dmgs for macOS (Apple Silicon and
+installer, AppImages for Linux x86_64 and aarch64 (with `.zsync` files for AppImage update tools), and signed dmgs for macOS (Apple Silicon and
 Intel), with a minisign-signed `SHA256SUMS` the in-app updater checks. It never runs on ordinary commits. Packaging requirements, signing secrets, pre-release
 rules and screenshots are in [docs/development/releasing.md](docs/development/releasing.md).
 
