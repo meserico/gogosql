@@ -55,12 +55,42 @@ REQUIRED_TOOLS = {
 
 LDCONFIG_ARCH = {"x86_64": "x86-64", "aarch64": "AArch64"}
 
-# unixODBC is not installed everywhere: ship it, so the app starts without it. The executable
-# links libodbc.so.2, so the AppImage cannot be built without these (library -> package to install).
+# Libraries the AppImage ships (soname -> package that provides it), with every dependency of
+# theirs that is not in EXCLUDED. The executable links unixODBC and OpenSSL 3, which many systems
+# lack; winit and egui load the X11, xkbcommon and Wayland client libraries with dlopen at run
+# time, so no linker sees them and a system without them (the AppImage catalog's test machine has
+# no libxkbcommon-x11) stops the app at start. The executable's rpath $ORIGIN/../lib also covers
+# its dlopen calls, so these are found in usr/lib.
 BUNDLED_LIBRARIES = {
     "libodbc.so.2": "unixODBC (unixodbc-dev on Debian and Ubuntu, unixODBC-devel on Fedora)",
     "libltdl.so.7": "libltdl (libltdl7 on Debian and Ubuntu, libtool-ltdl on Fedora)",
+    "libssl.so.3": "OpenSSL 3 (libssl3 on Debian and Ubuntu, openssl-libs on Fedora)",
+    "libcrypto.so.3": "OpenSSL 3 (libssl3 on Debian and Ubuntu, openssl-libs on Fedora)",
+    "libxkbcommon.so.0": "libxkbcommon (libxkbcommon0 on Debian and Ubuntu)",
+    "libxkbcommon-x11.so.0": "libxkbcommon-x11 (libxkbcommon-x11-0 on Debian and Ubuntu)",
+    "libXcursor.so.1": "libXcursor (libxcursor1 on Debian and Ubuntu)",
+    "libXrandr.so.2": "libXrandr (libxrandr2 on Debian and Ubuntu)",
+    "libXi.so.6": "libXi (libxi6 on Debian and Ubuntu)",
+    "libXinerama.so.1": "libXinerama (libxinerama1 on Debian and Ubuntu)",
+    "libwayland-cursor.so.0": "libwayland-cursor (libwayland-cursor0 on Debian and Ubuntu)",
+    "libwayland-egl.so.1": "libwayland-egl (libwayland-egl1 on Debian and Ubuntu)",
 }
+
+# Never shipped, after the AppImage community's exclude list
+# (github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist): the C library and its
+# loader, the graphics drivers and the libraries that must match the host's X server, audio and
+# fonts. Every desktop system has them.
+EXCLUDED = frozenset(
+    """ld-linux.so.2 ld-linux-x86-64.so.2 ld-linux-aarch64.so.1 libanl.so.1 libBrokenLocale.so.1
+    libcidn.so.1 libc.so.6 libdl.so.2 libm.so.6 libmvec.so.1 libnss_compat.so.2 libnss_dns.so.2
+    libnss_files.so.2 libnss_hesiod.so.2 libnss_nisplus.so.2 libnss_nis.so.2 libpthread.so.0
+    libresolv.so.2 librt.so.1 libthread_db.so.1 libutil.so.1 libstdc++.so.6 libGL.so.1 libEGL.so.1
+    libGLdispatch.so.0 libGLX.so.0 libOpenGL.so.0 libdrm.so.2 libglapi.so.0 libgbm.so.1 libxcb.so.1
+    libX11.so.6 libX11-xcb.so.1 libwayland-client.so.0 libasound.so.2 libfontconfig.so.1
+    libfreetype.so.6 libharfbuzz.so.0 libcom_err.so.2 libexpat.so.1 libgcc_s.so.1
+    libgpg-error.so.0 libICE.so.6 libSM.so.6 libusb-1.0.so.0 libuuid.so.1 libz.so.1 libjack.so.0
+    libpipewire-0.3.so.0 libxcb-dri3.so.0 libxcb-dri2.so.0 libfribidi.so.0 libgmp.so.10""".split()
+)
 
 # The launcher inside the AppImage: it runs on the user's Linux, so it stays a POSIX shell script.
 # It sets no LD_LIBRARY_PATH: the executable finds usr/lib through its rpath and the bundled
@@ -131,6 +161,26 @@ def system_library(name: str, ld_arch: str) -> Path | None:
     return None
 
 
+def dependencies(files: list[Path]) -> dict[str, Path]:
+    """Every shared library the files need, directly or through each other (soname -> real
+    file), as `ldd` resolves them on the build machine. Stops when one is missing."""
+    found: dict[str, Path] = {}
+    for file in files:
+        listing = subprocess.run(
+            ["ldd", str(file)], capture_output=True, text=True, check=True
+        ).stdout
+        for line in listing.splitlines():
+            name, arrow, rest = line.strip().partition(" => ")
+            if not arrow:
+                continue
+            if rest.startswith("not found"):
+                if name != "libduckdb.so":
+                    fail(f"{file.name} needs {name}, which is not installed")
+                continue
+            found.setdefault(name, Path(rest.split(" (")[0]).resolve())
+    return found
+
+
 def fetch_tool(arch: str, tool: Path) -> None:
     """Downloads the pinned appimagetool and stops unless its SHA-256 is the expected one."""
     url = TOOL_URL.format(version=TOOL_VERSION, arch=arch)
@@ -156,11 +206,17 @@ def build(version: str, binary: Path, duckdb: Path, out: Path) -> Path:
         app = Path(work) / "AppDir"
         install(binary, app / "usr" / "bin" / "gogosql", 0o755)
         install(duckdb, app / "usr" / "lib" / "libduckdb.so", 0o644)
+        roots = [binary, duckdb]
         for name, package in BUNDLED_LIBRARIES.items():
             found = system_library(name, ld_arch)
             if found is None:
                 fail(f"{name} ({arch}) is not installed: install {package}")
+            roots.append(found)
             bundle_library(found, app / "usr" / "lib" / name, tool_patchelf)
+        for name, found in dependencies(roots).items():
+            target = app / "usr" / "lib" / name
+            if name not in EXCLUDED and name != "libduckdb.so" and not target.exists():
+                bundle_library(found, target, tool_patchelf)
         # Named after the app id, which is also the window's on Wayland: the desktop links the
         # running window to this entry, and so to its icon.
         desktop = LINUX_DIR / f"{APP_ID}.desktop"

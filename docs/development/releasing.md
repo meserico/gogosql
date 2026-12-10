@@ -23,9 +23,14 @@ version whose tag already exists, since pushing an old tag again starts no relea
 Packaging downloads the prebuilt `libduckdb` matching `Cargo.lock` into `target/duckdb/` and, on
 Linux, a pinned `appimagetool`; both are checked against the SHA-256 kept in the scripts
 (`DuckDb.SHA256` in `gogosql-cmd.py`, `TOOL_SHA256` in `installer/linux/build-appimage.py`), so
-updating the `duckdb` crate needs the new release's digests there. The AppImage ships unixODBC:
-building it needs `libodbc.so.2` and `libltdl.so.7` installed (`unixodbc-dev` on Debian/Ubuntu,
-`unixODBC-devel` on Fedora) and `patchelf`, which gives the bundled libraries the rpath `$ORIGIN`:
+updating the `duckdb` crate needs the new release's digests there. The AppImage ships the libraries
+the app needs beyond the C library: unixODBC and OpenSSL 3 (linked), and the X11, xkbcommon and
+Wayland client libraries winit and egui open with `dlopen` (`libxkbcommon`, `libxkbcommon-x11`,
+`libXcursor`, `libXrandr`, `libXi`, `libXinerama`, `libwayland-cursor`, `libwayland-egl`), each with
+the dependencies `ldd` finds for it, minus the AppImage community's exclude list (glibc and its
+loader, GL/EGL and drivers, `libxcb`, `libX11`, `libwayland-client`, fontconfig, freetype,
+`libstdc++`…, listed as `EXCLUDED` in `build-appimage.py`). All must be installed on the build
+machine (the script names the missing package), and `patchelf` gives each the rpath `$ORIGIN`:
 the AppImage sets no `LD_LIBRARY_PATH`, so the programs the app starts load the host's libraries.
 It also needs `desktop-file-validate`, `appstreamcli` and `zsyncmake` (`desktop-file-utils`,
 `appstream` and `zsync` packages): the script validates the desktop file and the AppStream
@@ -53,7 +58,10 @@ The x86_64 AppImage is listed in the AppImageHub catalog through `data/GoGoSql` 
 `AppImage/appimage.github.io`, holding `https://github.com/meserico/gogosql`; the catalog tests
 the x86_64 `.AppImage` of the newest release. That test needs the build on Ubuntu 22.04 (the
 oldest supported LTS), the desktop file and metainfo to validate, an English interface with the C
-locale and the light theme on a plain X11 session. Its naming advice (file name starting with the
+locale and the light theme on a plain X11 session, inside `firejail --net=none` on a
+GitHub `ubuntu-22.04` runner that lacks `libxkbcommon-x11` (hence the bundled libraries). glibc is
+not bundled: the image needs glibc 2.35 or newer, which the test reports as "not self-contained"
+but accepts. Its naming advice (file name starting with the
 repository name) is a convention the test does not check: the files keep the `GoGoSql-` prefix
 the in-app updater looks for.
 
