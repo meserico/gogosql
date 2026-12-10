@@ -59,7 +59,7 @@ fn harness(source: FixedSource, titlebar: bool) -> Harness<'static, Screen> {
                     has_session: false,
                     is_executing: false,
                 };
-                gogosql_ui::shell::titlebar::show(ui, rect, app, &menu, None);
+                gogosql_ui::shell::titlebar::show(ui, rect, app, &menu);
             }
             updates::show(ui.ctx(), ui.ctx().content_rect(), app);
             for command in app.take_commands() {

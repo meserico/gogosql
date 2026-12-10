@@ -24,13 +24,7 @@ pub struct MenuContext {
 }
 
 /// Draws the title bar across `rect`.
-pub fn show(
-    ui: &mut Ui,
-    rect: Rect,
-    state: &mut AppState,
-    menu: &MenuContext,
-    icon: Option<&egui::TextureHandle>,
-) {
+pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, menu: &MenuContext) {
     let p = Palette::of(ui.ctx());
     // Rounded window: the gradient is drawn rounded on all four corners over a rectangle that
     // reaches one radius below the bar, so only its top corners show (the dock covers the rest).
@@ -76,11 +70,10 @@ pub fn show(
     }
 
     // The title, centred over the whole bar and ignoring the pointer.
-    let title = format!("{}  {}", icons::APP, t("App_Title"));
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
-        title,
+        t("App_Title"),
         FontId::new(13.0, theme::semibold_family()),
         Palette::of(ui.ctx()).title_bar_fg(),
     );
@@ -91,12 +84,8 @@ pub fn show(
             .layout(Layout::left_to_right(Align::Center)),
     );
     content.add_space(10.0);
-    if let Some(icon) = icon {
-        content.add(
-            egui::Image::new((icon.id(), Vec2::splat(20.0))).corner_radius(CornerRadius::same(5)),
-        );
-        content.add_space(4.0);
-    }
+    crate::show_logo(&mut content, 20.0);
+    content.add_space(4.0);
     menus(&mut content, state, menu);
 
     // Caption buttons on the right edge.

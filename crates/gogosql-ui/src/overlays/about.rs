@@ -6,8 +6,8 @@ use crate::i18n::t;
 use crate::icons;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
-use crate::widgets::{self, AccentButton, paint_gradient, title_bar_stops};
-use egui::{Align2, FontId, RichText, Sense, Ui, Vec2};
+use crate::widgets::{self, AccentButton};
+use egui::{RichText, Ui};
 
 #[derive(Default)]
 pub struct About;
@@ -21,15 +21,7 @@ impl Overlay for About {
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
         ui.vertical_centered(|ui| {
-            let (tile, _) = ui.allocate_exact_size(Vec2::splat(72.0), Sense::hover());
-            paint_gradient(ui.painter(), tile, 20.0, &title_bar_stops(p), 1.0);
-            ui.painter().text(
-                tile.center(),
-                Align2::CENTER_CENTER,
-                icons::APP,
-                FontId::proportional(38.0),
-                theme::ON_TITLE_BAR,
-            );
+            crate::show_logo(ui, 80.0);
             ui.add_space(10.0);
             ui.label(
                 RichText::new(t("App_Title"))

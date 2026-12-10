@@ -59,7 +59,6 @@ pub struct GoGoSqlApp {
     toasts: toasts::ToastQueue,
     ids: DocumentIds,
     untitled: usize,
-    icon: Option<egui::TextureHandle>,
     dialogs: Vec<PendingDialog>,
     connecting: Vec<(uuid::Uuid, Pending<Arc<Session>>)>,
     scripting: Vec<ScriptJob>,
@@ -99,8 +98,6 @@ impl GoGoSqlApp {
         let ctx = cc.egui_ctx.clone();
         ctx.set_fonts(crate::fonts::definitions());
         theme::install(&ctx);
-        let icon = crate::icon_image()
-            .map(|image| ctx.load_texture("gogosql-icon", image, egui::TextureOptions::LINEAR));
         let placement = stores.load_window_placement();
         let mut state = AppState::new(ctx, paths, stores);
         match state.stores.load_connections() {
@@ -128,7 +125,6 @@ impl GoGoSqlApp {
             toasts: toasts::ToastQueue::default(),
             ids,
             untitled: 0,
-            icon,
             dialogs: Vec::new(),
             connecting: Vec::new(),
             scripting: Vec::new(),
@@ -1297,7 +1293,7 @@ impl eframe::App for GoGoSqlApp {
             has_session: self.state.active_session.is_some() || !self.known_sessions.is_empty(),
             is_executing,
         };
-        titlebar::show(ui, title_rect, &mut self.state, &menu, self.icon.as_ref());
+        titlebar::show(ui, title_rect, &mut self.state, &menu);
 
         // ---- the dock (or the work sessions page over it) ------------------------------------
         let mut dock_ui = ui.new_child(UiBuilder::new().max_rect(middle));

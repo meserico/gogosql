@@ -46,13 +46,37 @@ pub fn icon_rgba() -> Option<&'static (Vec<u8>, u32, u32)> {
     .as_ref()
 }
 
-/// The application icon as an egui image, for the title bar.
+/// The application icon as an egui image.
 pub fn icon_image() -> Option<egui::ColorImage> {
     let (rgba, w, h) = icon_rgba()?;
     Some(egui::ColorImage::from_rgba_unmultiplied(
         [*w as usize, *h as usize],
         rgba,
     ))
+}
+
+/// The application icon as a texture, uploaded once per context and shared by the title bar,
+/// the welcome page and the About dialog.
+pub fn icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::unique("gogosql-icon");
+    if let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(texture);
+    }
+    let options = egui::TextureOptions {
+        mipmap_mode: Some(egui::TextureFilter::Linear),
+        ..egui::TextureOptions::LINEAR
+    };
+    let texture = ctx.load_texture("gogosql-icon", icon_image()?, options);
+    ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+    Some(texture)
+}
+
+/// Allocates a `size` square and paints the application icon in it (the brand spots).
+pub fn show_logo(ui: &mut egui::Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
+    if let Some(texture) = icon_texture(ui.ctx()) {
+        egui::Image::new((texture.id(), rect.size())).paint_at(ui, rect);
+    }
 }
 
 /// Starts the application and blocks until its window closes.

@@ -8,9 +8,8 @@ use crate::i18n::t;
 use crate::icons;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
-use crate::widgets::{self, AccentButton, paint_gradient, paint_shadow, title_bar_stops};
-use egui::epaint::Shadow;
-use egui::{Align, Align2, CornerRadius, FontId, Layout, RichText, Sense, Stroke, Vec2};
+use crate::widgets::{self, AccentButton};
+use egui::{Align, CornerRadius, Layout, RichText, Stroke, Vec2};
 
 pub struct WelcomeDocument {
     id: DocumentId,
@@ -55,27 +54,7 @@ impl Document for WelcomeDocument {
                 ui.vertical_centered(|ui| {
                     ui.set_max_width(width);
 
-                    // The brand tile: the title bar's gradient, rounded, with a violet glow under it.
-                    let (tile, _) = ui.allocate_exact_size(Vec2::splat(96.0), Sense::hover());
-                    paint_shadow(
-                        ui.painter(),
-                        tile,
-                        28,
-                        Shadow {
-                            offset: [0, 12],
-                            blur: 32,
-                            spread: 0,
-                            color: p.dialog_shadow,
-                        },
-                    );
-                    paint_gradient(ui.painter(), tile, 28.0, &title_bar_stops(p), 1.0);
-                    ui.painter().text(
-                        tile.center(),
-                        Align2::CENTER_CENTER,
-                        icons::APP,
-                        FontId::proportional(50.0),
-                        theme::TITLE_BAR_TEXT,
-                    );
+                    crate::show_logo(ui, 112.0);
 
                     ui.add_space(18.0);
                     ui.label(

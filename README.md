@@ -111,6 +111,7 @@ python gogosql-cmd.py ci-env linux-amd64   # what the release workflow runs befo
 python gogosql-cmd.py package      # the package for this system
 python gogosql-cmd.py sign-sums    # sign artifacts/SHA256SUMS with the update key (minisign)
 python gogosql-cmd.py screenshots  # regenerate docs/screenshots (or a few: ... screenshots er 05-find)
+python scripts/icons.py            # render every icon from the masters in assets/icon/
 ```
 
 Pushing a version tag (`v1.2.3`) starts the release workflow, which builds and publishes a Windows

@@ -101,3 +101,15 @@ be on the `PATH` (apt, dnf, brew or scoop).
 The Windows installer takes `/RELAUNCH=1`: the updater runs it with
 `/SILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1`, and its `[Run]` section starts GoGoSql again
 at the end, as the user who started the update.
+
+## Icons
+
+The icon has two hand-drawn masters in `assets/icon/`: `gogosql.svg` (three interlocking rings
+around a prompt chevron) for sizes above 32 px, and `gogosql-small.svg` (two rings and a bolder
+chevron) for 32 px and below. `python scripts/icons.py` renders every derived file from them:
+`assets/icon/gogosql-1024.png` and `gogosql.icns` (macOS), `installer/linux/icons/*.png`
+(AppImage and desktop entry, 16 to 512 px), `crates/gogosql-ui/assets/gogosql-256.png`,
+`gogosql-64.png` and `gogosql.ico` (window icon, title bar, welcome page, About dialog, Windows
+installer). It uses the first of `rsvg-convert`, `magick` or `inkscape` found on the path, plus
+Pillow. Never edit the derived files by hand: `scripts/test_icons.py` fails when they drift from
+one another or when a small size is not drawn from the small master.

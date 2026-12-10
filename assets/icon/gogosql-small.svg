@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- GoGoSql icon for 32 px and below: two rings and a bolder prompt. -->
+  <defs>
+    <!-- Ring colours: one per engine family; the chevron is the query prompt. -->
+    <linearGradient id="teal" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#35CFCB"/><stop offset="1" stop-color="#128492"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FFB866"/><stop offset="1" stop-color="#EC6F3C"/>
+    </linearGradient>
+    <linearGradient id="lavender" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#B39BFF"/><stop offset="1" stop-color="#6E4BE3"/>
+    </linearGradient>
+    <linearGradient id="prompt" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#A68BFF"/><stop offset="1" stop-color="#5428D6"/>
+    </linearGradient>
+    <!-- Soft drop shadow that stays clean on light and dark backgrounds. -->
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="10"/>
+      <feOffset dy="10"/>
+      <feComponentTransfer><feFuncA type="linear" slope="0.22"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <g filter="url(#shadow)">
+    <circle cx="370" cy="512" r="230" fill="none" stroke="url(#teal)" stroke-width="110"/>
+    <circle cx="654" cy="512" r="230" fill="none" stroke="url(#amber)" stroke-width="110"/>
+    <!-- Teal passes over amber at the top crossing -->
+    <path d="M448.7 295.9 A230 230 0 0 1 558.4 380.1" fill="none" stroke="url(#teal)" stroke-width="110"/>
+    <!-- Prompt chevron with a white keyline -->
+    <path d="M419 362 L605 512 L419 662" fill="none" stroke="#FFFFFF" stroke-width="144" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M419 362 L605 512 L419 662" fill="none" stroke="url(#prompt)" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>
