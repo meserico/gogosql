@@ -1,5 +1,10 @@
 # GoGoSql
 
+> [!WARNING]
+> **GoGoSql is still under active development.** Features, settings and file formats may change
+> between releases, and bugs are to be expected. Try it on test or development databases first,
+> keep backups, and be careful before running it against production data.
+
 A desktop SQL IDE for many engines at once: SQLite, PostgreSQL, SQL Server and Azure SQL, MySQL
 and MariaDB, Oracle, DuckDB, and anything else reachable through ODBC. One frameless window with
 docking panels, several connections open side by side, and an interface in English, Italian,
