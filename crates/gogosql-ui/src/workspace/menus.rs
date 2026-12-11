@@ -191,41 +191,35 @@ pub fn session_switcher(ui: &mut Ui, state: &mut AppState) {
     };
     let (name, color) = match view.active() {
         Some(s) => (s.name.as_str(), p.session_color(s.color)),
-        None => (none.as_str(), p.muted),
+        None => (none.as_str(), p.ink_muted),
     };
     ui.add_space(10.0);
-    let font = egui::FontId::new(12.5, crate::theme::semibold_family());
+    let font = crate::theme::font::label();
+    let ink = p.ink;
     let mut job = egui::text::LayoutJob::default();
     job.append(
         "●",
         0.0,
         egui::TextFormat::simple(egui::FontId::proportional(13.0), color),
     );
-    job.append(
-        name,
-        6.0,
-        egui::TextFormat::simple(font.clone(), crate::theme::TITLE_BAR_TEXT),
-    );
+    job.append(name, 6.0, egui::TextFormat::simple(font.clone(), ink));
     job.append(
         ph::CARET_DOWN,
         8.0,
-        egui::TextFormat::simple(
-            egui::FontId::proportional(11.0),
-            crate::theme::TITLE_BAR_TEXT,
-        ),
+        egui::TextFormat::simple(egui::FontId::proportional(11.0), p.ink_muted),
     );
     let button = Button::new(job)
-        .fill(crate::theme::TITLE_BAR_PILL)
-        .stroke(egui::Stroke::new(1.5, color))
-        .corner_radius(egui::CornerRadius::same(14))
-        .min_size(Vec2::new(0.0, 26.0));
+        .fill(p.surface_raised)
+        .stroke(egui::Stroke::new(crate::theme::STROKE_HAIRLINE, p.border))
+        .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_PILL))
+        .min_size(Vec2::new(0.0, crate::theme::CONTROL_SM + 2.0));
     let response = egui::containers::menu::MenuButton::from_button(button)
         .ui(ui, |ui| {
             let global = ui.ctx().global_style();
             *ui.style_mut() = (*global).clone();
             for s in &view.sessions {
                 let mut job = egui::text::LayoutJob::default();
-                let fg = Palette::of(ui.ctx()).foreground;
+                let fg = Palette::of(ui.ctx()).ink;
                 job.append(
                     if s.active { ph::CHECK } else { " " },
                     0.0,
@@ -294,7 +288,7 @@ pub fn status_session(ui: &mut Ui, state: &mut AppState) {
     job.append(
         &active.name,
         6.0,
-        egui::TextFormat::simple(egui::FontId::proportional(12.0), p.foreground),
+        egui::TextFormat::simple(egui::FontId::proportional(12.0), p.ink),
     );
     let r = ui.add(
         Button::new(job)

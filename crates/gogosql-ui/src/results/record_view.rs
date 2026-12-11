@@ -112,7 +112,7 @@ impl ResultGrid {
                                 });
                                 r.col(|ui| {
                                     if changed {
-                                        ui.painter().rect_filled(ui.max_rect(), 0.0, p.pending_row);
+                                        ui.painter().rect_filled(ui.max_rect(), 0.0, p.run_soft);
                                     }
                                     let shown = self.cell_text(row, c);
                                     if writable {
@@ -161,11 +161,11 @@ impl ResultGrid {
                                         }
                                     } else {
                                         let (text, color) = match (value, shown) {
-                                            (_, Some(s)) => (s, p.foreground),
+                                            (_, Some(s)) => (s, p.ink),
                                             (Value::Null, None) => {
-                                                (t("Results_NullValue").to_string(), p.null_text)
+                                                (t("Results_NullValue").to_string(), p.ink_faint)
                                             }
-                                            (v, None) => (preview(v), p.foreground),
+                                            (v, None) => (preview(v), p.ink),
                                         };
                                         ui.add(
                                             egui::Label::new(RichText::new(text).color(color))

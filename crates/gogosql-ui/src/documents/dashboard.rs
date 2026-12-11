@@ -557,7 +557,7 @@ impl DashboardDocument {
             ui.add_space(8.0);
             for (i, spec) in self.spec.variables.iter_mut().enumerate() {
                 let var = &self.variables[i];
-                ui.label(RichText::new(&spec.name).color(p.muted));
+                ui.label(RichText::new(&spec.name).color(p.ink_muted));
                 // Borrowed for the frame: the value is only copied when an option is picked.
                 let shown = if spec.selected.is_empty() {
                     t("Dashboard_NoValue")
@@ -694,7 +694,7 @@ impl DashboardDocument {
                 ui.label(
                     RichText::new(t("Dashboard_VariableHint"))
                         .size(12.0)
-                        .color(Palette::of(ui.ctx()).muted),
+                        .color(Palette::of(ui.ctx()).ink_muted),
                 );
                 if from_query {
                     let label = ui.label(t("Dashboard_ChoicesQuery"));
@@ -841,7 +841,7 @@ impl DashboardDocument {
         let spec = &self.spec.tiles[i];
         let mut action = None;
         egui::Frame::new()
-            .fill(p.card)
+            .fill(p.surface_raised)
             .stroke(egui::Stroke::new(1.0, p.border))
             .corner_radius(8)
             .inner_margin(egui::Margin::same(8))
@@ -876,7 +876,7 @@ impl DashboardDocument {
                             ui.label(
                                 RichText::new(at.format("%H:%M:%S").to_string())
                                     .size(10.5)
-                                    .color(p.muted),
+                                    .color(p.ink_muted),
                             );
                         }
                     });
@@ -935,14 +935,14 @@ impl DashboardDocument {
                                 egui::Align2::LEFT_TOP,
                                 tf("Dashboard_Max", &[&crate::results::aggregates::short(hi)]),
                                 egui::FontId::proportional(10.0),
-                                p.muted,
+                                p.ink_muted,
                             );
                             ui.painter().text(
                                 rect.left_bottom(),
                                 egui::Align2::LEFT_BOTTOM,
                                 tf("Dashboard_Min", &[&crate::results::aggregates::short(lo)]),
                                 egui::FontId::proportional(10.0),
-                                p.muted,
+                                p.ink_muted,
                             );
                         }
                     }
@@ -956,7 +956,7 @@ impl DashboardDocument {
                             &set.columns,
                             &set.rows.rows,
                             size,
-                            [p.foreground, p.muted, p.border],
+                            [p.ink, p.ink_muted, p.border],
                         );
                         chart::paint(&ui.painter_at(rect), rect.min, scene);
                     }

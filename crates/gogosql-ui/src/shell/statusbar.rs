@@ -1,4 +1,4 @@
-//! The 28 px status bar, extended with: the
+//! The 24 px status bar (`code_small` in `ink_muted` on `surface`), extended with: the
 //! connection, server version, read-only and environment badges, caret position, rows and time
 //! of the last run, the pending-transaction indicator, running tasks and unread notifications.
 
@@ -21,20 +21,29 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, status: &DocumentStat
         se: corner,
         ..CornerRadius::ZERO
     };
-    ui.painter().rect_filled(rect, bottom, p.chrome);
+    ui.painter().rect_filled(rect, bottom, p.surface);
     ui.painter().line_segment(
         [rect.left_top(), rect.right_top()],
         Stroke::new(1.0, p.border),
     );
 
-    let inner = rect.shrink2(Vec2::new(10.0, 0.0));
+    // A little room inside the bar, so its chips never touch its edges.
+    let inner = rect.shrink2(Vec2::new(10.0, 3.0));
     let mut bar = ui.new_child(
         UiBuilder::new()
             .max_rect(inner)
             .layout(Layout::left_to_right(Align::Center)),
     );
     bar.spacing_mut().item_spacing.x = 8.0;
-    let small = |text: String| RichText::new(text).size(12.0);
+    // The bar is lower than a control (24 against 28 px): its chips and buttons are sized to
+    // it, so nothing is laid out past its bottom edge and cut off by the window.
+    bar.spacing_mut().interact_size.y = inner.height();
+    bar.spacing_mut().button_padding.y = 1.0;
+    let small = |text: String| {
+        RichText::new(text)
+            .font(crate::theme::font::code_small())
+            .color(p.ink_muted)
+    };
     crate::workspace::menus::status_session(&mut bar, state);
     parked_connections(&mut bar, state);
 
@@ -43,26 +52,29 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, status: &DocumentStat
     let session = state.active_session.and_then(|id| state.find_session(id));
     match &session {
         None => {
-            bar.label(RichText::new(icons::DISCONNECT).size(13.0).color(p.muted));
-            bar.label(small(t("StatusBar_NoConnection").to_string()).color(p.muted));
+            bar.label(
+                RichText::new(icons::DISCONNECT)
+                    .size(13.0)
+                    .color(p.ink_muted),
+            );
+            bar.label(small(t("StatusBar_NoConnection").to_string()).color(p.ink_muted));
         }
         Some(session) => {
             let descriptor = session.descriptor();
             let tint = gogosql_abstractions::connection_options::connection_color(descriptor)
                 .map(crate::theme::rgb);
             if let Some(color) = tint {
-                // The connection's own colour paints a band along the status bar.
+                // The connection's own colour is a band at the bar's left edge, never a fill.
                 ui.painter().rect_filled(
-                    Rect::from_min_max(rect.left_top(), egui::pos2(rect.right(), rect.top() + 3.0)),
+                    Rect::from_min_size(
+                        rect.left_top(),
+                        egui::vec2(crate::theme::STROKE_ENV, rect.height()),
+                    ),
                     CornerRadius::ZERO,
                     color,
                 );
             }
-            bar.label(
-                RichText::new(icons::DATABASE)
-                    .size(13.0)
-                    .color(tint.unwrap_or(p.success)),
-            );
+            bar.label(RichText::new(icons::DATABASE).size(13.0).color(p.success));
             // Read once: the server information is behind a lock and cloned out of it.
             let info = session.server_info();
             let product = info
@@ -76,7 +88,7 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, status: &DocumentStat
             if let Some(info) = info
                 && !info.server_version.is_empty()
             {
-                bar.label(small(info.server_version).color(p.muted));
+                bar.label(small(info.server_version).color(p.ink_muted));
             }
             let env = descriptor.environment;
             widgets::soft_badge(&mut bar, t(env.key()), p.environment(env));
@@ -105,7 +117,7 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, status: &DocumentStat
         if unread > 0 {
             let name = t("Menu_View_Notifications");
             let r = indicator(ui, name, |ui| {
-                widgets::badge(ui, &unread.to_string(), p.danger, p.on_danger());
+                widgets::badge(ui, &unread.to_string(), p.danger_soft, p.danger);
             })
             .on_hover_text(name);
             if r.clicked() {
@@ -117,7 +129,7 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, status: &DocumentStat
             let name = tf("StatusBar_TasksRunning", &[&active]);
             let r = indicator(ui, &name, |ui| {
                 ui.label(small(active.to_string()));
-                ui.label(RichText::new(icons::TASKS).size(13.0).color(p.muted));
+                ui.label(RichText::new(icons::TASKS).size(13.0).color(p.ink_muted));
                 widgets::indeterminate_bar(ui, 70.0, 4.0);
             })
             .on_hover_text(name.as_str());
@@ -132,11 +144,11 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, status: &DocumentStat
                     tf("Results_RowCount", &[&rows]),
                     format_elapsed(elapsed)
                 ))
-                .color(p.muted),
+                .color(p.ink_muted),
             );
         }
         if let Some((line, col)) = status.caret {
-            ui.label(small(tf("StatusBar_Caret", &[&line, &col])).color(p.muted));
+            ui.label(small(tf("StatusBar_Caret", &[&line, &col])).color(p.ink_muted));
         }
     });
 }
@@ -153,7 +165,7 @@ fn parked_connections(ui: &mut Ui, state: &mut AppState) {
     let p = Palette::of(ui.ctx());
     let name = tf("StatusBar_ParkedConnections", &[&count]);
     let r = indicator(ui, &name, |ui| {
-        ui.label(RichText::new(icons::CONNECT).size(13.0).color(p.muted));
+        ui.label(RichText::new(icons::CONNECT).size(13.0).color(p.ink_muted));
         ui.label(RichText::new(count.to_string()).size(12.0));
     })
     .on_hover_ui(|ui| {
@@ -195,7 +207,7 @@ fn indicator(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) -> egui::Respon
             egui::epaint::RectShape::filled(
                 response.rect.expand2(Vec2::new(0.0, 2.0)),
                 CornerRadius::same(4),
-                p.hover,
+                p.surface_hover,
             ),
         );
     }

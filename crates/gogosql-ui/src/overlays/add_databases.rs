@@ -101,13 +101,9 @@ impl Overlay for AddDatabases {
         }
         self.poll(state);
         let p = Palette::of(ui.ctx());
-        ui.label(
-            egui::RichText::new(t("Explorer_AddDatabaseTitle"))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(egui::RichText::new(t("Explorer_AddDatabaseTitle")).font(theme::font::title()));
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(t("Explorer_AddDatabaseHint")).color(p.muted));
+        ui.label(egui::RichText::new(t("Explorer_AddDatabaseHint")).color(p.ink_muted));
         ui.add_space(10.0);
         let search = widgets::search_field(
             ui,
@@ -130,7 +126,7 @@ impl Overlay for AddDatabases {
                 if self.loading.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(egui::RichText::new(t("Metadata_Loading")).color(p.muted));
+                        ui.label(egui::RichText::new(t("Metadata_Loading")).color(p.ink_muted));
                     });
                     return;
                 }
@@ -139,7 +135,9 @@ impl Overlay for AddDatabases {
                     return;
                 }
                 if self.choices.is_empty() {
-                    ui.label(egui::RichText::new(t("Explorer_NoDatabasesToAdd")).color(p.muted));
+                    ui.label(
+                        egui::RichText::new(t("Explorer_NoDatabasesToAdd")).color(p.ink_muted),
+                    );
                     return;
                 }
                 let filter = self.filter_lower.1.as_str();
@@ -152,7 +150,9 @@ impl Overlay for AddDatabases {
                     widgets::checkbox(ui, ticked, name.as_str());
                 }
                 if shown == 0 {
-                    ui.label(egui::RichText::new(t("Explorer_NoDatabaseMatches")).color(p.muted));
+                    ui.label(
+                        egui::RichText::new(t("Explorer_NoDatabaseMatches")).color(p.ink_muted),
+                    );
                 }
             });
         ui.add_space(14.0);

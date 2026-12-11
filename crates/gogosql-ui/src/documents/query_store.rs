@@ -603,7 +603,7 @@ impl Document for QueryStoreDocument {
             ui.colored_label(p.danger, format!("{}  {e}", icons::ERROR));
         }
         if let Some(s) = &self.status {
-            ui.label(RichText::new(s).color(p.muted));
+            ui.label(RichText::new(s).color(p.ink_muted));
         }
         // The plan of the chosen plan row, at the bottom.
         if let Some(view) = &mut self.plan {

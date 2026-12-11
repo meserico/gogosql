@@ -257,6 +257,10 @@ pub struct TabStyle {
     /// By `Default` it's `false`.
     pub hline_below_active_tab_name: bool,
 
+    /// GoGoSql patch: a line painted along the top edge of every active tab (`Stroke::NONE`, the
+    /// default, paints nothing).
+    pub active_top_line: Stroke,
+
     /// Spacing between tabs.
     pub spacing: f32,
 
@@ -528,6 +532,7 @@ impl Default for TabStyle {
             spacing: 0.0,
             tab_body: TabBodyStyle::default(),
             hline_below_active_tab_name: false,
+            active_top_line: Stroke::NONE,
             minimum_width: None,
         }
     }

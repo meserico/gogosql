@@ -606,7 +606,7 @@ impl Document for DataEditorDocument {
             ui.label(RichText::new(icons::TABLE).family(crate::theme::semibold_family()));
             ui.label(RichText::new(&self.table).family(crate::theme::semibold_family()));
             widgets::toolbar_separator(ui);
-            ui.label(RichText::new("WHERE").monospace().color(p.syntax_keyword));
+            ui.label(RichText::new("WHERE").monospace().color(p.syn_keyword));
             let r = widgets::name_field(
                 ui.add(
                     egui::TextEdit::singleline(&mut self.filter)
@@ -620,11 +620,7 @@ impl Document for DataEditorDocument {
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 reload = Some(0);
             }
-            ui.label(
-                RichText::new("ORDER BY")
-                    .monospace()
-                    .color(p.syntax_keyword),
-            );
+            ui.label(RichText::new("ORDER BY").monospace().color(p.syn_keyword));
             let r = widgets::name_field(
                 ui.add(
                     egui::TextEdit::singleline(&mut self.order)
@@ -744,7 +740,7 @@ impl Document for DataEditorDocument {
         }
         if let Some(error) = &self.error {
             egui::Frame::new()
-                .fill(p.danger.gamma_multiply(0.12))
+                .fill(p.danger_soft)
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());

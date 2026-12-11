@@ -5,7 +5,6 @@
 //! number, raw SQL, NULL); [`ParamPrompt::render`] lets that choice produce the SQL.
 
 use crate::i18n::t;
-use crate::icons;
 use crate::theme::Palette;
 use crate::widgets;
 use crate::workbench::prefs::RememberedValue;
@@ -54,7 +53,11 @@ impl ParamPrompt {
     ) -> PromptAction {
         let p = Palette::of(ui.ctx());
         let mut action = PromptAction::None;
-        ui.label(RichText::new(t("Params_Hint")).size(12.0).color(p.muted));
+        ui.label(
+            RichText::new(t("Params_Hint"))
+                .size(12.0)
+                .color(p.ink_muted),
+        );
         egui::Grid::new(("param_prompt", salt))
             .num_columns(3)
             .show(ui, |ui| {
@@ -94,7 +97,7 @@ impl ParamPrompt {
             });
         ui.horizontal(|ui| {
             if ui
-                .add(widgets::AccentButton::new(t("Params_Run")).icon(icons::PLAY))
+                .add(widgets::AccentButton::new(t("Params_Run")).run())
                 .clicked()
             {
                 action = PromptAction::Run;

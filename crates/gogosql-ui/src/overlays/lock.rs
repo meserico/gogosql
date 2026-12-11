@@ -61,12 +61,8 @@ impl Overlay for LockScreen {
                     .size(40.0)
                     .color(p.accent),
             );
-            ui.label(
-                RichText::new(t("Lock_Title"))
-                    .size(18.0)
-                    .family(theme::semibold_family()),
-            );
-            ui.label(RichText::new(t("Lock_Message")).color(p.muted));
+            ui.label(RichText::new(t("Lock_Title")).font(theme::font::title()));
+            ui.label(RichText::new(t("Lock_Message")).color(p.ink_muted));
         });
         ui.add_space(12.0);
         let response = crate::workspace::keyboard::named(

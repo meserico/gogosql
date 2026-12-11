@@ -472,7 +472,7 @@ impl ResultsPane {
         let mut close: Option<u64> = None;
         let mut compare_request: Option<(u64, u64)> = None;
         egui::Frame::new()
-            .fill(p.chrome)
+            .fill(p.bg)
             .inner_margin(egui::Margin {
                 left: 6,
                 right: 6,
@@ -527,9 +527,9 @@ impl ResultsPane {
                                                         }
                                                         _ => {
                                                             if selected {
-                                                                p.tab_selected_fg
+                                                                p.ink
                                                             } else {
-                                                                p.tab_fg
+                                                                p.ink_muted
                                                             }
                                                         }
                                                     };
@@ -595,7 +595,7 @@ impl ResultsPane {
                                     let menu = |ui: &mut Ui| {
                                         ui.label(
                                             RichText::new(t("Compare_With"))
-                                                .color(p.muted)
+                                                .color(p.ink_muted)
                                                 .size(12.0),
                                         );
                                         let mut others =

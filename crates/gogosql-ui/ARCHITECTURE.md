@@ -21,7 +21,7 @@ The user interface is an eframe/egui application. `gogosql-app` only calls `gogo
 | `phase2.rs` | Entry points of every phase-2 feature (currently an information toast). |
 | `stores.rs` | **Adapter** over `gogosql_persistence`, with one background writer thread for the query history, local history, work sessions and the interface's small files (deployment cart, explorer preferences, bookmarks, window placement). |
 | `script_files.rs` | Reading scripts within the editor's size limit and writing them atomically (both called from background tasks). |
-| `theme.rs`, `fonts.rs`, `icons.rs`, `widgets.rs` | Look: palette (light/dark), Inter + Cascadia Mono, Phosphor icons, shared widgets (`AccentButton`, `IconButton`, cards, toolbars, badges). |
+| `theme.rs`, `fonts.rs`, `icons.rs`, `widgets.rs` | Look: the design system's role palette (dark default, light, high contrast), sizes, radii and type scale; IBM Plex Sans + a bundled monospace font (OFL); Phosphor icons; shared widgets (`AccentButton` for Run and dialog confirms, `IconButton`, cards, toolbars, status badges, overlines). |
 | `motion.rs` | Animation durations, easing and the "Reduce motion" switch; every animated widget goes through it. |
 | `gestures.rs`, `i18n.rs`, `tasks.rs`, `file_dialogs.rs` | Shortcuts, localization helpers, `Pending<T>` over `TaskHandle<T>`, non-blocking native file dialogs. |
 
@@ -30,7 +30,7 @@ The user interface is an eframe/egui application. `gogosql-app` only calls `gogo
 * **Nothing blocks the UI thread.** Every catalogue read, query, connect, commit, script and apply
   runs on `BackgroundTaskService` (`AppState::spawn`) and is polled once per frame through
   `Pending<T>`. The services' wakers call `request_repaint`. Completion is the one exception: it
-  runs on a plain thread so it does not flood the Task Center.
+  runs on a plain thread so it does not flood the Task center.
 * **Views never act on each other.** They queue an `AppCommand`; `app.rs` dispatches the queue at
   the end of the frame. Confirmations carry the commands to run on "yes".
 * **Every visible string goes through `gogosql_localization`** (`i18n::t`, `tf`; counts use plural placeholders in the strings, see the architecture document). New keys are added

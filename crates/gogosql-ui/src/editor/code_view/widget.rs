@@ -374,8 +374,8 @@ impl CodeView {
         let wrap = (params.min_size.x - gutter_width - 2.0 * MARGIN.x).max(50.0);
         let placeholder = TextFormat {
             font_id: params.font.clone(),
-            color: p.muted,
-            background: p.surface_alt,
+            color: p.ink_faint,
+            background: p.surface_hover,
             ..Default::default()
         };
         let wrap_width = if params.word_wrap {
@@ -522,7 +522,7 @@ impl CodeView {
                     }
                     // A subtle band behind the lines holding a caret.
                     if focused {
-                        let band = p.foreground.gamma_multiply(0.05);
+                        let band = p.syn_current_line;
                         let mut done = Vec::new();
                         for s in self.cursors.all() {
                             let line = lines.line_of(s.head);
@@ -568,7 +568,7 @@ impl CodeView {
                             );
                         }
                     }
-                    painter.galley(origin, galley.clone(), p.foreground);
+                    painter.galley(origin, galley.clone(), p.ink);
                     for (from, _) in map.hidden() {
                         let at = map.to_display(*from);
                         for r in crate::editor::decorations::range_rects(
@@ -622,7 +622,7 @@ impl CodeView {
                             ) {
                                 painter.line_segment(
                                     [r.left_bottom(), r.right_bottom()],
-                                    Stroke::new(1.0, p.foreground),
+                                    Stroke::new(1.0, p.ink),
                                 );
                             }
                         }
@@ -1226,13 +1226,14 @@ impl CodeView {
         p: &Palette,
     ) {
         let painter = ui.painter_at(gutter);
-        painter.rect_filled(gutter, CornerRadius::ZERO, p.surface_alt);
+        painter.rect_filled(gutter, CornerRadius::ZERO, p.surface_sunken);
         painter.line_segment(
             [gutter.right_top(), gutter.right_bottom()],
             Stroke::new(1.0, p.border),
         );
         let clip = ui.clip_rect();
-        let number_font = FontId::monospace(params.font.size * 0.9);
+        // `code_small` (11 at the default 13) in `ink_faint`; the caret's line in `ink`.
+        let number_font = FontId::monospace(params.font.size * 11.0 / 13.0);
         let caret_line = lines.line_of(self.cursors.primary().head);
         let mut toggled = None;
         let row_starts = self.row_starts(galley);
@@ -1251,13 +1252,13 @@ impl CodeView {
                     Vec2::new(gutter.width(), height),
                 );
                 if params.marked_line == Some(number) {
-                    painter.rect_filled(row, CornerRadius::ZERO, p.danger.gamma_multiply(0.18));
+                    painter.rect_filled(row, CornerRadius::ZERO, p.danger_soft);
                 }
                 if params.show_line_numbers {
                     let color = if line == caret_line {
-                        p.foreground
+                        p.ink
                     } else {
-                        p.muted
+                        p.ink_faint
                     };
                     painter.text(
                         egui::pos2(gutter.left() + numbers_width - 4.0, top + height * 0.5),
@@ -1291,9 +1292,9 @@ impl CodeView {
                         )
                     });
                     let color = if r.hovered() || folded {
-                        p.foreground
+                        p.ink
                     } else {
-                        p.muted
+                        p.ink_muted
                     };
                     paint_arrow(&painter, arrow.center(), folded, color);
                     if r.clicked() {

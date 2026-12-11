@@ -1650,7 +1650,7 @@ impl ErDiagramDocument {
             ui.label(
                 RichText::new(tf("Er_AddColumnTo", &[&table_name]))
                     .size(12.0)
-                    .color(p.muted),
+                    .color(p.ink_muted),
             );
             let label = ui.label(t("Er_ColumnName"));
             let name = ui
@@ -2059,7 +2059,7 @@ impl ErDiagramDocument {
             self.fit_pending = false;
         }
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, p.surface_alt);
+        painter.rect_filled(rect, 0.0, p.surface_raised);
         let origin = rect.min;
         let zoom = self.canvas.zoom;
         // Lines under the boxes; the selected table's lines stand out. A line whose two boxes
@@ -2169,7 +2169,7 @@ impl ErDiagramDocument {
                     Align2::LEFT_CENTER,
                     &cache.title,
                     FontId::proportional(13.0 * zoom),
-                    p.foreground,
+                    p.ink,
                 );
                 if zoom > 0.45 {
                     for (i, (column, (type_text, mark))) in
@@ -2200,9 +2200,9 @@ impl ErDiagramDocument {
                         let name_color = if pending_column {
                             p.success
                         } else if column.is_nullable {
-                            p.muted
+                            p.ink_muted
                         } else {
-                            p.foreground
+                            p.ink
                         };
                         let font = if column.is_primary_key {
                             FontId::new(12.0 * zoom, crate::theme::semibold_family())
@@ -2219,7 +2219,7 @@ impl ErDiagramDocument {
                             name_color,
                             type_text,
                             FontId::monospace(10.0 * zoom),
-                            p.muted,
+                            p.ink_muted,
                         );
                     }
                 }
@@ -2412,7 +2412,7 @@ impl ErDiagramDocument {
                 Align2::CENTER_CENTER,
                 t("Er_Empty"),
                 FontId::proportional(14.0),
-                p.muted,
+                p.ink_muted,
             );
         }
     }
@@ -2720,7 +2720,7 @@ impl Document for ErDiagramDocument {
         widgets::toolbar(ui, |ui| {
             ui.label(
                 RichText::new(self.toolbar_text.summary.as_str())
-                    .color(p.muted)
+                    .color(p.ink_muted)
                     .size(12.0),
             );
             if self.left_out > 0 {
@@ -2747,7 +2747,7 @@ impl Document for ErDiagramDocument {
             ui.label(
                 RichText::new(self.toolbar_text.zoom.as_str())
                     .size(12.0)
-                    .color(p.muted),
+                    .color(p.ink_muted),
             );
             if ui
                 .add(IconButton::new(icons::PLUS, t("Er_ZoomIn")))
@@ -3052,7 +3052,7 @@ impl Document for ErDiagramDocument {
             let mut delete = false;
             let mut edited = false;
             widgets::toolbar(ui, |ui| {
-                ui.label(RichText::new(t("Er_Note")).size(12.0).color(p.muted));
+                ui.label(RichText::new(t("Er_Note")).size(12.0).color(p.ink_muted));
                 if let Some(note) = self.view.notes.get_mut(i) {
                     edited = widgets::name_field(
                         ui.add(egui::TextEdit::singleline(&mut note.text).desired_width(360.0)),

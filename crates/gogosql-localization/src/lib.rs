@@ -170,10 +170,11 @@ pub fn trf<S: AsRef<str>>(key: &str, args: &[S]) -> String {
     if args.is_empty() {
         return template.into_owned();
     }
-    let localized: Vec<&str> = args
+    let localized: Vec<Cow<'_, str>> = args
         .iter()
         .map(|arg| localize_argument(arg.as_ref()))
         .collect();
+    let localized: Vec<&str> = localized.iter().map(|arg| arg.as_ref()).collect();
     format_composite(&template, &localized, current_culture())
         .unwrap_or_else(|| template.into_owned())
 }
@@ -191,12 +192,33 @@ pub fn key_argument(key: &str) -> String {
     marked
 }
 
-/// Translates an argument made by [`key_argument`] (an unknown key shows as the key itself);
-/// any other argument is returned as it came.
-pub fn localize_argument(argument: &str) -> &str {
-    match argument.strip_prefix(KEY_ARGUMENT_MARK) {
-        Some(key) => lookup(key).unwrap_or(key),
-        None => argument,
+/// Separates the arguments of a key argument made by [`key_argument_with`].
+const KEY_ARGUMENT_SEPARATOR: char = '\u{2}';
+
+/// Marks `key` as an argument to translate when the message is shown, formatted with its own
+/// `args` (a failed task names the task by its title, which names the connection): see
+/// [`key_argument`].
+pub fn key_argument_with<S: AsRef<str>>(key: &str, args: &[S]) -> String {
+    let mut marked = key_argument(key);
+    for arg in args {
+        marked.push(KEY_ARGUMENT_SEPARATOR);
+        marked.push_str(arg.as_ref());
+    }
+    marked
+}
+
+/// Translates an argument made by [`key_argument`] or [`key_argument_with`] (an unknown key
+/// shows as the key itself); any other argument is borrowed as it came.
+pub fn localize_argument(argument: &str) -> Cow<'_, str> {
+    let Some(marked) = argument.strip_prefix(KEY_ARGUMENT_MARK) else {
+        return Cow::Borrowed(argument);
+    };
+    match marked.split_once(KEY_ARGUMENT_SEPARATOR) {
+        Some((key, args)) => {
+            let args: Vec<&str> = args.split(KEY_ARGUMENT_SEPARATOR).collect();
+            Cow::Owned(trf(key, &args))
+        }
+        None => Cow::Borrowed(lookup(marked).unwrap_or(marked)),
     }
 }
 
@@ -476,6 +498,14 @@ mod tests {
         assert_eq!(localize_argument(&key_argument("Not_A_Key")), "Not_A_Key");
         assert_eq!(localize_argument("near \"FROM\""), "near \"FROM\"");
         assert_eq!(localize_argument("Not_A_Key"), "Not_A_Key");
+        // A key argument with arguments of its own is formatted with them.
+        assert_eq!(
+            trf(
+                "Error_BackgroundTaskFailed",
+                &[key_argument_with("Connection_Opening", &["shop"])]
+            ),
+            "L'attività in background 'Connessione a shop…' non è riuscita."
+        );
 
         let text = format_composite("{0:N0}", &["1234567"], "it").unwrap();
         assert_eq!(text, "1.234.567");

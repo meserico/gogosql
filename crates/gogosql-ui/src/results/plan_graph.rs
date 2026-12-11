@@ -289,7 +289,7 @@ pub fn to_svg(plan: &ExecutionPlan, layout: &PlanLayout, p: &Palette, heavy: boo
     let mut out = String::with_capacity(512 + nodes.len() * 600);
     let _ = writeln!(
         out,
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.0}\" height=\"{h:.0}\" viewBox=\"0 0 {w:.0} {h:.0}\" font-family=\"Inter, Segoe UI, Helvetica, Arial, sans-serif\">"
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.0}\" height=\"{h:.0}\" viewBox=\"0 0 {w:.0} {h:.0}\" font-family=\"IBM Plex Sans, Segoe UI, Helvetica, Arial, sans-serif\">"
     );
     let _ = writeln!(
         out,
@@ -338,7 +338,7 @@ pub fn to_svg(plan: &ExecutionPlan, layout: &PlanLayout, p: &Palette, heavy: boo
             )),
             r.width(),
             r.height(),
-            css(p.card),
+            css(p.surface_raised),
             css(if on { p.danger } else { p.border }),
             if on { 2.5 } else { 1.0 }
         );
@@ -353,7 +353,7 @@ pub fn to_svg(plan: &ExecutionPlan, layout: &PlanLayout, p: &Palette, heavy: boo
             "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"12.5\" fill=\"{}\">{}</text>",
             x + 10.0,
             y + 20.0,
-            css(p.foreground),
+            css(p.ink),
             esc(&truncate(&n.operation, 24))
         );
         if let Some(d) = &n.detail {
@@ -362,7 +362,7 @@ pub fn to_svg(plan: &ExecutionPlan, layout: &PlanLayout, p: &Palette, heavy: boo
                 "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"10.5\" fill=\"{}\">{}</text>",
                 x + 10.0,
                 y + 34.0,
-                css(p.muted),
+                css(p.ink_muted),
                 esc(&truncate(d, 28))
             );
         }
@@ -438,7 +438,7 @@ pub fn diagram(
                     continue;
                 };
                 let share = laid.share;
-                painter.rect_filled(rect, 6.0 * z, p.card);
+                painter.rect_filled(rect, 6.0 * z, p.surface_raised);
                 painter.rect_filled(
                     Rect::from_min_size(rect.min, Vec2::new(5.0 * z, rect.height())),
                     2.0,
@@ -461,7 +461,7 @@ pub fn diagram(
                     Align2::LEFT_TOP,
                     truncate(&title, 24),
                     FontId::proportional(12.5 * z),
-                    p.foreground,
+                    p.ink,
                 );
                 if let Some(d) = &n.detail {
                     painter.text(
@@ -469,7 +469,7 @@ pub fn diagram(
                         Align2::LEFT_TOP,
                         truncate(d, 28),
                         FontId::proportional(10.5 * z),
-                        p.muted,
+                        p.ink_muted,
                     );
                 }
                 painter.text(

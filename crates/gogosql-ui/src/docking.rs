@@ -1,6 +1,6 @@
 //! The docked workspace: tools on the left (Explorer, Connections),
-//! documents in the centre, tools along the bottom (Properties, Task Center, Notifications,
-//! Messages, Query History).
+//! documents in the centre, tools along the bottom (Properties, Task center, Notifications,
+//! Messages, Query history).
 //!
 //! Documents live *in* the dock tree as `Box<dyn Document>`; closing one always goes through
 //! [`AppCommand::CloseDocuments`], so the unsaved-work question is asked in one place.
@@ -314,50 +314,56 @@ pub fn dock_style(ui: &Ui) -> egui_dock::Style {
     style.separator.width = 1.0;
     style.separator.extra_interact_width = 6.0;
     style.separator.color_idle = p.border;
-    style.separator.color_hovered = p.splitter_hover;
+    style.separator.color_hovered = p.accent;
     style.separator.color_dragged = p.accent;
 
-    style.tab_bar.bg_fill = p.chrome;
-    style.tab_bar.height = 32.0;
+    style.tab_bar.bg_fill = p.bg;
+    style.tab_bar.height = crate::theme::TAB_HEIGHT;
     style.tab_bar.hline_color = p.border;
     style.tab_bar.corner_radius = CornerRadius::ZERO;
     style.tab_bar.fill_tab_bar = false;
 
+    // The active tab merges with its body and carries the 2 px accent line on top; the others
+    // are text on the strip. Radius `sm`, top corners only.
+    let r = crate::theme::RADIUS_SM;
     let radius = CornerRadius {
-        nw: 8,
-        ne: 8,
+        nw: r,
+        ne: r,
         sw: 0,
         se: 0,
     };
     style.tab.active.bg_fill = p.surface;
-    style.tab.active.text_color = p.tab_selected_fg;
+    style.tab.active.text_color = p.ink;
     style.tab.active.outline_color = p.border;
     style.tab.active.corner_radius = radius;
     style.tab.focused.bg_fill = p.surface;
-    style.tab.focused.text_color = p.tab_selected_fg;
+    style.tab.focused.text_color = p.ink;
     style.tab.focused.outline_color = p.border;
     style.tab.focused.corner_radius = radius;
     style.tab.inactive.bg_fill = Color32::TRANSPARENT;
-    style.tab.inactive.text_color = p.tab_fg;
+    style.tab.inactive.text_color = p.ink_muted;
     style.tab.inactive.outline_color = Color32::TRANSPARENT;
     style.tab.inactive.corner_radius = radius;
-    style.tab.hovered.bg_fill = p.hover;
-    style.tab.hovered.text_color = p.foreground;
+    style.tab.hovered.bg_fill = p.surface_hover;
+    style.tab.hovered.text_color = p.ink;
+    style.tab.active.outline_color = Color32::TRANSPARENT;
+    style.tab.focused.outline_color = Color32::TRANSPARENT;
     style.tab.hovered.outline_color = Color32::TRANSPARENT;
     style.tab.hovered.corner_radius = radius;
     style.tab.active_with_kb_focus = style.tab.active.clone();
     style.tab.inactive_with_kb_focus = style.tab.inactive.clone();
     style.tab.focused_with_kb_focus = style.tab.focused.clone();
-    style.tab.hline_below_active_tab_name = true;
+    style.tab.hline_below_active_tab_name = false;
+    style.tab.active_top_line = Stroke::new(crate::theme::STROKE_FOCUS, p.accent);
     style.tab.spacing = 4.0;
     style.tab.tab_body.bg_fill = p.surface;
     style.tab.tab_body.stroke = Stroke::NONE;
     style.tab.tab_body.inner_margin = Margin::same(0);
     style.tab.tab_body.corner_radius = CornerRadius::ZERO;
 
-    style.buttons.close_tab_bg_fill = p.hover;
-    style.buttons.close_tab_color = p.muted;
-    style.buttons.close_tab_active_color = p.foreground;
+    style.buttons.close_tab_bg_fill = p.surface_hover;
+    style.buttons.close_tab_color = p.ink_muted;
+    style.buttons.close_tab_active_color = p.ink;
 
     style.overlay.selection_color = p.accent.gamma_multiply(0.5);
     style.overlay.button_color = p.accent_soft;
@@ -420,9 +426,9 @@ impl ShellTabViewer<'_> {
                         title.push_str(&format!("  ({unread})"));
                     }
                     (
-                        WidgetText::RichText(std::sync::Arc::new(egui::RichText::new(
-                            title.as_str(),
-                        ))),
+                        WidgetText::RichText(std::sync::Arc::new(
+                            egui::RichText::new(title.as_str()).font(crate::theme::font::label()),
+                        )),
                         title,
                     )
                 })
@@ -435,51 +441,51 @@ impl ShellTabViewer<'_> {
                 let dirty = d.has_unsaved_work()
                     || d.has_unapplied_grid_edits()
                     || d.status().pending_transaction;
-                // A connection with its own colour tints its tabs with a stripe-like dot.
+                // A connection with its own colour marks its tabs with a band.
                 let color = d.session().and_then(|s| {
                     gogosql_abstractions::connection_options::connection_color(s.descriptor())
                 });
                 // A tab waiting for its save to close says so.
                 let saving = self.state.closing_documents.contains(&d.id());
-                (dirty, color, saving).hash(&mut h);
+                // The unsaved dot follows the theme.
+                let dark = crate::theme::Palette::of(&self.state.ctx).dark;
+                (dirty, color, saving, dark).hash(&mut h);
                 let icon = d.icon();
                 self.titles.get(id, h.finish(), || {
                     let title = d.title();
-                    let dot = if dirty { "• " } else { "" };
                     let text = if saving {
-                        format!("{icon}  {dot}{}", tf("Shell_TabSaving", &[&title]))
+                        format!("{icon}  {}", tf("Shell_TabSaving", &[&title]))
                     } else {
-                        format!("{icon}  {dot}{title}")
+                        format!("{icon}  {title}")
                     };
-                    let widget = match color {
-                        Some([r, g, b]) => {
-                            let mut job = egui::text::LayoutJob::default();
-                            job.append(
-                                "▍",
-                                0.0,
-                                egui::TextFormat {
-                                    color: crate::theme::rgb([r, g, b]),
-                                    font_id: egui::FontId::proportional(13.0),
-                                    ..Default::default()
-                                },
-                            );
-                            job.append(
-                                &text,
-                                2.0,
-                                egui::TextFormat {
-                                    color: egui::Color32::PLACEHOLDER,
-                                    font_id: egui::FontId::proportional(13.0),
-                                    ..Default::default()
-                                },
-                            );
-                            WidgetText::LayoutJob(job.into())
-                        }
-                        // Shared rich text: the per-frame copy egui_dock takes is a pointer.
-                        None => WidgetText::RichText(std::sync::Arc::new(egui::RichText::new(
-                            text.as_str(),
-                        ))),
+                    let font = crate::theme::font::label();
+                    let plain = |color| egui::TextFormat {
+                        color,
+                        font_id: font.clone(),
+                        ..Default::default()
                     };
-                    (widget, text)
+                    let mut job = egui::text::LayoutJob::default();
+                    // The connection's colour: a 3 px band before the name, never a fill.
+                    if let Some(rgb) = color {
+                        job.append(
+                            "\u{258D}",
+                            0.0,
+                            egui::TextFormat {
+                                color: crate::theme::rgb(rgb),
+                                font_id: egui::FontId::monospace(13.0),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    // Unsaved work: a dot in the run colour before the name.
+                    if dirty {
+                        let run = crate::theme::Palette::for_dark(dark).run;
+                        job.append("\u{25CF}", 2.0, plain(run));
+                    }
+                    // PLACEHOLDER: the dock paints the name in the tab state's colour.
+                    job.append(&text, 4.0, plain(egui::Color32::PLACEHOLDER));
+                    let plain_text = if dirty { format!("• {text}") } else { text };
+                    (WidgetText::LayoutJob(job.into()), plain_text)
                 })
             }
         }

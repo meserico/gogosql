@@ -1,4 +1,4 @@
-//! The 40 px title bar: the app icon, the menus, the title and
+//! The 36 px title bar, on the window background (`bg`): the app icon, the menus, the title and
 //! the caption buttons. It is the window's caption: dragging it moves the window and a double
 //! click maximizes, as a system title bar does.
 
@@ -9,7 +9,6 @@ use crate::i18n::t;
 use crate::icons;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
-use crate::widgets::{paint_gradient, title_bar_stops};
 use egui::{
     Align, Align2, Button, Color32, CornerRadius, FontId, KeyboardShortcut, Layout, Rect, RichText,
     Sense, Ui, UiBuilder, Vec2, ViewportCommand,
@@ -26,34 +25,19 @@ pub struct MenuContext {
 /// Draws the title bar across `rect`.
 pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, menu: &MenuContext) {
     let p = Palette::of(ui.ctx());
-    // Rounded window: the gradient is drawn rounded on all four corners over a rectangle that
-    // reaches one radius below the bar, so only its top corners show (the dock covers the rest).
+    // Rounded window: only the bar's top corners follow the window's rounding.
     let corner = crate::shell::window_frame::radius(ui);
-    let gradient_rect = rect.with_max_y(rect.bottom() + f32::from(corner));
-    paint_gradient(
-        ui.painter(),
-        gradient_rect,
-        f32::from(corner),
-        &title_bar_stops(p),
-        1.0,
+    let top = CornerRadius {
+        nw: corner,
+        ne: corner,
+        ..CornerRadius::ZERO
+    };
+    ui.painter().rect_filled(rect, top, p.bg);
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        egui::Stroke::new(theme::STROKE_HAIRLINE, p.border),
     );
-
-    // A thin strip in the work session's colour along the bottom edge: always clear where you are.
-    // A hairline in the title text's colour above it keeps every colour readable on the
-    // gradient, the blue ones included.
-    if let Some(active) = crate::workspace::sessions_view::get(ui.ctx()).active() {
-        let strip = Rect::from_min_max(
-            egui::pos2(rect.left(), rect.bottom() - 3.0),
-            rect.right_bottom(),
-        );
-        ui.painter()
-            .rect_filled(strip, CornerRadius::ZERO, p.session_color(active.color));
-        ui.painter().hline(
-            strip.x_range(),
-            strip.top() - 0.5,
-            egui::Stroke::new(1.0, p.title_bar_separator()),
-        );
-    }
 
     // The whole bar is the drag handle; widgets drawn on top of it take their own clicks first.
     let bar = ui.interact(
@@ -74,8 +58,8 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, menu: &MenuContext) {
         rect.center(),
         Align2::CENTER_CENTER,
         t("App_Title"),
-        FontId::new(13.0, theme::semibold_family()),
-        Palette::of(ui.ctx()).title_bar_fg(),
+        theme::font::heading(),
+        p.ink_muted,
     );
 
     let mut content = ui.new_child(
@@ -121,13 +105,18 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, menu: &MenuContext) {
     }
 }
 
-/// `Button.CaptionButton`: 46 × 40, white glyph, translucent white on hover, red for close.
+/// `Button.CaptionButton`: 46 × 36, `ink_muted` glyph, `surface_hover` on hover, the danger
+/// soft fill and glyph for close.
 fn caption_button(ui: &mut Ui, icon: &str, tooltip: &str, close: bool) -> egui::Response {
     let p = Palette::of(ui.ctx());
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(46.0, theme::TITLE_BAR_HEIGHT), Sense::click());
     if response.hovered() {
-        let fill = if close { p.danger } else { p.caption_hover() };
+        let fill = if close {
+            p.danger_soft
+        } else {
+            p.surface_hover
+        };
         // The close button sits in the window's top-right corner and follows its rounding.
         let corner = if close {
             CornerRadius {
@@ -143,8 +132,12 @@ fn caption_button(ui: &mut Ui, icon: &str, tooltip: &str, close: bool) -> egui::
         rect.center(),
         Align2::CENTER_CENTER,
         icon,
-        FontId::proportional(15.0),
-        p.title_bar_fg(),
+        FontId::proportional(theme::ICON_SIZE),
+        match (close, response.hovered()) {
+            (true, true) => p.danger,
+            (_, true) => p.ink,
+            _ => p.ink_muted,
+        },
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
     response.on_hover_text(tooltip)
@@ -160,12 +153,12 @@ fn item(ui: &mut Ui, text: &str, shortcut: Option<&KeyboardShortcut>, enabled: b
 }
 
 fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
-    // Only the menu's own headers turn white; the drop-downs keep the theme's colours (popups
+    // Only the menu's own headers are restyled; the drop-downs keep the theme's colours (popups
     // are drawn with the global style, not this scope's).
     let palette = Palette::of(ui.ctx());
-    let hover = palette.title_bar_hover();
+    let hover = palette.surface_hover;
     let visuals = &mut ui.style_mut().visuals;
-    visuals.override_text_color = Some(palette.title_bar_fg());
+    visuals.override_text_color = Some(palette.ink);
     for w in [
         &mut visuals.widgets.inactive,
         &mut visuals.widgets.noninteractive,
@@ -182,7 +175,7 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
         w.weak_bg_fill = hover;
         w.bg_fill = hover;
         w.bg_stroke = egui::Stroke::NONE;
-        w.corner_radius = CornerRadius::same(6);
+        w.corner_radius = CornerRadius::same(theme::RADIUS_SM);
     }
     ui.spacing_mut().button_padding = Vec2::new(9.0, 5.0);
 

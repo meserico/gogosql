@@ -1,7 +1,7 @@
 //! The toast's severity edge and border share the card's corner radius.
 
 use egui::{Color32, CornerRadius, Rect, Shape, Stroke, pos2};
-use gogosql_ui::theme::{TOAST_EDGE_WIDTH, TOAST_RADIUS};
+use gogosql_ui::theme::{RADIUS_MD, TOAST_EDGE_WIDTH};
 use gogosql_ui::widgets::paint_accent_edge;
 
 #[test]
@@ -12,7 +12,7 @@ fn accent_edge_and_border_use_the_card_radius() {
         paint_accent_edge(
             ui.painter(),
             card,
-            TOAST_RADIUS,
+            RADIUS_MD,
             TOAST_EDGE_WIDTH,
             Color32::RED,
             Stroke::new(1.0, Color32::GRAY),
@@ -27,7 +27,7 @@ fn accent_edge_and_border_use_the_card_radius() {
         })
         .collect();
     assert_eq!(rects.len(), 2);
-    let radius = CornerRadius::same(TOAST_RADIUS);
+    let radius = CornerRadius::same(RADIUS_MD);
     for (_, r) in &rects {
         assert_eq!(r.rect, card, "both shapes cover the whole card");
         assert_eq!(r.corner_radius, radius);

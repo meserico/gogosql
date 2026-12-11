@@ -490,7 +490,7 @@ impl CompareView {
                     &[&counts[0], &counts[1], &counts[2], &counts[3]],
                 ))
                 .size(12.0)
-                .color(p.muted),
+                .color(p.ink_muted),
             );
             if self.duplicates.0 > 0 {
                 ui.label(
@@ -566,7 +566,7 @@ impl CompareView {
                         body.rows(22.0, shown.len(), |mut row| {
                             let d = &rows[shown[row.index()]];
                             let (mark, color) = match d.kind {
-                                RowDiff::Same => ("=", p.muted),
+                                RowDiff::Same => ("=", p.ink_muted),
                                 RowDiff::Changed => ("≠", p.warning),
                                 RowDiff::OnlyLeft => ("−", p.danger),
                                 RowDiff::OnlyRight => ("+", p.success),
@@ -599,11 +599,11 @@ impl CompareView {
                                         ui.painter().rect_filled(
                                             ui.max_rect(),
                                             0.0,
-                                            p.warning.gamma_multiply(0.18),
+                                            p.warning_soft,
                                         );
                                         ui.label(
                                             RichText::new(format!("{} → {}", text(l), text(r)))
-                                                .color(p.foreground),
+                                                .color(p.ink),
                                         )
                                         // Built only while hovered.
                                         .on_hover_ui(

@@ -78,19 +78,19 @@ struct Scheduler {
     indexing: Option<(IndexKey, Pending<OwnerIndex>)>,
     last_check: Option<Instant>,
     launched_at: Option<DateTime<Utc>>,
-    /// Counts the changes to `tasks`, `saved` and `running`: the Task Center's rows are built
+    /// Counts the changes to `tasks`, `saved` and `running`: the Task center's rows are built
     /// again only when it moves (**Observer** (GoF) by version counter).
     version: u64,
-    /// The Task Center's rows and the version, privacy mode and connections revision they were
+    /// The Task center's rows and the version, privacy mode and connections revision they were
     /// built for.
     view: Option<(ViewKey, Arc<Vec<TaskRow>>)>,
 }
 
-/// What the Task Center's rows were built for: the scheduler's version, privacy mode and the
+/// What the Task center's rows were built for: the scheduler's version, privacy mode and the
 /// saved connections' revision (a rename changes the names the rows show).
 type ViewKey = (u64, bool, u64);
 
-/// One task as the Task Center draws it, its texts written once per change.
+/// One task as the Task center draws it, its texts written once per change.
 struct TaskRow {
     id: uuid::Uuid,
     header: String,
@@ -925,14 +925,14 @@ fn describe(
     }
 }
 
-/// What the user asked of a task in the Task Center, done once the list is drawn.
+/// What the user asked of a task in the Task center, done once the list is drawn.
 enum TaskCommand {
     RunNow(uuid::Uuid),
     Edit(uuid::Uuid),
     Delete(uuid::Uuid),
 }
 
-/// The Task Center's rows, built again only when the tasks, the saved exports, the runs,
+/// The Task center's rows, built again only when the tasks, the saved exports, the runs,
 /// privacy mode or the saved connections changed; the lock is held only to fetch them.
 fn task_rows(state: &AppState) -> Option<Arc<Vec<TaskRow>>> {
     let mut s = SCHEDULER.lock();
@@ -999,7 +999,7 @@ fn task_rows(state: &AppState) -> Option<Arc<Vec<TaskRow>>> {
     Some(rows)
 }
 
-/// The Task Center's section: scheduled tasks, their next and last runs, drawn from rows
+/// The Task center's section: scheduled tasks, their next and last runs, drawn from rows
 /// built once per change ([`task_rows`]), never under the scheduler's lock.
 pub fn task_center_section(ui: &mut Ui, state: &mut AppState) {
     let p = Palette::of(ui.ctx());
@@ -1023,14 +1023,22 @@ pub fn task_center_section(ui: &mut Ui, state: &mut AppState) {
         return;
     };
     if rows.is_empty() {
-        ui.label(RichText::new(t("Schedule_Empty")).size(12.0).color(p.muted));
+        ui.label(
+            RichText::new(t("Schedule_Empty"))
+                .size(12.0)
+                .color(p.ink_muted),
+        );
         return;
     }
     for task in rows.iter() {
         egui::CollapsingHeader::new(&task.header)
             .id_salt(("schedule", task.id))
             .show(ui, |ui| {
-                ui.label(RichText::new(&task.description).size(12.0).color(p.muted));
+                ui.label(
+                    RichText::new(&task.description)
+                        .size(12.0)
+                        .color(p.ink_muted),
+                );
                 ui.label(RichText::new(&task.schedule).size(12.0));
                 ui.horizontal(|ui| {
                     if ui
@@ -1266,11 +1274,7 @@ impl Overlay for ScheduleEditor {
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
-        ui.label(
-            RichText::new(t("Schedule_Title"))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t("Schedule_Title")).font(crate::theme::font::title()));
         ui.add_space(6.0);
         widgets::field(ui, t("Schedule_Name"), None, |ui| {
             crate::widgets::name_field(
@@ -1344,7 +1348,7 @@ impl Overlay for ScheduleEditor {
             }
             ActionKind::Export => {
                 if self.saved.is_empty() {
-                    ui.label(RichText::new(t("Schedule_NoSavedExports")).color(p.muted));
+                    ui.label(RichText::new(t("Schedule_NoSavedExports")).color(p.ink_muted));
                 }
                 let mut delete = None;
                 for saved in &self.saved {
@@ -1359,7 +1363,8 @@ impl Overlay for ScheduleEditor {
                             }
                         } else if ui
                             .add(
-                                IconButton::new(icons::DELETE, t("Schedule_Delete")).color(p.muted),
+                                IconButton::new(icons::DELETE, t("Schedule_Delete"))
+                                    .color(p.ink_muted),
                             )
                             .clicked()
                         {

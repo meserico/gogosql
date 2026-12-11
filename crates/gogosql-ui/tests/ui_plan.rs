@@ -1,5 +1,5 @@
 //! Headless UI test of the plan diagram: the heaviest-path toggle and "Export SVG…", answered by
-//! a scripted save dialog and written through the file facade as a Task Center task.
+//! a scripted save dialog and written through the file facade as a Task center task.
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -65,7 +65,7 @@ fn the_diagram_exports_svg_with_the_heaviest_path() {
     }
     assert!(h.query_by_label_contains("Saved to").is_some());
     let tasks = h.state().0.as_ref().unwrap().tasks.completed();
-    assert!(!tasks.is_empty(), "the write ran as a Task Center task");
+    assert!(!tasks.is_empty(), "the write ran as a Task center task");
     let svg = std::fs::read_to_string(&target).unwrap();
     assert!(svg.starts_with("<svg") && svg.contains("Seq Scan big"));
     assert!(

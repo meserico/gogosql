@@ -373,7 +373,7 @@ impl MonitorDocument {
     fn lane_ui(&self, ui: &mut Ui, i: usize, width: f32, p: &Palette) {
         let lane = &self.lanes[i];
         egui::Frame::new()
-            .fill(p.card)
+            .fill(p.surface_raised)
             .stroke(egui::Stroke::new(1.0, p.border))
             .corner_radius(8)
             .inner_margin(egui::Margin::same(8))
@@ -388,12 +388,12 @@ impl MonitorDocument {
                         ui.label(
                             RichText::new(at.format("%H:%M:%S").to_string())
                                 .size(10.5)
-                                .color(p.muted),
+                                .color(p.ink_muted),
                         );
                     }
                 });
                 let summary = if i == 0 {
-                    RichText::new(t("Monitor_Baseline")).color(p.muted)
+                    RichText::new(t("Monitor_Baseline")).color(p.ink_muted)
                 } else {
                     match &lane.diff {
                         Some(d) if d.count() == 0 => {
@@ -531,7 +531,11 @@ impl Document for MonitorDocument {
         if self.refresh_seconds > 0 {
             self.auto.banner(ui);
         }
-        let label = ui.label(RichText::new(t("Monitor_Query")).size(12.0).color(p.muted));
+        let label = ui.label(
+            RichText::new(t("Monitor_Query"))
+                .size(12.0)
+                .color(p.ink_muted),
+        );
         ui.add(
             egui::TextEdit::multiline(&mut self.sql)
                 .code_editor()

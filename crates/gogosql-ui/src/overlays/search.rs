@@ -376,11 +376,7 @@ impl Overlay for SearchOverlay {
         } else {
             "Workbench_SearchData"
         };
-        ui.label(
-            RichText::new(t(title))
-                .size(20.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t(title)).font(crate::theme::font::title()));
         ui.add_space(8.0);
         // ---- connection
         self.sessions.refresh(state);
@@ -483,7 +479,7 @@ impl Overlay for SearchOverlay {
                 ui.label(
                     RichText::new(format!("{done}/{total}"))
                         .size(11.5)
-                        .color(p.muted),
+                        .color(p.ink_muted),
                 );
             }
         });
@@ -496,7 +492,7 @@ impl Overlay for SearchOverlay {
         let mut clicked: Option<Hit> = None;
         let found = self.found.lock();
         if found.hits.is_empty() && self.running.is_none() && self.searched.is_some() {
-            ui.label(RichText::new(t("Search_NoResults")).color(p.muted));
+            ui.label(RichText::new(t("Search_NoResults")).color(p.ink_muted));
         }
         if found.failed > 0 {
             widgets::field_error(ui, tf("Search_TablesFailed", &[&found.failed]));
@@ -518,12 +514,12 @@ impl Overlay for SearchOverlay {
                                 .family(theme::semibold_family()),
                             );
                             if self.source {
-                                ui.label(RichText::new(&hit.detail).size(11.5).color(p.muted));
+                                ui.label(RichText::new(&hit.detail).size(11.5).color(p.ink_muted));
                             } else {
                                 ui.label(
                                     RichText::new(tf("Search_RowsFound", &[&hit.count]))
                                         .size(11.5)
-                                        .color(p.muted),
+                                        .color(p.ink_muted),
                                 );
                             }
                         });

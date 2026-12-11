@@ -1649,7 +1649,7 @@ mod tests {
             let fonts = diagram_fonts(&pic(&[table])).expect("a font");
             assert!(text.contains("/F4 "), "{label}");
             if label == "cyrillic" {
-                // The bundled Inter and Cascadia cover Cyrillic: nothing is missing, the bold is
+                // The bundled IBM Plex Sans and monospace font cover Cyrillic: nothing is missing, the bold is
                 // a real bold face and the types are set in the monospaced one.
                 assert!(fonts.has_bold() && fonts.has_mono());
                 assert!(text.contains("/F5 ") && text.contains("/F6 "));

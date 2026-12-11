@@ -77,7 +77,7 @@ pub fn strips(
         if !used[slot(edge)] {
             continue;
         }
-        ui.painter().rect_filled(rect, CornerRadius::ZERO, p.chrome);
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, p.bg);
         let line = match edge {
             DockEdge::Left => [rect.right_top(), rect.right_bottom()],
             DockEdge::Right => [rect.left_top(), rect.left_bottom()],
@@ -167,14 +167,13 @@ pub fn overlay(
                 );
                 let header =
                     Rect::from_min_size(frame.min, vec2(frame.width(), theme::MINIMIZED_STRIP));
-                ui.painter()
-                    .rect_filled(header, CornerRadius::ZERO, p.chrome);
+                ui.painter().rect_filled(header, CornerRadius::ZERO, p.bg);
                 ui.painter().text(
                     header.left_center() + vec2(10.0, 0.0),
                     Align2::LEFT_CENTER,
                     format!("{}  {}", kind.icon(), t(kind.title_key())),
                     FontId::proportional(13.0),
-                    p.foreground,
+                    p.ink,
                 );
                 let button = Rect::from_min_size(
                     header.right_top() - vec2(header.height(), 0.0),

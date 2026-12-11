@@ -208,7 +208,7 @@ impl StatisticsView {
                                     let arrow = match previous {
                                         Some(prev) if *v > prev => (" ▲", p.danger),
                                         Some(prev) if *v < prev => (" ▼", p.success),
-                                        _ => ("", p.foreground),
+                                        _ => ("", p.ink),
                                     };
                                     ui.label(show(*v));
                                     if !arrow.0.is_empty() {
@@ -218,7 +218,7 @@ impl StatisticsView {
                             }
                             row.col(|ui| {
                                 let avg = values.iter().sum::<f64>() / values.len().max(1) as f64;
-                                ui.label(RichText::new(show(avg)).color(p.muted));
+                                ui.label(RichText::new(show(avg)).color(p.ink_muted));
                             });
                         });
                     }

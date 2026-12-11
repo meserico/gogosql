@@ -8,8 +8,8 @@ from tables you drop on a canvas, and can read an existing SELECT back for visua
 
 ## Opening an ER diagram
 
-- **Where:** Database > ER Diagram; context menu on a schema or database > ER Diagram; context
-  menu on a table > ER Diagram; on a multi-selection of tables > ER Diagram.
+- **Where:** Database > ER diagram; context menu on a schema or database > ER diagram; context
+  menu on a table > ER diagram; on a multi-selection of tables > ER diagram.
 - **How:** each table is a box with its columns and keys; each foreign key is a line between two
   boxes. Boxes are laid out automatically and can be dragged; the canvas pans and zooms (Zoom in,
   Zoom out, Fit). Read again reloads the tables: the boxes already drawn stay where they are,
@@ -116,7 +116,7 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
   text…"), each installed font read once, and the export or print button waits for them; the
   job then reuses them; when the diagram's text changes while the window is open (a refresh,
   a note), they are chosen again. Every print writes its own temporary file. Building the PDF, writing the files and sending them to the printer run in the
-  background (they show in the Task Center), so the window stays responsive; a print failure
+  background (they show in the Task center), so the window stays responsive; a print failure
   carries the code `GGS-ER-0001`, a file that is not a layout `GGS-ER-0002`.
 
 ## References graph

@@ -155,6 +155,98 @@ const BASE_KEYWORDS: &[&str] = &[
     "COALESCE",
 ];
 
+/// How a token is set: the face of its family it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Face {
+    Regular,
+    /// SQL keywords, semi-bold.
+    Bold,
+    /// Comments.
+    Italic,
+}
+
+/// Data types, coloured as types wherever they appear (`VARCHAR(20)` included).
+const TYPES: &[&str] = &[
+    "INT",
+    "INTEGER",
+    "BIGINT",
+    "SMALLINT",
+    "TINYINT",
+    "DECIMAL",
+    "NUMERIC",
+    "NUMBER",
+    "FLOAT",
+    "REAL",
+    "DOUBLE",
+    "MONEY",
+    "CHAR",
+    "NCHAR",
+    "VARCHAR",
+    "NVARCHAR",
+    "VARCHAR2",
+    "NVARCHAR2",
+    "TEXT",
+    "NTEXT",
+    "CLOB",
+    "NCLOB",
+    "BLOB",
+    "BYTEA",
+    "BINARY",
+    "VARBINARY",
+    "DATE",
+    "TIME",
+    "TIMESTAMP",
+    "TIMESTAMPTZ",
+    "DATETIME",
+    "DATETIME2",
+    "DATETIMEOFFSET",
+    "INTERVAL",
+    "BOOLEAN",
+    "BOOL",
+    "BIT",
+    "UUID",
+    "UNIQUEIDENTIFIER",
+    "JSON",
+    "JSONB",
+    "XML",
+    "SERIAL",
+    "BIGSERIAL",
+];
+
+/// Words that open a parenthesis without being a function call (`IN (…)`, `VALUES (…)`).
+const CLAUSES: &[&str] = &[
+    "IN",
+    "VALUES",
+    "EXISTS",
+    "AS",
+    "ON",
+    "USING",
+    "OVER",
+    "FILTER",
+    "WITHIN",
+    "AND",
+    "OR",
+    "NOT",
+    "INTO",
+    "TABLE",
+    "KEY",
+    "REFERENCES",
+    "CHECK",
+    "UNIQUE",
+    "ANY",
+    "ALL",
+    "SOME",
+    "WHERE",
+    "SELECT",
+    "FROM",
+    "JOIN",
+    "WITH",
+    "RETURNS",
+    "PRIMARY",
+    "INDEX",
+    "VIEW",
+];
+
 /// Colours `text` for the editor. `highlights` are char ranges painted behind the text (find
 /// matches); `current` is the one match painted stronger.
 pub fn layout_job(
@@ -179,59 +271,95 @@ pub fn layout_job(
 
     let base = TextFormat {
         font_id: font.clone(),
-        color: palette.foreground,
+        color: palette.ink,
         ..Default::default()
     };
-    // (start, end, colour, italic): comments are italic by kind, never by colour.
-    let mut spans: Vec<(usize, usize, Color32, bool)> = Vec::new();
-    for token in tokenize(coloured, options) {
-        let color = match token.kind {
-            TokenKind::Whitespace => palette.foreground,
-            TokenKind::Comment => palette.syntax_comment,
+    // (start, end, colour, face): keywords are semi-bold and comments italic by kind, never by
+    // colour.
+    let mut spans: Vec<(usize, usize, Color32, Face)> = Vec::new();
+    let tokens = tokenize(coloured, options);
+    for (i, token) in tokens.iter().enumerate() {
+        let next = tokens.get(i + 1);
+        let adjacent = |t: Option<&gogosql_sql::tokenizer::Token<'_>>| {
+            t.is_some_and(|t| t.start == token.start + token.text.len())
+        };
+        let previous_is_colon = i > 0 && {
+            let prev = &tokens[i - 1];
+            prev.text == ":" && prev.start + 1 == token.start
+        };
+        let (color, face) = match token.kind {
+            TokenKind::Whitespace => (palette.ink, Face::Regular),
+            TokenKind::Comment => (palette.syn_comment, Face::Italic),
             TokenKind::Literal => {
                 if token
                     .text
                     .starts_with(|c: char| c.is_ascii_digit() || c == '.')
                 {
-                    palette.syntax_number
+                    (palette.syn_number, Face::Regular)
                 } else {
-                    palette.syntax_string
+                    (palette.syn_string, Face::Regular)
                 }
             }
-            TokenKind::QuotedIdentifier => palette.syntax_identifier,
-            TokenKind::Punctuation => palette.syntax_punctuation,
+            TokenKind::QuotedIdentifier => (palette.syn_identifier, Face::Regular),
+            // `:name` parameters: the colon and the name are one parameter.
+            TokenKind::Punctuation
+                if token.text == "?"
+                    || (token.text == ":"
+                        && adjacent(next)
+                        && next.is_some_and(|n| n.kind == TokenKind::Word)) =>
+            {
+                (palette.syn_param, Face::Regular)
+            }
+            TokenKind::Punctuation => (palette.syn_operator, Face::Regular),
             TokenKind::Word => {
-                if token.text.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                    palette.syntax_number
-                } else if keywords.contains(token.text) {
-                    palette.syntax_keyword
+                let word = token.text;
+                if word.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                    (palette.syn_number, Face::Regular)
+                } else if previous_is_colon || word.starts_with(['@', '$']) {
+                    (palette.syn_param, Face::Regular)
+                } else if TYPES.iter().any(|t| t.eq_ignore_ascii_case(word)) {
+                    (palette.syn_type, Face::Regular)
+                } else if adjacent(next)
+                    && next.is_some_and(|n| n.text == "(")
+                    && !CLAUSES.iter().any(|t| t.eq_ignore_ascii_case(word))
+                {
+                    (palette.syn_function, Face::Regular)
+                } else if keywords.contains(word) {
+                    (palette.syn_keyword, Face::Bold)
                 } else {
-                    palette.foreground
+                    (palette.syn_identifier, Face::Regular)
                 }
             }
         };
-        let italic = token.kind == TokenKind::Comment;
-        spans.push((token.start, token.start + token.text.len(), color, italic));
+        spans.push((token.start, token.start + token.text.len(), color, face));
     }
     if !rest.is_empty() {
-        spans.push((coloured.len(), text.len(), palette.foreground, false));
+        spans.push((coloured.len(), text.len(), palette.ink, Face::Regular));
     }
     // Tokens must cover the text exactly; anything the tokenizer skipped is filled in plainly so
     // the galley always holds every character (the cursor would be wrong otherwise).
     let mut covered = 0;
-    let mut filled: Vec<(usize, usize, Color32, bool)> = Vec::with_capacity(spans.len());
-    for (s, e, c, italic) in spans {
+    let mut filled: Vec<(usize, usize, Color32, Face)> = Vec::with_capacity(spans.len());
+    for (s, e, c, face) in spans {
         if s > covered {
-            filled.push((covered, s, palette.foreground, false));
+            filled.push((covered, s, palette.ink, Face::Regular));
         }
         if e > covered {
-            filled.push((s.max(covered), e, c, italic));
+            filled.push((s.max(covered), e, c, face));
             covered = e;
         }
     }
     if covered < text.len() {
-        filled.push((covered, text.len(), palette.foreground, false));
+        filled.push((covered, text.len(), palette.ink, Face::Regular));
     }
+    // The bundled monospace has real semi-bold and italic faces; another family is slanted
+    // instead and keeps its weight.
+    let faces = (font.family == egui::FontFamily::Monospace).then(|| {
+        (
+            FontId::new(font.size, crate::theme::mono_semibold_family()),
+            FontId::new(font.size, crate::theme::mono_italic_family()),
+        )
+    });
 
     // Find matches come in as char ranges; turned into byte ranges once.
     let byte_ranges: Vec<(usize, usize, bool)> = if highlights.is_empty() {
@@ -249,7 +377,7 @@ pub fn layout_job(
             .collect()
     };
 
-    for (s, e, color, italic) in filled {
+    for (s, e, color, face) in filled {
         // Split each span at highlight boundaries so the background follows the match exactly.
         // Matches are sorted and disjoint: only those overlapping the span are looked at.
         let mut cuts = vec![s, e];
@@ -284,7 +412,12 @@ pub fn layout_job(
                     palette.warning.gamma_multiply(0.25)
                 };
             }
-            format.italics = italic;
+            match (face, &faces) {
+                (Face::Bold, Some((bold, _))) => format.font_id = bold.clone(),
+                (Face::Italic, Some((_, italic))) => format.font_id = italic.clone(),
+                (Face::Italic, None) => format.italics = true,
+                _ => {}
+            }
             format.underline = Stroke::NONE;
             job.append(&text[a..b], 0.0, format);
         }
@@ -322,12 +455,12 @@ mod tests {
         assert!(job.sections.len() > 5);
     }
 
-    /// Italics follow the token kind: a palette whose comment colour equals another token's
-    /// colour italicizes only the comments.
+    /// The italic face follows the token kind: a palette whose comment colour equals another
+    /// token's colour sets only the comments in italic.
     #[test]
     fn only_comments_are_italic() {
         let mut p = *crate::theme::Palette::for_dark(false);
-        p.syntax_comment = p.foreground;
+        p.syn_comment = p.ink;
         let job = layout_job(
             "x -- c",
             &Keywords::default(),
@@ -339,7 +472,8 @@ mod tests {
         );
         for section in &job.sections {
             let piece = &job.text[section.byte_range.start.0..section.byte_range.end.0];
-            assert_eq!(section.format.italics, piece.starts_with("--"), "{piece:?}");
+            let italic = section.format.font_id.family == crate::theme::mono_italic_family();
+            assert_eq!(italic, piece.starts_with("--"), "{piece:?}");
         }
     }
 

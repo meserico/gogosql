@@ -18,16 +18,15 @@ use egui::{Color32, Context, Id};
 /// egui's own default for its widgets when motion is not reduced.
 const EGUI_DEFAULT: f32 = 1.0 / 12.0;
 
-/// The duration tokens. Short and ease-out: motion confirms a change, it never makes the user
-/// wait for it.
+/// The duration tokens. Short and ease-out, never over the design system's 120 ms: motion
+/// confirms a change, it never makes the user wait for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Speed {
     /// Hover and selection fills (100 ms).
     Quick,
-    /// Reveals: accordion bodies, the main area on a session switch (150 ms).
+    /// Reveals and entrances: accordion bodies, the main area on a session switch, dialogs and
+    /// toasts entering or leaving (120 ms).
     Standard,
-    /// Dialogs and toasts entering or leaving (180 ms).
-    Gentle,
 }
 
 impl Speed {
@@ -35,8 +34,7 @@ impl Speed {
     pub const fn seconds(self) -> f32 {
         match self {
             Self::Quick => 0.10,
-            Self::Standard => 0.15,
-            Self::Gentle => 0.18,
+            Self::Standard => 0.12,
         }
     }
 }
@@ -109,21 +107,21 @@ mod tests {
     fn reduce_motion_makes_every_duration_zero() {
         let ctx = Context::default();
         assert!(!reduced(&ctx));
-        assert!(duration(&ctx, Speed::Gentle) > 0.0);
+        assert!(duration(&ctx, Speed::Standard) > 0.0);
         set_reduced(&ctx, true);
         assert!(reduced(&ctx));
-        for s in [Speed::Quick, Speed::Standard, Speed::Gentle] {
+        for s in [Speed::Quick, Speed::Standard, Speed::Standard] {
             assert_eq!(duration(&ctx, s), 0.0);
         }
-        assert_eq!(since(&ctx, 0.0, 0.0, Speed::Gentle), 1.0);
+        assert_eq!(since(&ctx, 0.0, 0.0, Speed::Standard), 1.0);
         set_reduced(&ctx, false);
         assert!(!reduced(&ctx));
     }
 
     #[test]
     fn tokens_are_short() {
-        for s in [Speed::Quick, Speed::Standard, Speed::Gentle] {
-            assert!((0.1..=0.18).contains(&s.seconds()));
+        for s in [Speed::Quick, Speed::Standard, Speed::Standard] {
+            assert!((0.1..=0.12).contains(&s.seconds()));
         }
     }
 
@@ -146,7 +144,7 @@ mod tests {
     #[test]
     fn since_runs_then_settles() {
         let ctx = Context::default();
-        assert!(since(&ctx, 0.05, 0.0, Speed::Gentle) < 1.0);
-        assert_eq!(since(&ctx, 1.0, 0.0, Speed::Gentle), 1.0);
+        assert!(since(&ctx, 0.05, 0.0, Speed::Standard) < 1.0);
+        assert_eq!(since(&ctx, 1.0, 0.0, Speed::Standard), 1.0);
     }
 }

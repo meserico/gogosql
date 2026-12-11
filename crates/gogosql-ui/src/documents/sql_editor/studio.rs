@@ -1021,7 +1021,11 @@ impl SqlEditorDocument {
             .collapsible(false)
             .default_width(420.0)
             .show(ctx, |ui| {
-                ui.label(RichText::new(t("Params_Hint")).size(12.0).color(p.muted));
+                ui.label(
+                    RichText::new(t("Params_Hint"))
+                        .size(12.0)
+                        .color(p.ink_muted),
+                );
                 egui::Grid::new(("params_grid", self.id))
                     .num_columns(3)
                     .show(ui, |ui| {
@@ -1060,7 +1064,7 @@ impl SqlEditorDocument {
                     });
                 ui.horizontal(|ui| {
                     if ui
-                        .add(widgets::AccentButton::new(t("Params_Run")).icon(icons::PLAY))
+                        .add(widgets::AccentButton::new(t("Params_Run")).run())
                         .clicked()
                     {
                         run = true;
@@ -1884,7 +1888,7 @@ impl SqlEditorDocument {
                                         .link(
                                             RichText::new(caption.as_str())
                                                 .size(12.0)
-                                                .color(p.muted),
+                                                .color(p.ink_muted),
                                         )
                                         .clicked()
                                     {
@@ -1952,7 +1956,7 @@ impl SqlEditorDocument {
                 ui.label(
                     RichText::new(t("Saved_KeywordHint"))
                         .size(11.0)
-                        .color(p.muted),
+                        .color(p.ink_muted),
                 );
                 // Borrowed out and put back: nothing is copied per frame.
                 let files = self.studio.saved.take().unwrap_or_default();

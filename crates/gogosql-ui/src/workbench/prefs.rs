@@ -421,11 +421,7 @@ impl Overlay for RunOptionsOverlay {
         let (stop_on_error, commit_every) = self
             .loaded
             .get_or_insert_with(|| read(|p| (p.stop_on_error, p.commit_every)));
-        ui.label(
-            RichText::new(t("RunOptions_Title"))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t("RunOptions_Title")).font(theme::font::title()));
         ui.add_space(10.0);
         widgets::checkbox(ui, stop_on_error, t("RunOptions_StopOnError"));
         widgets::hint(ui, t("RunOptions_StopOnErrorTip"));
@@ -440,7 +436,7 @@ impl Overlay for RunOptionsOverlay {
         ui.label(
             RichText::new(t("RunOptions_CommitEveryTip"))
                 .size(12.0)
-                .color(p.muted),
+                .color(p.ink_muted),
         );
         ui.add_space(14.0);
         let mut result = OverlayResult::Keep;
@@ -527,11 +523,7 @@ impl Overlay for FormatterOverlay {
 
     fn ui(&mut self, ui: &mut Ui, _state: &mut AppState) -> OverlayResult {
         let p = Palette::of(ui.ctx());
-        ui.label(
-            RichText::new(t("Formatter_Title"))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t("Formatter_Title")).font(theme::font::title()));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(t("Formatter_KeywordCase"));
@@ -594,7 +586,7 @@ impl Overlay for FormatterOverlay {
         }
         let after = self.after.as_ref().map_or("", |(_, text)| text.as_str());
         ui.columns(2, |cols| {
-            cols[0].label(RichText::new(t("Formatter_Before")).color(p.muted));
+            cols[0].label(RichText::new(t("Formatter_Before")).color(p.ink_muted));
             egui::ScrollArea::vertical()
                 .id_salt("fmt_before")
                 .max_height(300.0)
@@ -613,7 +605,7 @@ impl Overlay for FormatterOverlay {
                         self.sample_revision += 1;
                     }
                 });
-            cols[1].label(RichText::new(t("Formatter_After")).color(p.muted));
+            cols[1].label(RichText::new(t("Formatter_After")).color(p.ink_muted));
             if cut {
                 crate::widgets::hint(&mut cols[1], t("Formatter_PreviewCut"));
             }

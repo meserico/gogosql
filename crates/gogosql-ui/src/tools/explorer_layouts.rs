@@ -330,7 +330,11 @@ fn connection_row(
         .session
         .as_ref()
         .is_some_and(|s| state.explorer_session == Some(s.id()));
-    let height = if accordion { 30.0 } else { 26.0 };
+    let height = if accordion {
+        theme::CONTROL_HEIGHT
+    } else {
+        theme::TREE_ROW_HEIGHT
+    };
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(ui.available_width().max(200.0), height),
         Sense::click_and_drag(),
@@ -340,18 +344,32 @@ fn connection_row(
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let fill = if selected {
-            p.accent_soft
+            p.surface_active
         } else if response.hovered() {
-            p.hover
+            p.surface_hover
         } else if accordion {
-            p.surface_alt
+            p.surface_raised
         } else {
             egui::Color32::TRANSPARENT
         };
-        let row = rect.shrink2(Vec2::new(4.0, 1.0));
-        painter.rect_filled(row, CornerRadius::same(6), fill);
+        let row = rect;
+        painter.rect_filled(row, CornerRadius::same(theme::RADIUS_SM), fill);
         let env = p.environment(entry.descriptor.environment);
-        if accordion {
+        // The connection's own colour is a 3 px band at the row's left edge, never the name's
+        // colour or a fill; it is dropped in high contrast, where it could be unreadable.
+        let band = gogosql_abstractions::connection_options::connection_color(entry.descriptor)
+            .filter(|_| !crate::workspace::prefs::high_contrast())
+            .map(theme::rgb);
+        if let Some(band) = band {
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    row.left_top(),
+                    Vec2::new(theme::STROKE_ENV, row.height()),
+                ),
+                CornerRadius::same(1),
+                band,
+            );
+        } else if accordion {
             painter.rect_filled(
                 egui::Rect::from_min_size(
                     row.left_top() + Vec2::new(0.0, 3.0),
@@ -372,7 +390,7 @@ fn connection_row(
                 icons::CARET_RIGHT
             },
             egui::FontId::proportional(11.0),
-            p.muted,
+            p.ink_muted,
         );
         x += 16.0;
         painter.circle_filled(
@@ -385,15 +403,9 @@ fn connection_row(
             },
         );
         x += 16.0;
-        let mut color = p.foreground;
-        if !crate::workspace::prefs::high_contrast()
-            && let Some([r, g, b]) =
-                gogosql_abstractions::connection_options::connection_color(entry.descriptor)
-        {
-            color = theme::rgb([r, g, b]);
-        }
+        let color = p.ink;
         let (note, note_color) = if tool.pending_select == Some(id) && !open {
-            (t("Explorer_Connecting"), p.muted)
+            (t("Explorer_Connecting"), p.ink_muted)
         } else {
             (t(entry.descriptor.environment.key()), env)
         };
@@ -677,7 +689,7 @@ impl LayoutStrategy for Selector {
                                 let name = &cache.tree.nodes[node].name;
                                 ui.label(
                                     RichText::new(format!("{indent}{}  {name}", icons::FOLDER))
-                                        .color(p.muted),
+                                        .color(p.ink_muted),
                                 );
                                 continue;
                             }
@@ -701,9 +713,9 @@ impl LayoutStrategy for Selector {
                             crate::workspace::connection_name(entry.descriptor)
                         ))
                         .color(if entry.session.is_some() {
-                            p.foreground
+                            p.ink
                         } else {
-                            p.muted
+                            p.ink_muted
                         });
                         let r = ui.selectable_label(selected, text);
                         let dot_x = r.rect.left() + 8.0 + depth as f32 * 4.0 * 3.5;
@@ -739,7 +751,7 @@ impl LayoutStrategy for Tabs {
         let cache = take_entries(tool, state, sessions);
         let saved = state.saved_connections.clone();
         egui::Frame::new()
-            .fill(p.chrome)
+            .fill(p.bg)
             .inner_margin(egui::Margin::symmetric(6, 4))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -828,7 +840,7 @@ fn column_row(
         let fill = if selected {
             p.accent_soft
         } else if response.hovered() {
-            p.hover
+            p.surface_hover
         } else {
             egui::Color32::TRANSPARENT
         };
@@ -854,7 +866,7 @@ fn column_row(
             egui::Align2::LEFT_CENTER,
             caption,
             egui::FontId::proportional(12.5),
-            p.foreground,
+            p.ink,
         );
         if more {
             painter.text(
@@ -862,7 +874,7 @@ fn column_row(
                 egui::Align2::CENTER_CENTER,
                 icons::CARET_RIGHT,
                 egui::FontId::proportional(10.0),
-                p.muted,
+                p.ink_muted,
             );
         }
     }
@@ -870,7 +882,7 @@ fn column_row(
 }
 
 /// The height of a column row (fixed, so a column lays out only the rows in view).
-const COLUMN_ROW_HEIGHT: f32 = 22.0;
+const COLUMN_ROW_HEIGHT: f32 = theme::TREE_ROW_HEIGHT;
 
 /// A column: a fixed-width, independently scrolled list of `rows` rows, of which only those in
 /// view are drawn (`show_rows`), and an optional line above them (loading, empty).
@@ -914,12 +926,7 @@ fn attribute_caption(key: &str) -> Option<&'static str> {
 
 fn details(ui: &mut Ui, node: Option<&MetadataNode>) {
     let p = Palette::of(ui.ctx());
-    ui.label(
-        RichText::new(t("Explorer_Details"))
-            .size(11.5)
-            .family(theme::semibold_family())
-            .color(p.muted),
-    );
+    crate::widgets::overline(ui, t("Explorer_Details"));
     let Some(node) = node else {
         return;
     };
@@ -931,7 +938,7 @@ fn details(ui: &mut Ui, node: Option<&MetadataNode>) {
                 .spacing([12.0, 2.0])
                 .show(ui, |ui| {
                     let row = |ui: &mut Ui, k: &str, v: &str| {
-                        ui.label(RichText::new(k).color(p.muted));
+                        ui.label(RichText::new(k).color(p.ink_muted));
                         ui.label(v);
                         ui.end_row();
                     };
@@ -1085,7 +1092,7 @@ impl LayoutStrategy for Columns {
                         cache.items.len(),
                         |ui| {
                             if cache.items.is_empty() {
-                                ui.label(RichText::new(t("Connections_Empty")).color(p.muted));
+                                ui.label(RichText::new(t("Connections_Empty")).color(p.ink_muted));
                             }
                         },
                         |ui, line| {
@@ -1096,7 +1103,7 @@ impl LayoutStrategy for Columns {
                                     let r = column_row(
                                         ui,
                                         icons::FOLDER,
-                                        p.muted,
+                                        p.ink_muted,
                                         &format!("{indent}{}", node.name),
                                         false,
                                         false,
@@ -1192,7 +1199,7 @@ impl LayoutStrategy for Columns {
                                     ui.horizontal(|ui| {
                                         ui.spinner();
                                         ui.label(
-                                            RichText::new(t("Metadata_Loading")).color(p.muted),
+                                            RichText::new(t("Metadata_Loading")).color(p.ink_muted),
                                         );
                                     });
                                 },

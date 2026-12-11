@@ -201,8 +201,10 @@ impl ConnectionsTool {
                         if !any_saved && unsaved.is_empty() {
                             ui.add_space(20.0);
                             ui.vertical_centered(|ui| {
-                                ui.label(RichText::new(icons::DATABASE).size(28.0).color(p.muted));
-                                ui.label(RichText::new(t("Connections_Empty")).color(p.muted));
+                                ui.label(
+                                    RichText::new(icons::DATABASE).size(28.0).color(p.ink_muted),
+                                );
+                                ui.label(RichText::new(t("Connections_Empty")).color(p.ink_muted));
                                 ui.add_space(8.0);
                                 if ui
                                     .add(
@@ -223,7 +225,7 @@ impl ConnectionsTool {
                                 RichText::new(t("Connections_Open"))
                                     .size(11.5)
                                     .family(theme::semibold_family())
-                                    .color(p.muted),
+                                    .color(p.ink_muted),
                             );
                             for session in unsaved {
                                 self.row(
@@ -242,7 +244,7 @@ impl ConnectionsTool {
                                 RichText::new(t("Connection_Saved"))
                                     .size(11.5)
                                     .family(theme::semibold_family())
-                                    .color(p.muted),
+                                    .color(p.ink_muted),
                             );
                             drop_target(ui, &saved_header, state, &[]);
                             for item in &view.items {
@@ -322,15 +324,19 @@ impl ConnectionsTool {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.horizontal(|ui| {
-                    let mut text = RichText::new(name.as_str()).family(theme::semibold_family());
-                    // The user's colour is dropped in high contrast, where it could be unreadable.
+                    // The user's colour is a band before the name, never the name's colour; it is
+                    // dropped in high contrast, where it could be unreadable.
                     if !crate::workspace::prefs::high_contrast()
-                        && let Some([r, g, b]) =
+                        && let Some(rgb) =
                             gogosql_abstractions::connection_options::connection_color(descriptor)
                     {
-                        text = text.color(crate::theme::rgb([r, g, b]));
+                        ui.label(
+                            RichText::new("\u{258D}")
+                                .font(egui::FontId::monospace(13.0))
+                                .color(crate::theme::rgb(rgb)),
+                        );
                     }
-                    ui.label(text);
+                    ui.label(RichText::new(name.as_str()).family(theme::semibold_family()));
                     widgets::soft_badge(ui, t(descriptor.environment.key()), env);
                     if descriptor.is_read_only {
                         widgets::soft_badge(
@@ -345,7 +351,7 @@ impl ConnectionsTool {
                     .and_then(|s| s.server_info())
                     .map(|i| format!("{} {}", i.product_name, i.server_version))
                     .unwrap_or_else(|| provider_name.to_string());
-                ui.label(RichText::new(detail).size(11.5).color(p.muted));
+                ui.label(RichText::new(detail).size(11.5).color(p.ink_muted));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let menu = ui.menu_button(RichText::new(icons::MORE).size(15.0), |ui| {

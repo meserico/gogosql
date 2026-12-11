@@ -143,7 +143,7 @@ fn show_rows(
                     egui::Label::new(
                         RichText::new(line.text)
                             .font(font.clone())
-                            .color(if line.ok { p.foreground } else { p.danger }),
+                            .color(if line.ok { p.ink } else { p.danger }),
                     )
                     .extend(),
                 );

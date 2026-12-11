@@ -332,11 +332,7 @@ impl Overlay for ValueViewer {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
-        ui.label(
-            RichText::new(&self.column)
-                .size(18.0)
-                .family(crate::theme::semibold_family()),
-        );
+        ui.label(RichText::new(&self.column).font(crate::theme::font::title()));
         let length = match self.value.as_ref() {
             Value::Bytes(b) => tf("Grid_ValueBytes", &[&b.len()]),
             Value::Null => t("Results_NullValue").to_string(),
@@ -345,7 +341,7 @@ impl Overlay for ValueViewer {
         };
         ui.label(
             RichText::new(format!("{} · {length}", self.type_name))
-                .color(p.muted)
+                .color(p.ink_muted)
                 .size(12.0),
         );
         ui.add_space(8.0);
@@ -458,7 +454,7 @@ impl Overlay for ValueViewer {
                             &[&super::file_io::MAX_IMAGE_SIDE],
                         ))
                         .size(12.0)
-                        .color(p.muted),
+                        .color(p.ink_muted),
                     );
                 }
                 ImageState::Ready(texture) => {
@@ -466,7 +462,7 @@ impl Overlay for ValueViewer {
                     ui.label(
                         RichText::new(format!("{} × {}", size.x, size.y))
                             .size(12.0)
-                            .color(p.muted),
+                            .color(p.ink_muted),
                     );
                     egui::ScrollArea::both().max_height(420.0).show(ui, |ui| {
                         let scale = (680.0 / size.x).min(1.0);
@@ -481,7 +477,7 @@ impl Overlay for ValueViewer {
             if let Some(srid) = geometry.srid {
                 info.push_str(&format!("  ·  SRID {srid}"));
             }
-            ui.label(RichText::new(info).size(12.0).color(p.muted));
+            ui.label(RichText::new(info).size(12.0).color(p.ink_muted));
             let prefs = self
                 .map_prefs
                 .get_or_insert_with(crate::workbench::prefs::snapshot);
@@ -499,7 +495,7 @@ impl Overlay for ValueViewer {
             }
             let matches = self.tree_matches.as_ref().map(|(_, m)| m);
             egui::Frame::new()
-                .fill(p.surface_alt)
+                .fill(p.surface_raised)
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
                     egui::ScrollArea::both()
@@ -521,7 +517,7 @@ impl Overlay for ValueViewer {
         } else {
             let mut shown: &str = self.current();
             egui::Frame::new()
-                .fill(p.surface_alt)
+                .fill(p.surface_raised)
                 .stroke(egui::Stroke::new(1.0, p.border))
                 .corner_radius(egui::CornerRadius::same(8))
                 .inner_margin(egui::Margin::same(8))
@@ -564,7 +560,7 @@ impl Overlay for ValueViewer {
                 ));
             }
             if let Some(m) = &self.message {
-                ui.label(RichText::new(m).size(12.0).color(p.muted));
+                ui.label(RichText::new(m).size(12.0).color(p.ink_muted));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -712,23 +708,23 @@ fn json_node(
                 if items.len() > MAX_TREE_ITEMS {
                     ui.label(
                         RichText::new(tf("Grid_ValueTreeMore", &[&(items.len() - MAX_TREE_ITEMS)]))
-                            .color(p.muted),
+                            .color(p.ink_muted),
                     );
                 }
             });
         }
         leaf => {
             let color = match leaf {
-                serde_json::Value::String(_) => p.syntax_string,
+                serde_json::Value::String(_) => p.syn_string,
                 serde_json::Value::Number(_) => p.accent,
-                serde_json::Value::Null => p.null_text,
-                _ => p.syntax_keyword,
+                serde_json::Value::Null => p.ink_faint,
+                _ => p.syn_keyword,
             };
             let r = ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("{}:", key()))
                         .monospace()
-                        .color(p.muted),
+                        .color(p.ink_muted),
                 );
                 ui.add(
                     egui::Label::new(RichText::new(leaf.to_string()).monospace().color(color))
@@ -948,7 +944,7 @@ fn geometry_ui(
         egui::Sense::hover(),
     );
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 6.0, p.surface_alt);
+    painter.rect_filled(rect, 6.0, p.surface_raised);
     let tiles = prefs.map_tiles && geographic && !prefs.map_tile_url.trim().is_empty();
     if cache
         .as_ref()
@@ -989,7 +985,7 @@ fn geometry_ui(
             egui::Align2::LEFT_BOTTOM,
             extent,
             egui::FontId::proportional(11.0),
-            p.muted,
+            p.ink_muted,
         );
     }
     map_settings_ui(ui, prefs, geographic, p);
@@ -1011,13 +1007,13 @@ fn map_settings_ui(
             ui.label(
                 RichText::new(t("Map_NetworkHint"))
                     .size(12.0)
-                    .color(p.muted),
+                    .color(p.ink_muted),
             );
             if !geographic {
                 ui.label(
                     RichText::new(t("Map_NotGeographic"))
                         .size(12.0)
-                        .color(p.muted),
+                        .color(p.ink_muted),
                 );
             }
             let mut edited = false;

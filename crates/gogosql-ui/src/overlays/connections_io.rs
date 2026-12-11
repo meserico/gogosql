@@ -232,11 +232,7 @@ impl Overlay for ConnectionsIo {
         } else {
             "Connections_Import"
         };
-        ui.label(
-            RichText::new(t(title))
-                .size(20.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t(title)).font(theme::font::title()));
         ui.add_space(8.0);
         if self.export {
             egui::ScrollArea::vertical()

@@ -1,5 +1,5 @@
 //! Headless UI test of the chart exports: "SVG" and "PNG" answered by scripted save dialogs and
-//! written through the file facade, as Task Center tasks.
+//! written through the file facade, as Task center tasks.
 
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;

@@ -74,7 +74,7 @@ impl SessionsPage {
     pub fn ui(&mut self, ui: &mut Ui, state: &mut AppState, view: &SessionsView, loaded: bool) {
         let p = Palette::of(ui.ctx());
         ui.painter()
-            .rect_filled(ui.max_rect(), CornerRadius::ZERO, p.workbench);
+            .rect_filled(ui.max_rect(), CornerRadius::ZERO, p.surface_sunken);
         if ui.input(|i| {
             [
                 egui::Key::Tab,
@@ -119,9 +119,7 @@ impl SessionsPage {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(
-                    RichText::new(t("Sessions_PageTitle"))
-                        .size(24.0)
-                        .family(theme::semibold_family()),
+                    RichText::new(t("Sessions_PageTitle")).font(crate::theme::font::display()),
                 );
                 widgets::hint(ui, t("Sessions_PageHint"));
             });
@@ -160,7 +158,7 @@ impl SessionsPage {
         let label = s.name.clone();
         card.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
         let painter = ui.painter_at(rect.expand(6.0));
-        let radius = CornerRadius::same(theme::CARD_RADIUS);
+        let radius = CornerRadius::same(theme::RADIUS_MD);
         // Hover: the fill fades and the card lifts on a soft shadow ([`crate::motion`]).
         let lift = crate::motion::toggle(
             ui.ctx(),
@@ -168,29 +166,21 @@ impl SessionsPage {
             card.hovered(),
             crate::motion::Speed::Quick,
         );
-        if lift > 0.0 {
-            crate::widgets::paint_shadow(
-                &ui.painter_at(rect.expand(12.0)),
-                rect,
-                theme::CARD_RADIUS,
-                egui::epaint::Shadow {
-                    offset: [0, 3],
-                    blur: 10,
-                    spread: 0,
-                    color: p.dialog_shadow.gamma_multiply(lift),
-                },
-            );
-        }
+        // Cards have no shadow (only what floats does): hover tints the card and strengthens
+        // its border.
         painter.rect_filled(
             rect,
             radius,
-            crate::theme::lerp_color(p.card, p.hover, lift),
+            crate::theme::lerp_color(p.surface_raised, p.surface_hover, lift),
         );
         // One outline: the session's colour for the current session, the plain border otherwise.
         let border = if s.active {
-            Stroke::new(1.5, color)
+            Stroke::new(theme::STROKE_FOCUS, color)
         } else {
-            Stroke::new(1.0, p.border)
+            Stroke::new(
+                theme::STROKE_HAIRLINE,
+                theme::lerp_color(p.border, p.border_strong, lift),
+            )
         };
         painter.rect_stroke(rect, radius, border, egui::StrokeKind::Inside);
         if self.preselect && s.last {
@@ -287,7 +277,7 @@ impl SessionsPage {
             egui::Label::new(
                 RichText::new(format!("{}  {}", ph::DATABASE, s.connections_line))
                     .size(12.0)
-                    .color(p.muted),
+                    .color(p.ink_muted),
             )
             .truncate(),
         );
@@ -295,7 +285,7 @@ impl SessionsPage {
         ui.label(
             RichText::new(format!("{}  {}", ph::CLOCK, s.last_used))
                 .size(12.0)
-                .color(p.muted),
+                .color(p.ink_muted),
         );
     }
 
@@ -360,7 +350,7 @@ impl SessionsPage {
             CARD
         };
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        let radius = CornerRadius::same(theme::CARD_RADIUS);
+        let radius = CornerRadius::same(theme::RADIUS_MD);
         let focus = std::mem::take(&mut self.focus_field);
         let Some((name, color, copy_from)) = self.creating.as_mut() else {
             let r = ui.interact(rect, ui.scope_id().with("new_session_card"), Sense::click());
@@ -370,7 +360,13 @@ impl SessionsPage {
             painter.rect_filled(
                 rect,
                 radius,
-                crate::motion::fill(ui.ctx(), r.id, r.hovered(), p.workbench, p.hover),
+                crate::motion::fill(
+                    ui.ctx(),
+                    r.id,
+                    r.hovered(),
+                    p.surface_sunken,
+                    p.surface_hover,
+                ),
             );
             painter.rect_stroke(
                 rect,
@@ -393,7 +389,7 @@ impl SessionsPage {
                 egui::Align2::CENTER_CENTER,
                 label,
                 egui::FontId::new(14.0, theme::semibold_family()),
-                p.foreground,
+                p.ink,
             );
             if r.clicked() {
                 self.creating = Some((String::new(), None, None));
@@ -404,7 +400,7 @@ impl SessionsPage {
             return;
         };
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, radius, p.card);
+        painter.rect_filled(rect, radius, p.surface_raised);
         painter.rect_stroke(
             rect,
             radius,
@@ -463,7 +459,7 @@ impl SessionsPage {
                     },
                     t("ColorPicker_Custom"),
                 )
-                .color(custom.map_or(p.muted, theme::rgb))
+                .color(custom.map_or(p.ink_muted, theme::rgb))
                 .selected(custom.is_some())
                 .size(Vec2::new(24.0, 24.0)),
             );
@@ -554,7 +550,7 @@ pub fn color_items(ui: &mut Ui, p: &Palette, current: Option<u8>, mut pick: impl
         job.append(
             t(&format!("Sessions_Color_{c}")),
             0.0,
-            egui::TextFormat::simple(egui::FontId::proportional(13.0), p.foreground),
+            egui::TextFormat::simple(egui::FontId::proportional(13.0), p.ink),
         );
         if ui
             .add(egui::Button::selectable(current == Some(c), job))
@@ -571,7 +567,7 @@ pub fn color_items(ui: &mut Ui, p: &Palette, current: Option<u8>, mut pick: impl
 fn focus_ring(painter: &egui::Painter, rect: egui::Rect, p: &Palette) {
     painter.rect_stroke(
         rect.expand(3.0),
-        CornerRadius::same(theme::CARD_RADIUS + 3),
+        CornerRadius::same(theme::RADIUS_MD + 3),
         Stroke::new(2.0, p.accent),
         egui::StrokeKind::Outside,
     );

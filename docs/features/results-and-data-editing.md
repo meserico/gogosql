@@ -9,7 +9,11 @@ from, edits them with every change previewed as SQL before it is applied.
 ## The results grid
 
 A virtualised table with row numbers, NULL shown distinctly, numbers right-aligned and resizable
-columns.
+columns. Cells use the bundled monospace font (equal-width figures) in 24 px rows; the header shows each
+column's name above a quieter band with its type; NULL is italic and faint; with **Colour values
+by type** numbers, dates and booleans (true green, false muted) take their own colours; an
+edited, unsaved cell is tinted orange with an orange line on its left; selected cells take the
+violet selection tint and the cell holding the cursor a 2 px cyan outline.
 
 - **Where:** results area of a SQL editor, and the data editor.
 - **How:**
@@ -216,7 +220,7 @@ A cell in full, for what the grid cannot show.
   Tree shows the first 5000 items of an array, then "… N more items"; its search is worked out
   once per text typed; Copy and "Save value to file…" (also in the viewer) always take the whole value.
 - "Load from file…" and "Save value to file…" for BLOBs and long text. Both run in the
-  background (they show in the Task Center); a file larger than 256 MB is refused with the error
+  background (they show in the Task center); a file larger than 256 MB is refused with the error
   `GGS-GRID-0003`, and a value is saved through a temporary file renamed into place. When the
   rows change while the file is chosen or read (another page, an apply, an undo), nothing is
   written and the grid says so.
@@ -338,7 +342,7 @@ columns that identify a row.
 - **How:** rows matched by key columns or by position; differences marked; "Numeric tolerance";
   "Ignore columns"; "Only differences"; summary "N same · N changed · N only left · N only right".
 - **Notes:** the comparison runs as a background task (a spinner shows meanwhile, and it is
-  listed in the Task Center as "Comparing results"); a change of keys, ignored columns or
+  listed in the Task center as "Comparing results"); a change of keys, ignored columns or
   tolerance cancels the comparison running and starts a new one; dragging the tolerance compares
   again when the drag ends. Key columns need not be unique: the rows of a key are paired in
   order (the first left row with the first right row, and so on), the rows left over are only
@@ -358,7 +362,7 @@ columns that identify a row.
 
 A table's rows a page at a time.
 
-- **Where:** Object Explorer > table context menu.
+- **Where:** Object explorer > table context menu.
 - **How:** WHERE condition and ORDER BY typed in the bar; First, Previous, Next and Last page;
   "Open in a SQL editor" turns the current query into a script.
 - **Notes:** apply or discard pending changes before loading other rows. While changes are

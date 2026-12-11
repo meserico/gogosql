@@ -606,7 +606,7 @@ impl RoutineDebuggerDocument {
                 .iter()
                 .any(|p| p.direction != RoutineParameterDirection::Out)
             {
-                ui.label(RichText::new(t("Routine_NoParameters")).color(p.muted));
+                ui.label(RichText::new(t("Routine_NoParameters")).color(p.ink_muted));
             }
             let mut changed = false;
             egui::Grid::new(("debug_params", self.id))
@@ -623,7 +623,7 @@ impl RoutineDebuggerDocument {
                             parameter.name.clone()
                         };
                         let label = ui.label(name);
-                        ui.label(RichText::new(&parameter.type_name).color(p.muted));
+                        ui.label(RichText::new(&parameter.type_name).color(p.ink_muted));
                         if ui
                             .add(egui::TextEdit::singleline(value).desired_width(260.0))
                             .labelled_by(label.id)
@@ -639,7 +639,11 @@ impl RoutineDebuggerDocument {
             if changed {
                 self.call_text = None;
             }
-            ui.label(RichText::new(self.call_sql()).monospace().color(p.muted));
+            ui.label(
+                RichText::new(self.call_sql())
+                    .monospace()
+                    .color(p.ink_muted),
+            );
             ui.add_space(8.0);
             // The remembered breakpoints are set at start, so it waits for them to be read.
             if widgets::button_enabled(
@@ -741,7 +745,7 @@ impl RoutineDebuggerDocument {
             widgets::toolbar_separator(ui);
             let p = Palette::of(ui.ctx());
             let (text, color) = match &self.snapshot.phase {
-                DebugPhase::Starting => (t("Debugger_Waiting").to_string(), p.muted),
+                DebugPhase::Starting => (t("Debugger_Waiting").to_string(), p.ink_muted),
                 DebugPhase::Running => (t("Debugger_Running").to_string(), p.accent),
                 DebugPhase::Paused(l) => (tf("Debugger_PausedAt", &[&l.line]), p.warning),
                 DebugPhase::Finished => (t("Debugger_Finished").to_string(), p.success),
@@ -830,12 +834,12 @@ impl RoutineDebuggerDocument {
                     egui::Align2::LEFT_TOP,
                     format!("{number:>4}"),
                     font.clone(),
-                    p.muted,
+                    p.ink_muted,
                 );
                 let color = if number == line {
-                    p.foreground
+                    p.ink
                 } else {
-                    p.foreground.gamma_multiply(0.9)
+                    p.ink.gamma_multiply(0.9)
                 };
                 painter.text(
                     rect.min + vec2(70.0, 1.0),
@@ -893,16 +897,16 @@ impl RoutineDebuggerDocument {
                                 ui.label(
                                     RichText::new(t("Debugger_Argument"))
                                         .size(11.0)
-                                        .color(p.muted),
+                                        .color(p.ink_muted),
                                 );
                             }
                             VariableClass::Local => {}
                             VariableClass::Other => {
-                                ui.label(RichText::new("·").color(p.muted));
+                                ui.label(RichText::new("·").color(p.ink_muted));
                             }
                         }
                     });
-                    ui.label(RichText::new(&variable.type_name).color(p.muted));
+                    ui.label(RichText::new(&variable.type_name).color(p.ink_muted));
                     match &mut self.editing {
                         Some((i, text)) if *i == index => {
                             let response = widgets::name_field(
@@ -921,9 +925,9 @@ impl RoutineDebuggerDocument {
                         _ => {
                             let shown = variable.value.as_deref().unwrap_or("NULL");
                             let color = if variable.value.is_none() {
-                                p.null_text
+                                p.ink_faint
                             } else {
-                                p.foreground
+                                p.ink
                             };
                             let response = ui.add(
                                 egui::Label::new(RichText::new(shown).monospace().color(color))
@@ -973,7 +977,7 @@ impl RoutineDebuggerDocument {
             widgets::field_error(ui, crate::results::cards::coded_error_text(error));
         }
         for message in &outcome.messages {
-            ui.label(RichText::new(message).color(p.muted));
+            ui.label(RichText::new(message).color(p.ink_muted));
         }
         for (set, (columns, rows)) in outcome.row_sets.iter().enumerate() {
             egui::Grid::new(("debug_result", self.id, set))

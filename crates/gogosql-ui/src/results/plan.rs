@@ -288,7 +288,7 @@ impl PlanView {
                     ui.label(
                         RichText::new(format!("{}  {}", icons::INFO, info.join("  ·  ")))
                             .size(12.0)
-                            .color(p.muted),
+                            .color(p.ink_muted),
                     );
                 });
         }
@@ -344,7 +344,7 @@ impl PlanView {
             .1
     }
 
-    /// Renders the diagram as SVG and writes it through the file facade (a Task Center task).
+    /// Renders the diagram as SVG and writes it through the file facade (a Task center task).
     fn export_svg(&mut self, app: &AppState, path: std::path::PathBuf, p: &Palette) {
         let layout = Self::layout(&mut self.layout, &self.plan);
         let svg = plan_graph::to_svg(&self.plan, layout, p, self.heavy);
@@ -365,7 +365,7 @@ impl PlanView {
     }
 
     /// Above the diagram: the heaviest-path toggle and the SVG export (written through the file
-    /// facade, as a Task Center task).
+    /// facade, as a Task center task).
     fn diagram_bar(&mut self, ui: &mut Ui, app: &AppState, p: &Palette) {
         use crate::file_dialogs::{self, DialogPurpose};
         if let Some(answer) = self.svg_dialog.as_ref().and_then(|d| d.poll()) {
@@ -509,7 +509,7 @@ impl PlanView {
                         );
                         if let Some(d) = &n.detail {
                             ui.add(
-                                egui::Label::new(RichText::new(d).size(11.5).color(p.muted))
+                                egui::Label::new(RichText::new(d).size(11.5).color(p.ink_muted))
                                     .truncate(),
                             );
                         }
@@ -641,7 +641,7 @@ fn node_ui(ui: &mut Ui, node: &ExecutionPlanNode, index: usize, p: &Palette) {
     let leaf = node.children.is_empty() && node.detail.is_none() && estimated.is_none();
     let body = |ui: &mut Ui| {
         if let Some(detail) = &node.detail {
-            ui.label(RichText::new(detail).size(12.0).color(p.muted));
+            ui.label(RichText::new(detail).size(12.0).color(p.ink_muted));
         }
         if let Some(e) = estimated {
             ui.label(RichText::new(e).size(12.0).color(p.accent));

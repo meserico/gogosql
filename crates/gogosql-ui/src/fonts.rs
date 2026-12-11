@@ -1,5 +1,6 @@
-//! Fonts: Inter for the interface, Cascadia Mono for SQL, and the Phosphor icon font as a fallback so
-//! icons mix into ordinary labels.
+//! Fonts: IBM Plex Sans for the interface, a bundled monospace font (OFL) for SQL and data, and the Phosphor icon
+//! font as a fallback so icons mix into ordinary labels. Both families are under the SIL Open
+//! Font License (`assets/fonts/OFL-*.txt`).
 //!
 //! Scripts the bundled fonts lack (CJK, Hangul, Arabic, Hebrew, Thai, Devanagari) fall back to
 //! system fonts found once per process: one face per script, memory-mapped rather than read,
@@ -9,34 +10,38 @@ use egui::{FontData, FontDefinitions, FontFamily};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-pub(crate) const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
-const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
-pub(crate) const INTER_BOLD: &[u8] = include_bytes!("../assets/fonts/Inter-Bold.ttf");
-// The bundled Inter and Cascadia files are subset to drop their Private Use Area glyphs: Inter
-// maps some of the codepoints Phosphor uses, and being first in the family it shadowed icons.
-pub(crate) const CASCADIA_MONO: &[u8] = include_bytes!("../assets/fonts/CascadiaMono.ttf");
+pub(crate) const PLEX_REGULAR: &[u8] = include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf");
+const PLEX_MEDIUM: &[u8] = include_bytes!("../assets/fonts/IBMPlexSans-Medium.ttf");
+pub(crate) const PLEX_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf");
+// The bundled monospace files are subset to drop their Private Use Area glyphs (and their
+// hinting, which egui does not use): their Powerline symbols sit on codepoints Phosphor uses,
+// and being first in the family they shadowed icons. IBM Plex Sans is shipped unmodified (its
+// licence reserves the name for unmodified files); none of its few private glyphs is an icon the
+// app draws (`tests/ui_glyph_coverage.rs` checks the icons resolve to Phosphor).
+pub(crate) const MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+const MONO_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-SemiBold.ttf");
+const MONO_ITALIC: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Italic.ttf");
+
+/// The bundled faces: font name, data, and the family it heads (`None` for the built-in
+/// proportional and monospace families).
+const FACES: [(&str, &[u8], Option<&str>, bool); 6] = [
+    ("plex", PLEX_REGULAR, None, false),
+    ("plex-medium", PLEX_MEDIUM, Some("medium"), false),
+    ("plex-semibold", PLEX_SEMIBOLD, Some("semibold"), false),
+    ("jbmono", MONO_REGULAR, None, true),
+    (
+        "jbmono-semibold",
+        MONO_SEMIBOLD,
+        Some("mono-semibold"),
+        true,
+    ),
+    ("jbmono-italic", MONO_ITALIC, Some("mono-italic"), true),
+];
 
 /// The font definitions the whole application uses.
 pub fn definitions() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert(
-        "inter".into(),
-        Arc::new(FontData::from_static(INTER_REGULAR)),
-    );
-    fonts.font_data.insert(
-        "inter-semibold".into(),
-        Arc::new(FontData::from_static(INTER_SEMIBOLD)),
-    );
-    fonts.font_data.insert(
-        "inter-bold".into(),
-        Arc::new(FontData::from_static(INTER_BOLD)),
-    );
-    fonts.font_data.insert(
-        "cascadia".into(),
-        Arc::new(FontData::from_static(CASCADIA_MONO)),
-    );
-
-    // egui's own fonts stay behind ours as fallbacks (emoji, symbols Inter lacks).
+    // egui's own fonts stay behind ours as fallbacks (emoji, symbols the bundled faces lack).
     let defaults_prop = fonts
         .families
         .get(&FontFamily::Proportional)
@@ -48,25 +53,28 @@ pub fn definitions() -> FontDefinitions {
         .cloned()
         .unwrap_or_default();
 
-    let mut proportional = vec!["inter".to_string()];
-    proportional.extend(defaults_prop.iter().cloned());
-    fonts
-        .families
-        .insert(FontFamily::Proportional, proportional);
-
-    let mut monospace = vec!["cascadia".to_string()];
-    monospace.extend(defaults_mono.iter().cloned());
-    fonts.families.insert(FontFamily::Monospace, monospace);
-
-    let mut semibold = vec!["inter-semibold".to_string()];
-    semibold.extend(defaults_prop.iter().cloned());
-    fonts
-        .families
-        .insert(FontFamily::Name("semibold".into()), semibold);
-
-    let mut bold = vec!["inter-bold".to_string()];
-    bold.extend(defaults_prop.iter().cloned());
-    fonts.families.insert(FontFamily::Name("bold".into()), bold);
+    for (name, data, family, mono) in FACES {
+        fonts
+            .font_data
+            .insert(name.into(), Arc::new(FontData::from_static(data)));
+        let family = match (family, mono) {
+            (Some(named), _) => FontFamily::Name(named.into()),
+            (None, false) => FontFamily::Proportional,
+            (None, true) => FontFamily::Monospace,
+        };
+        let mut list = vec![name.to_string()];
+        if !mono {
+            // The monospace font's geometric shapes and block elements (●, ▍) stand in for those
+            // IBM Plex Sans lacks: the same data, so no memory is added.
+            list.push("jbmono".to_string());
+        }
+        list.extend(
+            if mono { &defaults_mono } else { &defaults_prop }
+                .iter()
+                .cloned(),
+        );
+        fonts.families.insert(family, list);
+    }
 
     // System faces for other scripts go last in every family: only characters nothing above
     // can draw reach them.
@@ -77,16 +85,12 @@ pub fn definitions() -> FontDefinitions {
         }
     }
 
-    // Icons resolve in every family, so an icon can sit inside a bold header or a code cell.
+    // Icons resolve in every family, right after the family's own face, so an icon can sit
+    // inside a bold header or a code cell.
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
-    for family in [
-        FontFamily::Monospace,
-        FontFamily::Name("semibold".into()),
-        FontFamily::Name("bold".into()),
-    ] {
-        if let Some(list) = fonts.families.get_mut(&family) {
-            list.insert(1.min(list.len()), "phosphor".into());
-        }
+    for list in fonts.families.values_mut() {
+        list.retain(|f| f != "phosphor");
+        list.insert(1.min(list.len()), "phosphor".into());
     }
     fonts
 }
@@ -286,4 +290,54 @@ fn find_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skrifa::MetadataProvider;
+
+    /// The Private Use Area codepoints a face maps.
+    fn private_use(data: &[u8]) -> Vec<u32> {
+        let face = skrifa::FontRef::new(data).unwrap();
+        face.charmap()
+            .mappings()
+            .map(|(c, _)| c)
+            .filter(|c| (0xE000..=0xF8FF).contains(c))
+            .collect()
+    }
+
+    /// Icons are drawn by Phosphor, which comes after each family's own face: a bundled face
+    /// mapping an icon's codepoint would draw its own glyph instead.
+    #[test]
+    fn no_bundled_face_shadows_an_icon() {
+        for face in [MONO_REGULAR, MONO_SEMIBOLD, MONO_ITALIC] {
+            assert!(
+                private_use(face).is_empty(),
+                "the subset mono faces map no private glyph"
+            );
+        }
+        // IBM Plex Sans ships unmodified; of its private glyphs only U+ECE0 is also a Phosphor
+        // icon (DOT_OUTLINE), which the interface never draws.
+        for face in [PLEX_REGULAR, PLEX_MEDIUM, PLEX_SEMIBOLD] {
+            assert_eq!(private_use(face), [0xECE0, 0xEFCC, 0xF6D7, 0xF6D8]);
+        }
+        let mut stack = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("fonts.rs")
+                {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    assert!(
+                        !text.contains("DOT_OUTLINE"),
+                        "{} draws U+ECE0",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
 }

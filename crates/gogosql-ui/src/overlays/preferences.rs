@@ -127,7 +127,7 @@ impl Preferences {
                     ui.label(
                         RichText::new(t("Settings_NoMatches"))
                             .size(12.0)
-                            .color(p.muted),
+                            .color(p.ink_muted),
                     );
                 }
             });

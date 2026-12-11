@@ -79,11 +79,7 @@ impl Overlay for Confirmation {
     }
 
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
-        ui.label(
-            RichText::new(&self.title)
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(&self.title).font(theme::font::title()));
         ui.add_space(8.0);
         ui.add(egui::Label::new(&self.message).wrap());
         if let Some(statement) = &self.acknowledge {

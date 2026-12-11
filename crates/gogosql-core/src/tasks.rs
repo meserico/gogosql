@@ -453,8 +453,9 @@ fn build_failure(reporter: &ErrorReporter, task: &TaskShared, error: &GgsError) 
     let mut detail = reporter.translate_with_args(
         error,
         "Error_BackgroundTaskFailed",
-        &[gogosql_localization::key_argument(
+        &[gogosql_localization::key_argument_with(
             &task.descriptor.title_key,
+            &task.descriptor.title_arguments,
         )],
         task.correlation_id,
     );

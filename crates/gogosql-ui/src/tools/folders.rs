@@ -287,7 +287,7 @@ pub fn folder_row(ui: &mut Ui, node: &FolderNode, depth: usize, open: bool) -> e
             painter.rect_filled(
                 rect.shrink2(Vec2::new(4.0, 1.0)),
                 CornerRadius::same(6),
-                p.hover,
+                p.surface_hover,
             );
         }
         let y = rect.center().y;
@@ -301,14 +301,14 @@ pub fn folder_row(ui: &mut Ui, node: &FolderNode, depth: usize, open: bool) -> e
                 icons::CARET_RIGHT
             },
             egui::FontId::proportional(11.0),
-            p.muted,
+            p.ink_muted,
         );
         painter.text(
             egui::pos2(x + 23.0, y),
             egui::Align2::CENTER_CENTER,
             icons::FOLDER,
             egui::FontId::proportional(14.0),
-            p.muted,
+            p.ink_muted,
         );
         crate::widgets::paint_name_and_annotation(
             painter,
@@ -317,10 +317,10 @@ pub fn folder_row(ui: &mut Ui, node: &FolderNode, depth: usize, open: bool) -> e
             y,
             &node.name,
             egui::FontId::new(13.0, theme::semibold_family()),
-            p.foreground,
+            p.ink,
             &node.total.to_string(),
             egui::FontId::proportional(11.0),
-            p.muted,
+            p.ink_muted,
         );
     }
     response

@@ -117,7 +117,7 @@ impl SaveRun {
         let p = Palette::of(ui.ctx());
         if let Some((message, detail)) = &self.failure {
             egui::Frame::new()
-                .fill(p.danger.gamma_multiply(0.12))
+                .fill(p.danger_soft)
                 .corner_radius(6)
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
@@ -565,7 +565,7 @@ impl Document for ViewEditorDocument {
         let mut save = false;
         let mut format = false;
         widgets::toolbar(ui, |ui| {
-            schema_prefix(ui, self.node.schema_name.as_deref(), p.muted);
+            schema_prefix(ui, self.node.schema_name.as_deref(), p.ink_muted);
             let name_error = self.name_error();
             let can_rename = self.can_rename();
             let tip = if can_rename {
@@ -970,7 +970,7 @@ impl RoutineEditorDocument {
         let p = Palette::of(ui.ctx());
         ui.label(RichText::new(t("Routine_Parameters")).family(theme::semibold_family()));
         if self.parameters.is_empty() {
-            ui.label(RichText::new(t("Routine_NoParameters")).color(p.muted));
+            ui.label(RichText::new(t("Routine_NoParameters")).color(p.ink_muted));
             return false;
         }
         let mut changed = false;
@@ -988,7 +988,7 @@ impl RoutineEditorDocument {
                     ui.label(RichText::new(name).family(theme::semibold_family()));
                     ui.label(
                         RichText::new(&parameter.type_name)
-                            .color(p.muted)
+                            .color(p.ink_muted)
                             .monospace(),
                     );
                     let direction = match parameter.direction {
@@ -999,7 +999,7 @@ impl RoutineEditorDocument {
                             "Enum_RoutineParameterDirection_Return"
                         }
                     };
-                    ui.label(RichText::new(t(direction)).color(p.muted).size(12.0));
+                    ui.label(RichText::new(t(direction)).color(p.ink_muted).size(12.0));
                     let input = matches!(
                         parameter.direction,
                         RoutineParameterDirection::In | RoutineParameterDirection::InOut
@@ -1152,7 +1152,7 @@ impl Document for RoutineEditorDocument {
                 .filter(|d| d.is_function)
                 .and_then(|d| d.return_type_name.as_deref())
             {
-                ui.label(RichText::new(tf("Routine_Returns", &[&returns])).color(p.muted));
+                ui.label(RichText::new(tf("Routine_Returns", &[&returns])).color(p.ink_muted));
             }
             widgets::toolbar_separator(ui);
             if widgets::button(ui, Some(icons::PLAY), t("Routine_Run")).clicked() {

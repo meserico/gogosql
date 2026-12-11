@@ -42,11 +42,7 @@ impl Overlay for ReconnectPrompt {
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
-        ui.label(
-            RichText::new(t("WorkSession_ReconnectTitle"))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t("WorkSession_ReconnectTitle")).font(crate::theme::font::title()));
         ui.add_space(6.0);
         ui.label(tf("WorkSession_ReconnectMessage", &[&self.session_name]));
         ui.add_space(8.0);

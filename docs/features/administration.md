@@ -12,7 +12,7 @@ production tags.
 Charts the server's load, lists its sessions, locks, expensive queries and waits, and ends a
 session when needed.
 
-- **Where:** Database > Activity Monitor; disabled, with the reason on hover, on engines that
+- **Where:** Database > Activity monitor; disabled, with the reason on hover, on engines that
   cannot list their sessions.
 - **How:** five tabs, all read again on one interval (Every N s, or Manual with Refresh now):
   - **Overview:** three small charts over the last 120 refreshes — Connections (all and
@@ -64,7 +64,7 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 
 ## Server variables
 
-- **Where:** the Variables tab of Database > Server Properties; also context menu on a schema or
+- **Where:** the Variables tab of Database > Server properties…; also context menu on a schema or
   database > Server > Server variables, and Set server variable….
 - **How:** the Variables tab lists the variables (Filter variables narrows them); select one, type
   the New value and Set value: the statement (`SET`, `SET GLOBAL`, `ALTER SYSTEM SET`, `PRAGMA`,
@@ -194,7 +194,7 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 
 ## Scheduled tasks
 
-- **Where:** View > Task Center, Scheduled tasks section > New scheduled task.
+- **Where:** View > Task center, Scheduled tasks section > New scheduled task.
 - **How:** the action is a Backup (connection, database, backup folder), a Saved export, or a SQL
   script (text, or a script file read at each run). Choose the First run (`YYYY-MM-DD HH:MM`) and
   Repeat: Once, Hourly, Daily, Weekly or Monthly. Daily, weekly and monthly runs keep their
@@ -206,7 +206,7 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   saved exports are read once in the background when the application starts (a change made
   before then waits for them) and written to disk in the background, never while a frame is
   drawn; a saved export is added or deleted by reading the list again and changing only that
-  entry, so a change made meanwhile elsewhere is kept. The Task Center's rows are written once
+  entry, so a change made meanwhile elsewhere is kept. The Task center's rows are written once
   per change, not every frame.
 - **Notes:** a monthly task runs on the First run's day of the month, on the last day of
   shorter months (a task on the 31st runs on 28 February, then on 31 March). A time skipped
@@ -219,12 +219,12 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   what it does refuses the run (`GGS-SCHED-0005`), and a connection whose rules ask for
   confirmation first (Production by default) refuses a script that writes, since nobody is
   there to confirm (`GGS-SCHED-0006`); a script file counts as changing structure and data.
-  The Task Center wakes only for a task due (or while one runs), never on a fixed timer, and New
+  The Task center wakes only for a task due (or while one runs), never on a fixed timer, and New
   scheduled task is offered once the saved exports have been read.
 
 ## Server properties
 
-- **Where:** Database > Server Properties.
+- **Where:** Database > Server properties…
 - **How:** three tabs. General: read-only facts about the connection: product, version, engine,
   database, environment tag, read-only flag, and what the engine supports (numbered columns,
   column types offered, quoted names, statement terminator, row limit syntax: `WHERE ROWNUM <= n`

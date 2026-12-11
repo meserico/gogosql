@@ -869,7 +869,7 @@ impl SqlEditorDocument {
                         }
                     }
                     if sessions.is_empty() {
-                        ui.label(RichText::new(t("Connection_None")).color(p.muted));
+                        ui.label(RichText::new(t("Connection_None")).color(p.ink_muted));
                     }
                 });
             crate::widgets::name_combo(&picker.response, t("Editor_SessionPicker"));
@@ -894,7 +894,7 @@ impl SqlEditorDocument {
             if ui
                 .add(
                     AccentButton::new(t("Editor_Execute"))
-                        .icon(icons::PLAY)
+                        .run()
                         .enabled(can_run),
                 )
                 .clicked()
@@ -910,6 +910,7 @@ impl SqlEditorDocument {
             if ui
                 .add(
                     IconButton::new(icons::EXPLAIN, t("Menu_Query_Explain"))
+                        .brand()
                         .enabled(can_run && self.explain.is_none()),
                 )
                 .clicked()
@@ -1016,7 +1017,7 @@ impl SqlEditorDocument {
                     ui.label(
                         RichText::new(crate::i18n::format_elapsed(execution.started.elapsed()))
                             .size(12.0)
-                            .color(p.muted),
+                            .color(p.ink_muted),
                     );
                     widgets::indeterminate_bar(ui, 80.0, 4.0);
                 }
@@ -1273,7 +1274,7 @@ impl Document for SqlEditorDocument {
                 .default_size(240.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(Palette::of(ui.ctx()).surface_alt)
+                        .fill(Palette::of(ui.ctx()).surface_raised)
                         .inner_margin(egui::Margin::same(6)),
                 )
                 .show(ui, |ui| self.side_panel(ui, state));

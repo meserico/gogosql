@@ -439,7 +439,7 @@ impl ServerProperties {
             .and_then(|i| self.variables.rows.get(i))
             .and_then(|r| r.first());
         ui.horizontal(|ui| {
-            ui.label(RichText::new(t("Server_NewValue")).color(p.muted));
+            ui.label(RichText::new(t("Server_NewValue")).color(p.ink_muted));
             let field = ui.add_enabled(
                 can_set && name.is_some(),
                 egui::TextEdit::singleline(&mut self.value).desired_width(220.0),
@@ -564,15 +564,11 @@ impl Overlay for ServerProperties {
         }
         ui.horizontal(|ui| {
             ui.label(RichText::new(icons::SERVER).size(22.0).color(p.accent));
-            ui.label(
-                RichText::new(t("Server_Title"))
-                    .size(18.0)
-                    .family(theme::semibold_family()),
-            );
+            ui.label(RichText::new(t("Server_Title")).font(crate::theme::font::title()));
         });
         ui.label(
             RichText::new(crate::workspace::connection_name(self.session.descriptor()))
-                .color(p.muted),
+                .color(p.ink_muted),
         );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -600,7 +596,7 @@ impl Overlay for ServerProperties {
                     .spacing([18.0, 6.0])
                     .show(ui, |ui| {
                         for (label, value) in &self.facts {
-                            ui.label(RichText::new(label).color(p.muted));
+                            ui.label(RichText::new(label).color(p.ink_muted));
                             ui.label(RichText::new(value).family(theme::semibold_family()));
                             ui.end_row();
                         }
@@ -613,11 +609,7 @@ impl Overlay for ServerProperties {
                 .spacing([18.0, 4.0])
                 .show(ui, |ui| {
                     for (i, (text, on)) in self.capabilities.iter().enumerate() {
-                        ui.label(RichText::new(text).color(if *on {
-                            p.foreground
-                        } else {
-                            p.muted
-                        }));
+                        ui.label(RichText::new(text).color(if *on { p.ink } else { p.ink_muted }));
                         if i % 2 == 1 {
                             ui.end_row();
                         }

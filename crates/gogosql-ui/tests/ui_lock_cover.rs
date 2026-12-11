@@ -80,13 +80,16 @@ fn the_lock_cover_hides_the_workspace_but_not_the_lock_card() {
     // A corner of the window shows the opaque cover, painted over the workspace.
     let corner = area.min + egui::vec2(4.0, 4.0);
     let on_corner = top_rect_at(shapes, corner).expect("the cover is painted");
-    assert_eq!(on_corner.fill, p.workbench, "the corner shows the cover");
+    assert_eq!(
+        on_corner.fill, p.surface_sunken,
+        "the corner shows the cover"
+    );
     assert!(on_corner.rect.width() >= area.width() - 1.0);
 
     // Nothing of the workspace's text is painted after the cover.
     let cover_at = shapes
         .iter()
-        .position(|c| matches!(&c.shape, Shape::Rect(r) if r.fill == p.workbench && r.rect.width() >= area.width() - 1.0))
+        .position(|c| matches!(&c.shape, Shape::Rect(r) if r.fill == p.surface_sunken && r.rect.width() >= area.width() - 1.0))
         .expect("the cover is painted");
     let workspace_text_after = shapes[cover_at..].iter().any(|c| match &c.shape {
         Shape::Text(text) => text.galley.text().contains("workspace secret"),

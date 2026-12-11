@@ -60,12 +60,10 @@ impl Document for WelcomeDocument {
                     ui.label(
                         RichText::new(t("App_Title"))
                             .size(34.0)
-                            .family(theme::bold_family())
-                            .color(p.foreground),
+                            .family(theme::semibold_family())
+                            .color(p.ink),
                     );
-                    ui.label(
-                        RichText::new(t("App_Tagline")).color(p.foreground.gamma_multiply(0.7)),
-                    );
+                    ui.label(RichText::new(t("App_Tagline")).color(p.ink.gamma_multiply(0.7)));
                     ui.add_space(20.0);
 
                     // One emphasized action: connecting is what everything else depends on.
@@ -106,7 +104,7 @@ impl Document for WelcomeDocument {
                     ui.add_space(32.0);
                     // The shortcuts worth knowing on the first day.
                     egui::Frame::new()
-                        .fill(p.card)
+                        .fill(p.surface_raised)
                         .stroke(Stroke::new(1.0, p.border))
                         .corner_radius(CornerRadius::same(16))
                         .inner_margin(egui::Margin::symmetric(22, 18))
@@ -133,13 +131,12 @@ impl Document for WelcomeDocument {
                                                     widgets::shortcut_text(&gestures::text(
                                                         &gestures::effective(&shortcut),
                                                     ))
-                                                    .color(p.foreground.gamma_multiply(0.85)),
+                                                    .color(p.ink.gamma_multiply(0.85)),
                                                 );
                                             },
                                         );
                                         ui.label(
-                                            RichText::new(t(key))
-                                                .color(p.foreground.gamma_multiply(0.8)),
+                                            RichText::new(t(key)).color(p.ink.gamma_multiply(0.8)),
                                         );
                                         ui.end_row();
                                     }
@@ -152,7 +149,7 @@ impl Document for WelcomeDocument {
                         ui.label(
                             RichText::new(t("Connection_Saved"))
                                 .family(theme::semibold_family())
-                                .color(p.muted),
+                                .color(p.ink_muted),
                         );
                         ui.add_space(6.0);
                         // Borrowed, not cloned each frame: only the one clicked is copied.

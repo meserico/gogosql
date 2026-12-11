@@ -345,8 +345,8 @@ impl Document for TriggerEditorDocument {
         let mut save = false;
         let mut format = false;
         widgets::toolbar(ui, |ui| {
-            ui.label(RichText::new(icons::TRIGGER).color(p.muted));
-            super::object_editor::schema_prefix(ui, self.node.schema_name.as_deref(), p.muted);
+            ui.label(RichText::new(icons::TRIGGER).color(p.ink_muted));
+            super::object_editor::schema_prefix(ui, self.node.schema_name.as_deref(), p.ink_muted);
             ui.label(RichText::new(&self.node.name).strong());
             if self.has_changes() {
                 widgets::soft_badge(ui, t("Trigger_Modified"), p.warning);

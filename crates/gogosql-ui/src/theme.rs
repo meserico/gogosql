@@ -1,71 +1,112 @@
-//! The shell's semantic palette and the egui style built from it.
+//! The design system's tokens and the egui style built from them: the one place colours, sizes,
+//! radii and type sizes live.
 //!
-//! The shell paints itself from its own `Ggs*` palette rather
-//! than from a theme's internal keys, so the look stays stable whatever egui's defaults become.
-//! Neutrals carry a faint cool-blue tint so the chrome, the cards and the muted-blue / azure
-//! accent read as one family. Every colour the interface paints is a token here: no other module
-//! builds a colour from literal channel values.
+//! The interface paints only with **role** tokens (`bg`, `surface`, `ink`, `accent`, `run`…),
+//! each with a value per theme, never with a hue: change a value here and the whole interface
+//! follows. Three rules come with the palette:
+//! - one filled colour per view: the `run` fill of the Run button; every other hue is text, an
+//!   icon, a 2–3 px band or a badge on its `*_soft` fill;
+//! - text in `ink`, `ink_muted` and `ink_faint` reaches 4.5:1 on every surface in both themes,
+//!   control borders and the focus ring 3:1 (checked by the tests at the bottom);
+//! - a connection's own colour appears only as a [`STROKE_ENV`] band, never as a fill.
+//!
+//! Dark is the default theme; light is its faithful translation, not an inversion.
 
 use egui::epaint::{Shadow, Stroke};
-use egui::{
-    Color32, CornerRadius, FontFamily, FontId, Margin, Style, TextStyle, Theme, Vec2, Visuals,
-};
+use egui::{Color32, CornerRadius, FontFamily, Margin, Style, TextStyle, Theme, Vec2, Visuals};
 
-/// One theme's colours.
+/// One theme's colours, by role.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     pub dark: bool,
+    // Surfaces, from the window down to the work area.
+    /// The window: title bar, document tab strip, the area behind the panels.
+    pub bg: Color32,
+    /// Panels and bars: explorer, properties, toolbar, status bar.
     pub surface: Color32,
-    pub surface_alt: Color32,
-    pub chrome: Color32,
-    pub card: Color32,
+    /// What sits above a panel: secondary buttons, menus, popups, dialogs, cards.
+    pub surface_raised: Color32,
+    /// The work area: SQL editor, result grid, text fields.
+    pub surface_sunken: Color32,
+    /// Hover of tree rows, menu items, ghost buttons and inactive tabs.
+    pub surface_hover: Color32,
+    /// A selected item without keyboard focus.
+    pub surface_active: Color32,
+    /// 1 px separators: decorative, never the only carrier of meaning.
     pub border: Color32,
+    /// Borders of controls (fields, check boxes, combo boxes): 3:1 on every surface.
     pub border_strong: Color32,
-    pub foreground: Color32,
-    pub muted: Color32,
-    pub hover: Color32,
+    // Text.
+    pub ink: Color32,
+    /// Labels, panel headers, metadata, column types.
+    pub ink_muted: Color32,
+    /// Line numbers, placeholders, NULL, shortcuts.
+    pub ink_faint: Color32,
+    /// Disabled text and icons: exempt from the contrast minimum, so it never carries information.
+    pub ink_disabled: Color32,
+    // Interaction.
+    /// Links, the active tab's line, focused fields, checked boxes.
     pub accent: Color32,
-    pub accent_strong: Color32,
+    /// The faint fill under accent elements: an active filter chip, the palette's current row.
     pub accent_soft: Color32,
-    pub danger: Color32,
-    pub warning: Color32,
-    pub success: Color32,
-    pub overlay: Color32,
-    pub title_bar: [Color32; 3],
-    pub accent_gradient: [Color32; 2],
-    pub button_bg: Color32,
-    pub button_hover: Color32,
-    pub button_pressed: Color32,
-    pub button_fg: Color32,
-    pub button_border: Color32,
-    pub button_border_hover: Color32,
-    pub workbench: Color32,
-    pub tab_fg: Color32,
-    pub tab_selected_fg: Color32,
-    pub splitter_hover: Color32,
-    pub null_text: Color32,
-    pub pending_row: Color32,
-    pub deleted_row: Color32,
-    pub inserted_row: Color32,
-    // Syntax colours of the SQL editor.
-    pub syntax_keyword: Color32,
-    pub syntax_string: Color32,
-    pub syntax_number: Color32,
-    pub syntax_comment: Color32,
-    pub syntax_identifier: Color32,
-    pub syntax_punctuation: Color32,
-    /// Text and glyphs painted over the accent gradient.
+    /// The keyboard focus ring.
+    pub focus_ring: Color32,
+    /// Glyphs on an `accent` fill (a chosen radio button, a chosen segment).
     pub on_accent: Color32,
-    /// The soft coloured glow under accent buttons (translucent).
-    pub accent_glow: Color32,
-    /// The shadow under overlay dialogs and the welcome tile (translucent).
-    pub dialog_shadow: Color32,
+    /// Selected text in the editor and in fields (translucent).
+    pub selection: Color32,
+    /// Selected rows and cells of the grid (translucent).
+    pub selection_row: Color32,
+    // Execution: the one filled colour of a view.
+    pub run: Color32,
+    pub run_hover: Color32,
+    /// Text and icon on `run`: dark in both themes (white on orange reads 2.8:1).
+    pub on_run: Color32,
+    /// The running badge's halo and the fill of edited, unsaved cells.
+    pub run_soft: Color32,
+    // Brand.
+    /// Violet text and icons: the outlined Explain plan button, highlighted keywords.
+    pub brand_ink: Color32,
+    /// The filled confirm button of a dialog (Connect, Save, Apply).
+    pub brand_fill: Color32,
+    pub on_brand: Color32,
+    // States, each with its soft fill for badges and notices.
+    pub success: Color32,
+    pub success_soft: Color32,
+    pub warning: Color32,
+    pub warning_soft: Color32,
+    pub danger: Color32,
+    pub danger_soft: Color32,
+    pub info: Color32,
+    pub info_soft: Color32,
+    // SQL syntax.
+    pub syn_keyword: Color32,
+    pub syn_function: Color32,
+    pub syn_string: Color32,
+    pub syn_number: Color32,
+    pub syn_param: Color32,
+    pub syn_type: Color32,
+    pub syn_identifier: Color32,
+    pub syn_operator: Color32,
+    pub syn_comment: Color32,
+    /// The cursor line's background in the editor (translucent).
+    pub syn_current_line: Color32,
+    // Result grid.
+    pub grid_header: Color32,
+    /// Alternate rows: almost invisible (translucent).
+    pub grid_row_alt: Color32,
+    // Elevation.
+    /// The scrim behind a modal dialog (translucent).
+    pub overlay: Color32,
+    /// The shadow colour of menus, open combo boxes, tooltips and completion lists.
+    pub shadow_popup: Color32,
+    /// The shadow colour of dialogs and the command palette.
+    pub shadow_dialog: Color32,
     /// The shadow around the frameless main window where the platform draws none (translucent).
     pub window_shadow: Color32,
-    /// Categorical series of charts and conditional-format rules, accent first.
+    // Data visualisation.
+    /// Categorical series of charts and conditional-format rules.
     pub chart: [Color32; 8],
-    /// Low, middle and high end of heat scales (plan costs, data bars).
-    pub heat: [Color32; 3],
     /// Severe, high and moderate row-estimate errors in plans.
     pub estimate_error: [Color32; 3],
     /// The faint start of a numeric data bar (translucent).
@@ -94,7 +135,8 @@ pub const fn hexa(argb: u32) -> Color32 {
 
 /// The export / print palette: the colours of documents meant for white paper or a browser
 /// (ER diagram SVG and PDF, Graphviz and draw.io exports, the HTML schema documentation). It does
-/// not follow the light/dark theme: a printed page is always light. Same accent family as the UI.
+/// not follow the light/dark theme: a printed page is always light. It is the light theme's
+/// roles, so a printed diagram reads as the application does.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PrintPalette {
     /// The page background behind the diagram.
@@ -125,16 +167,16 @@ pub struct PrintPalette {
 
 /// The one print palette.
 pub const PRINT: PrintPalette = PrintPalette {
-    page: hex(0xF6F8FB),
-    card: hex(0xFFFFFF),
-    header: hex(0xE3EDF8),
-    border: hex(0xC8D1DE),
-    accent: hex(0x2F6DB5),
-    text: hex(0x1A2230),
-    muted: hex(0x5B6678),
-    primary_key: hex(0xB7791F),
-    foreign_key: hex(0x2F6DB5),
-    code: hex(0xEEF2F7),
+    page: LIGHT.bg,
+    card: LIGHT.surface,
+    header: LIGHT.grid_header,
+    border: LIGHT.border,
+    accent: LIGHT.accent,
+    text: LIGHT.ink,
+    muted: LIGHT.ink_muted,
+    primary_key: LIGHT.warning,
+    foreign_key: LIGHT.info,
+    code: LIGHT.surface_hover,
     note_fill: hex(0xFEF3C7),
     note_stroke: hex(0xD97706),
     note_text: hex(0x44403C),
@@ -193,12 +235,6 @@ pub const FLAME_LABEL_TEXT: Color32 = hex(0x000000);
 pub const MAP_ATTRIBUTION_PLATE: Color32 = Color32::from_rgba_premultiplied(200, 200, 200, 200);
 /// The neutral tint that draws a texture (map tile, image) with its own colours.
 pub const TEXTURE_TINT: Color32 = Color32::WHITE;
-/// Text and glyphs on a filled danger or accent surface (a hovered danger button).
-pub const ON_DANGER: Color32 = Color32::WHITE;
-/// The app glyph drawn on the title-bar gradient (the About dialog's tile).
-pub const ON_TITLE_BAR: Color32 = Color32::WHITE;
-/// The dot of a chosen radio button, on the accent fill.
-pub const RADIO_DOT: Color32 = Color32::WHITE;
 /// The colours an ER diagram's table header can be given (kept as RGB in the diagram's layout
 /// file, so a saved colour survives a palette change).
 pub const ER_HEADER_SWATCHES: [[u8; 3]; 7] = [
@@ -242,8 +278,8 @@ pub const PICKER_SWATCHES: [([u8; 3], &str); 28] = [
     ([155, 63, 181], "Color_Purple"),
     ([199, 46, 158], "Color_Magenta"),
 ];
-/// The colour a connection starts with when the user turns its colour on.
-pub const DEFAULT_CONNECTION_COLOR: [u8; 3] = [0x4c, 0x8b, 0xf5];
+/// The colour a connection starts with when the user turns its colour on (the `info` blue).
+pub const DEFAULT_CONNECTION_COLOR: [u8; 3] = [0x60, 0xA5, 0xFA];
 /// A work session's colour: one of the palette's (which follows the theme) or one the user
 /// picked, kept as `[r, g, b]` user data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,128 +303,82 @@ pub const SESSION_COLOR_COUNT: u8 = 8;
 /// The work-session colours on light surfaces: blue, teal, green, amber, orange, red, pink,
 /// violet (the order of the `Sessions_Color_N` names).
 pub const SESSION_COLORS_LIGHT: [Color32; SESSION_COLOR_COUNT as usize] = [
-    hex(0x2F6FD0),
-    hex(0x168C9C),
-    hex(0x2E8B57),
-    hex(0xB7860B),
-    hex(0xD06A1F),
-    hex(0xC23B3B),
-    hex(0xC0408A),
-    hex(0x7A52C7),
+    hex(0x1D4ED8),
+    hex(0x0E7490),
+    hex(0x047857),
+    hex(0xA16207),
+    hex(0xC2410C),
+    hex(0xB91C1C),
+    hex(0xA21CAF),
+    hex(0x6D28D9),
 ];
 /// The same colours, lighter, for dark surfaces.
 pub const SESSION_COLORS_DARK: [Color32; SESSION_COLOR_COUNT as usize] = [
-    hex(0x6FA3F2),
-    hex(0x4FC3CF),
-    hex(0x5CC28A),
-    hex(0xE5B93E),
-    hex(0xF09A55),
-    hex(0xEE7070),
-    hex(0xEA7DBA),
-    hex(0xA98BF0),
+    hex(0x60A5FA),
+    hex(0x22D3EE),
+    hex(0x34D399),
+    hex(0xFBBF24),
+    hex(0xFF8152),
+    hex(0xF87171),
+    hex(0xE879F9),
+    hex(0xA78BFA),
 ];
 pub const HEAT_SCALE: [Color32; 3] = [hex(0x3E9E6E), hex(0xD9A23A), hex(0xD0564F)];
 pub const ESTIMATE_ERROR: [Color32; 3] = [hex(0xB3261E), hex(0xD0564F), hex(0xD08A2E)];
 
-pub const LIGHT: Palette = Palette {
-    dark: false,
-    surface: hex(0xFFFFFF),
-    surface_alt: hex(0xF6F8FB),
-    chrome: hex(0xEEF2F7),
-    card: hex(0xF9FAFC),
-    border: hex(0xDDE3EC),
-    border_strong: hex(0xC8D1DE),
-    foreground: hex(0x1A2230),
-    muted: hex(0x5B6678),
-    hover: hex(0xE8EEF6),
-    accent: hex(0x2F6DB5),
-    accent_strong: hex(0x22568F),
-    accent_soft: hex(0xE3EDF8),
-    danger: hex(0xC62828),
-    warning: hex(0xA15C07),
-    success: hex(0x2E7D32),
-    overlay: hexa(0xA60E_1624),
-    title_bar: [hex(0x1F3D63), hex(0x2B5A8C), hex(0x3A7BB0)],
-    accent_gradient: [hex(0x2A64A8), hex(0x2C78AE)],
-    button_bg: hex(0xEEF2F7),
-    button_hover: hex(0xE2E9F2),
-    button_pressed: hex(0xD3DDEA),
-    button_fg: hex(0x1E2D44),
-    button_border: hex(0xD9E0EA),
-    button_border_hover: hex(0xBFCBDB),
-    workbench: hex(0xEEF2F7),
-    tab_fg: hex(0x5B6678),
-    tab_selected_fg: hex(0x22568F),
-    splitter_hover: hex(0x9DB9DA),
-    null_text: hex(0x8E98A8),
-    pending_row: hex(0xFFF7E0),
-    deleted_row: hex(0xFDE8E8),
-    inserted_row: hex(0xE7F5EA),
-    syntax_keyword: hex(0x2F5FA8),
-    syntax_string: hex(0xA15C07),
-    syntax_number: hex(0x0E7490),
-    syntax_comment: hex(0x7A8494),
-    syntax_identifier: hex(0x2E7D32),
-    syntax_punctuation: hex(0x5B6678),
-    on_accent: hex(0xFFFFFF),
-    accent_glow: hexa(0x662F_6DB5),
-    dialog_shadow: hexa(0x4410_2040),
-    window_shadow: hexa(0x3010_2040),
-    chart: CHART_SERIES,
-    heat: HEAT_SCALE,
-    estimate_error: ESTIMATE_ERROR,
-    data_bar_low: hexa(0x283E_9E6E),
-    note_fill: hex(0xFEF3C7),
-    note_stroke: hex(0xD97706),
-    note_text: hex(0x44403C),
-};
-
+/// The dark theme (the default).
 pub const DARK: Palette = Palette {
     dark: true,
-    surface: hex(0x141922),
-    surface_alt: hex(0x171D27),
-    chrome: hex(0x1B222D),
-    card: hex(0x1D2430),
-    border: hex(0x2E3846),
-    border_strong: hex(0x3D4959),
-    foreground: hex(0xE6EBF2),
-    muted: hex(0x9AA6B6),
-    hover: hex(0x252E3B),
-    accent: hex(0x6FA8DC),
-    accent_strong: hex(0x4F8CC9),
-    accent_soft: hex(0x1E3048),
-    danger: hex(0xEF7A7A),
-    warning: hex(0xE8B04B),
-    success: hex(0x6CC08A),
-    overlay: hexa(0xD905_0709),
-    title_bar: [hex(0x0F1E33), hex(0x183152), hex(0x234A75)],
-    accent_gradient: [hex(0x2A64A8), hex(0x2C78AE)],
-    button_bg: hex(0x222A36),
-    button_hover: hex(0x2A3442),
-    button_pressed: hex(0x334052),
-    button_fg: hex(0xE6EBF2),
-    button_border: hex(0x313B4A),
-    button_border_hover: hex(0x3D4959),
-    workbench: hex(0x10141B),
-    tab_fg: hex(0x9AA6B6),
-    tab_selected_fg: hex(0x9CC3E8),
-    splitter_hover: hex(0x3A6A9C),
-    null_text: hex(0x6B7686),
-    pending_row: hex(0x3A3016),
-    deleted_row: hex(0x3B1E22),
-    inserted_row: hex(0x18332A),
-    syntax_keyword: hex(0x8DB8E6),
-    syntax_string: hex(0xE8B04B),
-    syntax_number: hex(0x67D0E0),
-    syntax_comment: hex(0x758194),
-    syntax_identifier: hex(0x8FD1A3),
-    syntax_punctuation: hex(0x9AA6B6),
-    on_accent: hex(0xFFFFFF),
-    accent_glow: hexa(0x664F_8CC9),
-    dialog_shadow: hexa(0x6602_0610),
+    bg: hex(0x0B0E17),
+    surface: hex(0x111625),
+    surface_raised: hex(0x182033),
+    surface_sunken: hex(0x0D111C),
+    surface_hover: hex(0x1E2740),
+    surface_active: hex(0x241F45),
+    border: hex(0x222B3F),
+    border_strong: hex(0x66728F),
+    ink: hex(0xE6EAF2),
+    ink_muted: hex(0x9AA4B8),
+    ink_faint: hex(0x8690A6),
+    ink_disabled: hex(0x4D5770),
+    accent: hex(0x00E5FF),
+    accent_soft: hexa(0x1F00_E5FF),
+    focus_ring: hex(0x00E5FF),
+    on_accent: hex(0x0B0E17),
+    selection: hexa(0x4D8B_5CF6),
+    selection_row: hexa(0x2E8B_5CF6),
+    run: hex(0xFF6B35),
+    run_hover: hex(0xFF8152),
+    on_run: hex(0x1A0D07),
+    run_soft: hexa(0x26FF_6B35),
+    brand_ink: hex(0xA78BFA),
+    brand_fill: hex(0x7C3AED),
+    on_brand: hex(0xFFFFFF),
+    success: hex(0x34D399),
+    success_soft: hexa(0x1F34_D399),
+    warning: hex(0xFBBF24),
+    warning_soft: hexa(0x1FFB_BF24),
+    danger: hex(0xF87171),
+    danger_soft: hexa(0x1FF8_7171),
+    info: hex(0x60A5FA),
+    info_soft: hexa(0x1F60_A5FA),
+    syn_keyword: hex(0xA78BFA),
+    syn_function: hex(0x22D3EE),
+    syn_string: hex(0xFFA27A),
+    syn_number: hex(0xF0ABFC),
+    syn_param: hex(0xE879F9),
+    syn_type: hex(0x7DB4FB),
+    syn_identifier: hex(0xE6EAF2),
+    syn_operator: hex(0x9AA4B8),
+    syn_comment: hex(0x8690A6),
+    syn_current_line: hexa(0x08FF_FFFF),
+    grid_header: hex(0x151B2B),
+    grid_row_alt: hexa(0x05FF_FFFF),
+    overlay: hexa(0xB305_0710),
+    shadow_popup: hexa(0x8000_0000),
+    shadow_dialog: hexa(0xA600_0000),
     window_shadow: hexa(0x8000_0000),
     chart: CHART_SERIES,
-    heat: HEAT_SCALE,
     estimate_error: ESTIMATE_ERROR,
     data_bar_low: hexa(0x283E_9E6E),
     note_fill: hex(0x3D3420),
@@ -396,110 +386,279 @@ pub const DARK: Palette = Palette {
     note_text: hex(0xF3E8C8),
 };
 
+/// The light theme.
+pub const LIGHT: Palette = Palette {
+    dark: false,
+    bg: hex(0xF4F6FA),
+    surface: hex(0xFFFFFF),
+    surface_raised: hex(0xFFFFFF),
+    surface_sunken: hex(0xFBFCFE),
+    surface_hover: hex(0xEDF0F6),
+    surface_active: hex(0xEEEAFD),
+    border: hex(0xDCE1EA),
+    border_strong: hex(0x7D879B),
+    ink: hex(0x111625),
+    ink_muted: hex(0x4A5468),
+    ink_faint: hex(0x5F687D),
+    ink_disabled: hex(0xA3ABBB),
+    accent: hex(0x0E7490),
+    accent_soft: hexa(0x1A0E_7490),
+    focus_ring: hex(0x0E7490),
+    on_accent: hex(0xFFFFFF),
+    selection: hexa(0x338B_5CF6),
+    selection_row: hexa(0x1F8B_5CF6),
+    run: hex(0xFF6B35),
+    run_hover: hex(0xF25A22),
+    on_run: hex(0x1A0D07),
+    run_soft: hexa(0x1FFF_6B35),
+    brand_ink: hex(0x6D28D9),
+    brand_fill: hex(0x7C3AED),
+    on_brand: hex(0xFFFFFF),
+    success: hex(0x047857),
+    success_soft: hexa(0x1A04_7857),
+    warning: hex(0xA16207),
+    warning_soft: hexa(0x1AA1_6207),
+    danger: hex(0xB91C1C),
+    danger_soft: hexa(0x14B9_1C1C),
+    info: hex(0x1D4ED8),
+    info_soft: hexa(0x141D_4ED8),
+    syn_keyword: hex(0x6D28D9),
+    syn_function: hex(0x0E7490),
+    syn_string: hex(0xB4400F),
+    syn_number: hex(0xA21CAF),
+    syn_param: hex(0xA21CAF),
+    syn_type: hex(0x1D4ED8),
+    syn_identifier: hex(0x111625),
+    syn_operator: hex(0x4A5468),
+    syn_comment: hex(0x5F687D),
+    syn_current_line: hexa(0x0811_1625),
+    grid_header: hex(0xF1F3F8),
+    grid_row_alt: hexa(0x0511_1625),
+    overlay: hexa(0x7311_1625),
+    shadow_popup: hexa(0x1F11_1625),
+    shadow_dialog: hexa(0x3311_1625),
+    window_shadow: hexa(0x3011_1625),
+    chart: CHART_SERIES,
+    estimate_error: ESTIMATE_ERROR,
+    data_bar_low: hexa(0x283E_9E6E),
+    note_fill: hex(0xFEF3C7),
+    note_stroke: hex(0xD97706),
+    note_text: hex(0x44403C),
+};
+
 /// Black on white with strong borders and saturated accents (WCAG AAA text contrast).
 pub const HIGH_CONTRAST_LIGHT: Palette = Palette {
+    bg: hex(0xFFFFFF),
     surface: hex(0xFFFFFF),
-    surface_alt: hex(0xFFFFFF),
-    chrome: hex(0xF0F0F0),
-    card: hex(0xFFFFFF),
+    surface_raised: hex(0xFFFFFF),
+    surface_sunken: hex(0xFFFFFF),
+    surface_hover: hex(0xFFF59D),
+    surface_active: hex(0xFFE14D),
     border: hex(0x000000),
     border_strong: hex(0x000000),
-    foreground: hex(0x000000),
-    muted: hex(0x222222),
-    hover: hex(0xFFF59D),
+    ink: hex(0x000000),
+    ink_muted: hex(0x222222),
+    ink_faint: hex(0x3D3D3D),
+    ink_disabled: hex(0x767676),
     accent: hex(0x0B4A8F),
-    accent_strong: hex(0x06325F),
     accent_soft: hex(0xDCE8F6),
-    danger: hex(0xB00000),
-    warning: hex(0x7A4100),
+    focus_ring: hex(0x0B4A8F),
+    brand_ink: hex(0x4C1D95),
     success: hex(0x005A1E),
-    button_bg: hex(0xFFFFFF),
-    button_hover: hex(0xFFF59D),
-    button_pressed: hex(0xFFE14D),
-    button_fg: hex(0x000000),
-    button_border: hex(0x000000),
-    button_border_hover: hex(0x000000),
-    workbench: hex(0xFFFFFF),
-    tab_fg: hex(0x000000),
-    tab_selected_fg: hex(0x06325F),
-    null_text: hex(0x555555),
-    syntax_keyword: hex(0x06325F),
-    syntax_string: hex(0x7A2E00),
-    syntax_number: hex(0x004D61),
-    syntax_comment: hex(0x3D3D3D),
-    syntax_identifier: hex(0x004010),
-    syntax_punctuation: hex(0x000000),
+    warning: hex(0x7A4100),
+    danger: hex(0xB00000),
+    info: hex(0x0B3D91),
+    syn_keyword: hex(0x06325F),
+    syn_function: hex(0x004D61),
+    syn_string: hex(0x7A2E00),
+    syn_number: hex(0x6B0F75),
+    syn_param: hex(0x6B0F75),
+    syn_type: hex(0x0B3D91),
+    syn_identifier: hex(0x000000),
+    syn_operator: hex(0x000000),
+    syn_comment: hex(0x3D3D3D),
+    grid_header: hex(0xF0F0F0),
     ..LIGHT
 };
 
 /// White and yellow on black, as the Windows high-contrast themes.
 pub const HIGH_CONTRAST_DARK: Palette = Palette {
+    bg: hex(0x000000),
     surface: hex(0x000000),
-    surface_alt: hex(0x000000),
-    chrome: hex(0x0A0A0A),
-    card: hex(0x000000),
+    surface_raised: hex(0x0A0A0A),
+    surface_sunken: hex(0x000000),
+    surface_hover: hex(0x1A3A5C),
+    surface_active: hex(0x264E7A),
     border: hex(0xFFFFFF),
     border_strong: hex(0xFFFFFF),
-    foreground: hex(0xFFFFFF),
-    muted: hex(0xE0E0E0),
-    hover: hex(0x1A3A5C),
+    ink: hex(0xFFFFFF),
+    ink_muted: hex(0xE0E0E0),
+    ink_faint: hex(0xC0C0C0),
+    ink_disabled: hex(0x8A8A8A),
     accent: hex(0xFFFF00),
-    accent_strong: hex(0xFFD700),
     accent_soft: hex(0x333300),
-    danger: hex(0xFF6B6B),
-    warning: hex(0xFFD700),
+    focus_ring: hex(0xFFFF00),
+    on_accent: hex(0x000000),
+    brand_ink: hex(0xD8C8FF),
     success: hex(0x3FFF7F),
-    button_bg: hex(0x000000),
-    button_hover: hex(0x1A3A5C),
-    button_pressed: hex(0x264E7A),
-    button_fg: hex(0xFFFFFF),
-    button_border: hex(0xFFFFFF),
-    button_border_hover: hex(0xFFFF00),
-    workbench: hex(0x000000),
-    tab_fg: hex(0xFFFFFF),
-    tab_selected_fg: hex(0xFFFF00),
-    null_text: hex(0xC0C0C0),
-    syntax_keyword: hex(0x00FFFF),
-    syntax_string: hex(0xFFD700),
-    syntax_number: hex(0x7FFF7F),
-    syntax_comment: hex(0xC0C0C0),
-    syntax_identifier: hex(0xFFFFFF),
-    syntax_punctuation: hex(0xFFFFFF),
+    warning: hex(0xFFD700),
+    danger: hex(0xFF6B6B),
+    info: hex(0x9FCBFF),
+    syn_keyword: hex(0x00FFFF),
+    syn_function: hex(0x7FFFFF),
+    syn_string: hex(0xFFD700),
+    syn_number: hex(0x7FFF7F),
+    syn_param: hex(0xFF9FFF),
+    syn_type: hex(0x9FCBFF),
+    syn_identifier: hex(0xFFFFFF),
+    syn_operator: hex(0xFFFFFF),
+    syn_comment: hex(0xC0C0C0),
+    grid_header: hex(0x0A0A0A),
     ..DARK
 };
 
-/// Every Fluent control read its corners from one resource; so does every widget here.
-pub const CONTROL_RADIUS: u8 = 8;
-pub const CARD_RADIUS: u8 = 12;
-pub const OVERLAY_RADIUS: u8 = 18;
-/// Corner radius of the toast cards: fill, border and severity edge all use it.
-pub const TOAST_RADIUS: u8 = 14;
+// Spacing: a 4 px grid.
+pub const SPACE_HALF: f32 = 2.0;
+pub const SPACE_1: f32 = 4.0;
+pub const SPACE_2: f32 = 8.0;
+pub const SPACE_3: f32 = 12.0;
+pub const SPACE_4: f32 = 16.0;
+pub const SPACE_6: f32 = 24.0;
+pub const SPACE_8: f32 = 32.0;
+
+// Sizes.
+/// Buttons, fields and combo boxes.
+pub const CONTROL_HEIGHT: f32 = 28.0;
+/// Icon buttons in panel headers and grid filters.
+pub const CONTROL_SM: f32 = 22.0;
+/// Rows of the result grid.
+pub const ROW_HEIGHT: f32 = 24.0;
+/// Rows of the object explorer's tree.
+pub const TREE_ROW_HEIGHT: f32 = 22.0;
+/// Document and query tabs.
+pub const TAB_HEIGHT: f32 = 32.0;
+/// The main toolbar.
+pub const TOOLBAR_HEIGHT: f32 = 40.0;
+pub const STATUS_BAR_HEIGHT: f32 = 24.0;
+pub const TITLE_BAR_HEIGHT: f32 = 36.0;
+/// Interface icons.
+pub const ICON_SIZE: f32 = 16.0;
+/// The thickness of the strips holding minimized tool panels.
+pub const MINIMIZED_STRIP: f32 = 30.0;
+
+// Radii.
+/// Check boxes, badges inside cells, shortcut keys.
+pub const RADIUS_XS: u8 = 3;
+/// Buttons, fields, tabs (top corners only), menu items.
+pub const RADIUS_SM: u8 = 5;
+/// Menus, popups, tooltips, cards, toasts.
+pub const RADIUS_MD: u8 = 8;
+/// Dialogs and the command palette.
+pub const RADIUS_LG: u8 = 12;
+/// Status badges (egui clamps a radius to half the shape's height).
+pub const RADIUS_PILL: u8 = 255;
+
+// Strokes.
+/// Every border and divider.
+pub const STROKE_HAIRLINE: f32 = 1.0;
+/// The focus ring and the active tab's line.
+pub const STROKE_FOCUS: f32 = 2.0;
+/// The connection colour's band on tabs and the status bar.
+pub const STROKE_ENV: f32 = 3.0;
+
 /// Width of the severity edge along a toast's left side.
-pub const TOAST_EDGE_WIDTH: f32 = 4.0;
-pub const TITLE_BAR_HEIGHT: f32 = 40.0;
-/// Text drawn on the title bar's gradient (the same in both themes, as the gradient is).
-pub const TITLE_BAR_TEXT: Color32 = Color32::WHITE;
-/// The translucent fill of the work-session selector on the title bar.
-pub const TITLE_BAR_PILL: Color32 = Color32::from_rgba_premultiplied(34, 34, 34, 34);
+pub const TOAST_EDGE_WIDTH: f32 = STROKE_ENV;
 /// The transparent band around the frameless main window that holds its shadow (Linux, where
 /// the compositor draws neither border nor shadow for a window without decorations).
 pub const WINDOW_SHADOW_MARGIN: f32 = 18.0;
 /// Blur of that shadow; kept under the margin so it is never cut off.
 pub const WINDOW_SHADOW_BLUR: u8 = 28;
 /// Corner radius of the main window when it is not maximised (where the frame is painted).
-pub const WINDOW_RADIUS: u8 = 12;
-pub const STATUS_BAR_HEIGHT: f32 = 28.0;
-/// The thickness of the strips holding minimized tool panels.
-pub const MINIMIZED_STRIP: f32 = 30.0;
+pub const WINDOW_RADIUS: u8 = RADIUS_LG;
 
-/// The family registered for the semi-bold weight (headers, titles).
+/// The family registered for the medium weight (500): button, tab and field labels.
+pub fn medium_family() -> FontFamily {
+    FontFamily::Name("medium".into())
+}
+
+/// The family registered for the semi-bold weight (600): headings, titles, overlines.
 pub fn semibold_family() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
-/// The family registered for the bold weight (the welcome title).
-pub fn bold_family() -> FontFamily {
-    FontFamily::Name("bold".into())
+/// The monospaced semi-bold (600): SQL keywords.
+pub fn mono_semibold_family() -> FontFamily {
+    FontFamily::Name("mono-semibold".into())
+}
+
+/// The monospaced italic: SQL comments and NULL in the grid.
+pub fn mono_italic_family() -> FontFamily {
+    FontFamily::Name("mono-italic".into())
+}
+
+/// The type scale. The interface scale (Preferences › Appearance) multiplies every size, so no
+/// larger style is made to compensate.
+pub mod font {
+    use super::{medium_family, semibold_family};
+    use egui::{FontFamily, FontId};
+
+    /// 28/600: the welcome page and large empty states only.
+    pub fn display() -> FontId {
+        FontId::new(28.0, semibold_family())
+    }
+    /// 16/600: dialog and wizard titles.
+    pub fn title() -> FontId {
+        FontId::new(16.0, semibold_family())
+    }
+    /// 13/600: section titles inside a panel or dialog.
+    pub fn heading() -> FontId {
+        FontId::new(13.0, semibold_family())
+    }
+    /// 13/400: menus, tree items, fields, messages.
+    pub fn body() -> FontId {
+        FontId::new(13.0, FontFamily::Proportional)
+    }
+    /// 12/500: buttons, tabs, field labels.
+    pub fn label() -> FontId {
+        FontId::new(12.0, medium_family())
+    }
+    /// 11/600, upper case: panel headers, the only upper-case text of the interface.
+    pub fn overline() -> FontId {
+        FontId::new(11.0, semibold_family())
+    }
+    /// 11/400: notes, badges, hints under fields.
+    pub fn caption() -> FontId {
+        FontId::new(11.0, FontFamily::Proportional)
+    }
+    /// 13/20: the SQL editor, DDL previews, plans.
+    pub fn code() -> FontId {
+        FontId::new(13.0, FontFamily::Monospace)
+    }
+    /// 12/18: result grid cells (tabular figures).
+    pub fn grid() -> FontId {
+        FontId::new(12.0, FontFamily::Monospace)
+    }
+    /// 11/16: line numbers, the status bar, column types.
+    pub fn code_small() -> FontId {
+        FontId::new(11.0, FontFamily::Monospace)
+    }
+}
+
+/// What an object explorer row shows, for the colour of its icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectTone {
+    /// Databases and servers.
+    Database,
+    /// Tables.
+    Table,
+    /// Views.
+    View,
+    /// Functions, procedures, packages.
+    Routine,
+    /// Keys and indexes.
+    Key,
+    /// Folders, schemas and everything else.
+    Neutral,
 }
 
 impl Palette {
@@ -536,39 +695,24 @@ impl Palette {
         }
     }
 
-    /// Text and glyphs on the title bar's gradient (title, caption buttons, menu headers).
-    pub fn title_bar_fg(&self) -> Color32 {
-        Color32::WHITE
-    }
-
-    /// Text on a `danger` fill (the unread notifications badge).
-    pub fn on_danger(&self) -> Color32 {
-        Color32::WHITE
-    }
-
-    /// Hover and pressed fill of the controls on the title bar's gradient.
-    pub fn title_bar_hover(&self) -> Color32 {
-        Color32::from_white_alpha(0x2E)
-    }
-
-    /// Hover fill of the caption buttons (minimize, maximize).
-    pub fn caption_hover(&self) -> Color32 {
-        Color32::from_white_alpha(0x33)
-    }
-
-    /// The soft shadow of floating cards: popups, toasts.
-    pub fn float_shadow(&self) -> egui::epaint::Shadow {
-        egui::epaint::Shadow {
-            offset: [0, 4],
-            blur: 16,
+    /// The shadow of what floats over a panel: menus, open combo boxes, tooltips, toasts.
+    pub fn popup_shadow(&self) -> Shadow {
+        Shadow {
+            offset: [0, 8],
+            blur: 24,
             spread: 0,
-            color: Color32::from_black_alpha(0x30),
+            color: self.shadow_popup,
         }
     }
 
-    /// The faint hairline that separates the session strip from the title bar's gradient.
-    pub fn title_bar_separator(&self) -> Color32 {
-        Color32::from_white_alpha(50)
+    /// The shadow of dialogs and the command palette.
+    pub fn dialog_shadow(&self) -> Shadow {
+        Shadow {
+            offset: [0, 24],
+            blur: 64,
+            spread: 0,
+            color: self.shadow_dialog,
+        }
     }
 
     /// The colour of an environment badge, so production is never mistaken for development.
@@ -579,6 +723,33 @@ impl Palette {
             E::Staging => self.warning,
             E::Production => self.danger,
         }
+    }
+
+    /// The colour of an object explorer icon, by what the row is.
+    pub fn object(&self, tone: ObjectTone) -> Color32 {
+        match tone {
+            ObjectTone::Database => self.info,
+            ObjectTone::Table => self.accent,
+            ObjectTone::View => self.brand_ink,
+            ObjectTone::Routine => self.syn_number,
+            ObjectTone::Key => self.warning,
+            ObjectTone::Neutral => self.ink_muted,
+        }
+    }
+
+    /// The soft fill that goes under text in `color` (a state's badge or notice).
+    pub fn soft(&self, color: Color32) -> Color32 {
+        [
+            (self.success, self.success_soft),
+            (self.warning, self.warning_soft),
+            (self.danger, self.danger_soft),
+            (self.info, self.info_soft),
+            (self.accent, self.accent_soft),
+            (self.run, self.run_soft),
+        ]
+        .into_iter()
+        .find_map(|(c, soft)| (c == color).then_some(soft))
+        .unwrap_or_else(|| color.gamma_multiply(0.12))
     }
 }
 
@@ -597,63 +768,36 @@ pub fn style_for(theme: Theme) -> Style {
     };
 
     style.text_styles = [
-        (
-            TextStyle::Small,
-            FontId::new(11.0, FontFamily::Proportional),
-        ),
-        (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
-        (
-            TextStyle::Button,
-            FontId::new(13.0, FontFamily::Proportional),
-        ),
-        (TextStyle::Heading, FontId::new(18.0, semibold_family())),
-        (
-            TextStyle::Monospace,
-            FontId::new(13.0, FontFamily::Monospace),
-        ),
+        (TextStyle::Small, font::caption()),
+        (TextStyle::Body, font::body()),
+        (TextStyle::Button, font::label()),
+        (TextStyle::Heading, font::title()),
+        (TextStyle::Monospace, font::code()),
     ]
     .into();
 
-    let radius = CornerRadius::same(CONTROL_RADIUS);
+    let radius = CornerRadius::same(RADIUS_SM);
+    let hair = |c| Stroke::new(STROKE_HAIRLINE, c);
     let v = &mut style.visuals;
     v.dark_mode = p.dark;
     v.override_text_color = None;
     v.panel_fill = p.surface;
-    v.window_fill = p.surface;
-    v.window_stroke = Stroke::new(1.0, p.border);
-    v.window_corner_radius = CornerRadius::same(CARD_RADIUS);
-    v.menu_corner_radius = CornerRadius::same(CONTROL_RADIUS);
-    v.window_shadow = Shadow {
-        offset: [0, 10],
-        blur: 28,
-        spread: 0,
-        color: Color32::from_black_alpha(if p.dark { 110 } else { 40 }),
-    };
-    v.popup_shadow = Shadow {
-        offset: [0, 6],
-        blur: 18,
-        spread: 0,
-        color: Color32::from_black_alpha(if p.dark { 100 } else { 34 }),
-    };
-    v.faint_bg_color = p.surface_alt;
-    v.extreme_bg_color = if p.dark { hex(0x0F131A) } else { hex(0xFFFFFF) };
-    v.text_edit_bg_color = Some(if p.dark { hex(0x18202A) } else { hex(0xFFFFFF) });
+    v.window_fill = p.surface_raised;
+    v.window_stroke = hair(p.border);
+    v.window_corner_radius = CornerRadius::same(RADIUS_LG);
+    v.menu_corner_radius = CornerRadius::same(RADIUS_MD);
+    v.window_shadow = p.dialog_shadow();
+    v.popup_shadow = p.popup_shadow();
+    v.faint_bg_color = p.grid_row_alt;
+    v.extreme_bg_color = p.surface_sunken;
+    v.text_edit_bg_color = Some(p.surface_sunken);
     v.hyperlink_color = p.accent;
     v.warn_fg_color = p.warning;
     v.error_fg_color = p.danger;
-    v.selection.bg_fill = if p.dark {
-        hexa(0x994F_8CC9)
-    } else {
-        hexa(0x552F_6DB5)
-    };
-    v.selection.stroke = Stroke::new(
-        1.0,
-        if p.dark {
-            Color32::WHITE
-        } else {
-            p.accent_strong
-        },
-    );
+    v.weak_text_color = Some(p.ink_muted);
+    v.selection.bg_fill = p.selection;
+    // egui outlines a focused text field with the selection stroke: the 1 px focus ring.
+    v.selection.stroke = Stroke::new(1.0, p.focus_ring);
     v.grid.striped = true;
     v.table.striped = true;
     v.indent_has_left_vline = false;
@@ -661,44 +805,47 @@ pub fn style_for(theme: Theme) -> Style {
 
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = p.surface;
-    w.noninteractive.weak_bg_fill = p.surface_alt;
-    w.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
-    w.noninteractive.fg_stroke = Stroke::new(1.0, p.foreground);
+    w.noninteractive.weak_bg_fill = p.surface;
+    w.noninteractive.bg_stroke = hair(p.border);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, p.ink);
     w.noninteractive.corner_radius = radius;
 
-    w.inactive.bg_fill = p.button_bg;
-    w.inactive.weak_bg_fill = p.button_bg;
-    w.inactive.bg_stroke = Stroke::new(1.0, p.button_border);
-    w.inactive.fg_stroke = Stroke::new(1.0, p.button_fg);
+    // Check boxes and sliders take `bg_fill`; buttons `weak_bg_fill`.
+    w.inactive.bg_fill = p.surface_sunken;
+    w.inactive.weak_bg_fill = p.surface_raised;
+    w.inactive.bg_stroke = hair(p.border_strong);
+    w.inactive.fg_stroke = Stroke::new(1.0, p.ink);
     w.inactive.corner_radius = radius;
 
-    w.hovered.bg_fill = p.button_hover;
-    w.hovered.weak_bg_fill = p.button_hover;
-    w.hovered.bg_stroke = Stroke::new(1.0, p.button_border_hover);
-    w.hovered.fg_stroke = Stroke::new(1.5, p.button_fg);
+    w.hovered.bg_fill = p.surface_hover;
+    w.hovered.weak_bg_fill = p.surface_hover;
+    w.hovered.bg_stroke = hair(p.border_strong);
+    w.hovered.fg_stroke = Stroke::new(1.0, p.ink);
     w.hovered.corner_radius = radius;
     w.hovered.expansion = 0.0;
 
-    w.active.bg_fill = p.button_pressed;
-    w.active.weak_bg_fill = p.button_pressed;
-    w.active.bg_stroke = Stroke::new(1.0, p.accent);
-    w.active.fg_stroke = Stroke::new(1.5, p.button_fg);
+    w.active.bg_fill = p.surface_active;
+    w.active.weak_bg_fill = p.surface_active;
+    w.active.bg_stroke = Stroke::new(STROKE_FOCUS, p.focus_ring);
+    w.active.fg_stroke = Stroke::new(1.0, p.ink);
     w.active.corner_radius = radius;
     w.active.expansion = 0.0;
 
-    w.open.bg_fill = p.button_hover;
-    w.open.weak_bg_fill = p.button_hover;
-    w.open.bg_stroke = Stroke::new(1.0, p.button_border_hover);
-    w.open.fg_stroke = Stroke::new(1.0, p.button_fg);
+    w.open.bg_fill = p.surface_raised;
+    w.open.weak_bg_fill = p.surface_hover;
+    w.open.bg_stroke = hair(p.border_strong);
+    w.open.fg_stroke = Stroke::new(1.0, p.ink);
     w.open.corner_radius = radius;
 
     let s = &mut style.spacing;
-    s.item_spacing = Vec2::new(8.0, 6.0);
-    s.button_padding = Vec2::new(12.0, 5.0);
-    s.interact_size = Vec2::new(28.0, 26.0);
-    s.menu_margin = Margin::same(6);
-    s.window_margin = Margin::same(14);
-    s.indent = 16.0;
+    s.item_spacing = Vec2::new(SPACE_2, SPACE_1);
+    s.button_padding = Vec2::new(SPACE_3, SPACE_1);
+    s.interact_size = Vec2::new(CONTROL_HEIGHT, CONTROL_HEIGHT);
+    s.menu_margin = Margin::same(SPACE_1 as i8);
+    s.window_margin = Margin::same(SPACE_4 as i8);
+    s.indent = SPACE_3;
+    s.icon_width = ICON_SIZE;
+    s.icon_width_inner = 8.0;
     s.combo_width = 180.0;
     s.text_edit_width = 220.0;
     s.scroll.bar_width = 8.0;
@@ -709,17 +856,17 @@ pub fn style_for(theme: Theme) -> Style {
 }
 
 /// Installs both styles and lets the OS decide which one is shown. When the system states no
-/// preference (a plain X11 session, for one), the light theme is shown.
+/// preference (a plain X11 session, for one), the dark theme — the default — is shown.
 pub fn install(ctx: &egui::Context) {
-    ctx.options_mut(|o| o.fallback_theme = Theme::Light);
+    ctx.options_mut(|o| o.fallback_theme = Theme::Dark);
     ctx.set_style_of(Theme::Light, style_for(Theme::Light));
     ctx.set_style_of(Theme::Dark, style_for(Theme::Dark));
     ctx.set_theme(egui::ThemePreference::System);
 }
 
-/// Linear interpolation between two colours (gradients, data bars, animated fills): the one
-/// colour blend of the interface. It blends the premultiplied channels `Color32` stores and
-/// keeps them premultiplied, so a translucent stop is never premultiplied a second time.
+/// Linear interpolation between two colours (data bars, animated fills): the one colour blend
+/// of the interface. It blends the premultiplied channels `Color32` stores and keeps them
+/// premultiplied, so a translucent stop is never premultiplied a second time.
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
@@ -731,7 +878,7 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-/// The colour of a multi-stop gradient at `t`.
+/// The colour of a multi-stop scale at `t` (heat scales of plans and data bars).
 pub fn gradient_at(stops: &[(f32, Color32)], t: f32) -> Color32 {
     match stops {
         [] => Color32::TRANSPARENT,
@@ -750,15 +897,27 @@ pub fn gradient_at(stops: &[(f32, Color32)], t: f32) -> Color32 {
     }
 }
 
+/// A translucent colour laid over an opaque one: what the eye sees (for contrast checks).
+#[cfg(test)]
+fn over(top: Color32, under: Color32) -> Color32 {
+    let a = top.a() as f32 / 255.0;
+    let mix = |t: u8, u: u8| (t as f32 + u as f32 * (1.0 - a)).round().min(255.0) as u8;
+    Color32::from_rgb(
+        mix(top.r(), under.r()),
+        mix(top.g(), under.g()),
+        mix(top.b(), under.b()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn light_theme_when_the_system_states_no_preference() {
+    fn dark_theme_when_the_system_states_no_preference() {
         let ctx = egui::Context::default();
         install(&ctx);
-        assert_eq!(ctx.theme(), Theme::Light);
+        assert_eq!(ctx.theme(), Theme::Dark);
     }
 
     #[test]
@@ -773,9 +932,12 @@ mod tests {
     }
 
     #[test]
-    fn accent_matches_the_brief() {
-        assert_eq!(LIGHT.accent, Color32::from_rgb(0x2F, 0x6D, 0xB5));
-        assert_eq!(DARK.accent_strong, Color32::from_rgb(0x4F, 0x8C, 0xC9));
+    fn roles_match_the_design_system() {
+        assert_eq!(DARK.bg, Color32::from_rgb(0x0B, 0x0E, 0x17));
+        assert_eq!(DARK.accent, Color32::from_rgb(0x00, 0xE5, 0xFF));
+        assert_eq!(LIGHT.accent, Color32::from_rgb(0x0E, 0x74, 0x90));
+        assert_eq!(DARK.run, LIGHT.run);
+        assert_eq!(DARK.on_run, LIGHT.on_run);
     }
 
     fn luminance(c: Color32) -> f32 {
@@ -795,22 +957,83 @@ mod tests {
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
     }
 
+    /// Every opaque surface of a palette, the translucent ones laid over the work area.
+    fn surfaces(p: &Palette) -> [(&'static str, Color32); 8] {
+        [
+            ("bg", p.bg),
+            ("surface", p.surface),
+            ("surface_raised", p.surface_raised),
+            ("surface_sunken", p.surface_sunken),
+            ("surface_hover", p.surface_hover),
+            ("surface_active", p.surface_active),
+            ("grid_header", p.grid_header),
+            ("grid_row_alt", over(p.grid_row_alt, p.surface_sunken)),
+        ]
+    }
+
+    const PALETTES: [(&str, &Palette); 4] = [
+        ("dark", &DARK),
+        ("light", &LIGHT),
+        ("high contrast dark", &HIGH_CONTRAST_DARK),
+        ("high contrast light", &HIGH_CONTRAST_LIGHT),
+    ];
+
     #[test]
-    fn text_meets_wcag_aa() {
-        for p in [&LIGHT, &DARK] {
-            for fg in [
-                p.foreground,
-                p.muted,
-                p.accent,
-                p.danger,
-                p.warning,
-                p.success,
-            ] {
-                assert!(contrast(fg, p.surface) >= 4.5, "{fg:?} on {:?}", p.surface);
+    fn text_reaches_4_5_to_1_on_every_surface() {
+        for (theme, p) in PALETTES {
+            for (surface, bg) in surfaces(p) {
+                for (role, ink) in [
+                    ("ink", p.ink),
+                    ("ink_muted", p.ink_muted),
+                    ("ink_faint", p.ink_faint),
+                ] {
+                    let c = contrast(ink, bg);
+                    assert!(c >= 4.5, "{theme}: {role} on {surface} is {c:.2}:1");
+                }
             }
-            assert!(contrast(p.button_fg, p.button_bg) >= 4.5);
-            for stop in p.accent_gradient {
-                assert!(contrast(p.on_accent, stop) >= 4.5, "{stop:?}");
+        }
+    }
+
+    #[test]
+    fn coloured_text_reaches_4_5_to_1_on_panels_and_the_work_area() {
+        for (theme, p) in PALETTES {
+            for bg in [p.surface, p.surface_sunken, p.surface_raised] {
+                for (role, ink) in [
+                    ("accent", p.accent),
+                    ("brand_ink", p.brand_ink),
+                    ("success", p.success),
+                    ("warning", p.warning),
+                    ("danger", p.danger),
+                    ("info", p.info),
+                    ("syn_keyword", p.syn_keyword),
+                    ("syn_string", p.syn_string),
+                    ("syn_comment", p.syn_comment),
+                ] {
+                    let c = contrast(ink, bg);
+                    assert!(c >= 4.5, "{theme}: {role} is {c:.2}:1");
+                }
+            }
+            assert!(contrast(p.on_run, p.run) >= 4.5, "{theme}: on_run");
+            assert!(
+                contrast(p.on_run, p.run_hover) >= 4.5,
+                "{theme}: on_run hover"
+            );
+            assert!(
+                contrast(p.on_brand, p.brand_fill) >= 4.5,
+                "{theme}: on_brand"
+            );
+            assert!(contrast(p.on_accent, p.accent) >= 4.5, "{theme}: on_accent");
+        }
+    }
+
+    #[test]
+    fn control_borders_and_focus_reach_3_to_1() {
+        for (theme, p) in PALETTES {
+            for bg in [p.surface, p.surface_raised, p.surface_sunken] {
+                let c = contrast(p.border_strong, bg);
+                assert!(c >= 3.0, "{theme}: border_strong is {c:.2}:1");
+                let c = contrast(p.focus_ring, bg);
+                assert!(c >= 3.0, "{theme}: focus_ring is {c:.2}:1");
             }
         }
     }

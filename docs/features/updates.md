@@ -20,7 +20,7 @@ A newer release shows a card in the bottom-right corner: **GoGoSql X is availabl
 start again; **Help → Check for updates…** still shows it).
 
 **Download** fetches the package for your system in the background, with its progress on the card
-and in the Task Center, while you keep working:
+and in the Task center, while you keep working:
 
 | System | Package |
 | --- | --- |

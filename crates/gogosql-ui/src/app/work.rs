@@ -21,7 +21,7 @@ use crate::state::simple_notification;
 use crate::workspace::sessions_view;
 use crate::workspace::{WorkbenchCommand as W, wb};
 use egui_dock::DockState;
-use gogosql_abstractions::connection_options::{self as opts, PasswordSource};
+use gogosql_abstractions::connection_options as opts;
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, ConnectionDescriptor, NotificationSeverity,
 };
@@ -1344,8 +1344,15 @@ pub fn filter(app: &mut GoGoSqlApp, command: AppCommand) -> Option<AppCommand> {
             None
         }
         AppCommand::Connect(descriptor)
-            if PasswordSource::of(descriptor) == PasswordSource::Ask
-                && !app.state.is_open_or_opening(descriptor.id) =>
+            if !app.state.is_open_or_opening(descriptor.id)
+                && app
+                    .state
+                    .registry
+                    .find(&descriptor.provider_id)
+                    .and_then(|p| {
+                        gogosql_data::connection_setup::password_to_ask(p.as_ref(), descriptor)
+                    })
+                    .is_some() =>
         {
             app.state.connects_prompting.insert(descriptor.id);
             let now = app.now();

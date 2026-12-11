@@ -29,11 +29,7 @@ fn card(ui: &mut Ui, accent: Color32, icon: &str, title: &str, add: impl FnOnce(
                             ui.set_width(ui.available_width().min(820.0));
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(icon).size(22.0).color(accent));
-                                ui.label(
-                                    RichText::new(title)
-                                        .size(16.0)
-                                        .family(theme::semibold_family()),
-                                );
+                                ui.label(RichText::new(title).font(theme::font::title()));
                             });
                             ui.add_space(6.0);
                             add(ui);
@@ -46,13 +42,19 @@ fn statement_preview(ui: &mut Ui, statement: &StatementInfo) {
     let p = Palette::of(ui.ctx());
     let text: String = statement.text.chars().take(600).collect();
     egui::Frame::new()
-        .fill(p.surface_alt)
+        .fill(p.surface_raised)
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(
-                egui::Label::new(RichText::new(text).monospace().size(12.0).color(p.muted)).wrap(),
+                egui::Label::new(
+                    RichText::new(text)
+                        .monospace()
+                        .size(12.0)
+                        .color(p.ink_muted),
+                )
+                .wrap(),
             );
         });
 }
@@ -72,7 +74,7 @@ pub fn affected_rows(
     card(ui, p.success, icons::SUCCESS, &title, |ui| {
         ui.label(
             RichText::new(tf("Results_Elapsed", &[&format_elapsed(elapsed)]))
-                .color(p.muted)
+                .color(p.ink_muted)
                 .size(12.0),
         );
         ui.add_space(6.0);
@@ -90,13 +92,13 @@ pub fn schema_change(ui: &mut Ui, statement: &StatementInfo, elapsed: std::time:
         |ui| {
             ui.label(
                 RichText::new(tf("Results_Elapsed", &[&format_elapsed(elapsed)]))
-                    .color(p.muted)
+                    .color(p.ink_muted)
                     .size(12.0),
             );
             ui.label(
                 RichText::new(t("Results_SchemaChangedHint"))
                     .size(12.0)
-                    .color(p.muted),
+                    .color(p.ink_muted),
             );
             ui.add_space(6.0);
             statement_preview(ui, statement);
@@ -114,7 +116,7 @@ pub fn messages(
     card(ui, p.accent, icons::MESSAGES, t("Panel_Messages"), |ui| {
         ui.label(
             RichText::new(tf("Results_Elapsed", &[&format_elapsed(elapsed)]))
-                .color(p.muted)
+                .color(p.ink_muted)
                 .size(12.0),
         );
         ui.add_space(6.0);
@@ -162,7 +164,12 @@ pub fn text_result(
             .char_indices()
             .nth(200)
             .map_or(first.len(), |(i, _)| i)];
-        ui.label(RichText::new(first).monospace().size(12.0).color(p.muted));
+        ui.label(
+            RichText::new(first)
+                .monospace()
+                .size(12.0)
+                .color(p.ink_muted),
+        );
         if let Some((_, _, Some(rows))) = ready {
             ui.label(
                 RichText::new(tf("Results_TextTruncated", &[&rows]))
@@ -247,7 +254,7 @@ pub fn error(ui: &mut Ui, statement: &StatementInfo, error: &ErrorDetail) -> Opt
             .filter(|m| !m.is_empty())
             .filter(differs);
         ui.add(
-            egui::Label::new(RichText::new(&message).color(p.foreground))
+            egui::Label::new(RichText::new(&message).color(p.ink))
                 .wrap()
                 .selectable(true),
         );
@@ -258,7 +265,7 @@ pub fn error(ui: &mut Ui, statement: &StatementInfo, error: &ErrorDetail) -> Opt
                     RichText::new(technical)
                         .monospace()
                         .size(12.0)
-                        .color(p.muted),
+                        .color(p.ink_muted),
                 )
                 .wrap()
                 .selectable(true),
@@ -273,7 +280,11 @@ pub fn error(ui: &mut Ui, statement: &StatementInfo, error: &ErrorDetail) -> Opt
         .flatten()
         .collect();
         if !codes.is_empty() {
-            ui.label(RichText::new(codes.join(" · ")).size(11.5).color(p.muted));
+            ui.label(
+                RichText::new(codes.join(" · "))
+                    .size(11.5)
+                    .color(p.ink_muted),
+            );
         }
         for key in &error.remediation_keys {
             ui.label(

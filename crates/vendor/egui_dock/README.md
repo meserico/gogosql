@@ -33,6 +33,10 @@ starts only from a held pointer, and there is no public API to start one):
   `on_minimize`; the context menu's Close is unchanged.
 - The tab under `tab_move()` is drawn as dragged, following the pointer.
 
+`src/style.rs` and `src/widgets/dock_area/show/leaf.rs`
+- `TabStyle::active_top_line` (default `Stroke::NONE`): a line painted along the top edge of
+  every active tab, the design system's 2 px accent line.
+
 `src/widgets/dock_area/show/mod.rs`
 - While `tab_move()` is set the tab is the drag source every frame; a primary press drops it
   on the target under the pointer, Escape (or the tab vanishing) cancels.

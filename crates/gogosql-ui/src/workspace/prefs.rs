@@ -110,8 +110,15 @@ fn poll_font(ctx: &egui::Context) {
                 "user-mono".into(),
                 std::sync::Arc::new(egui::FontData::from_blob(bytes, 0)),
             );
-            if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                list.insert(0, "user-mono".into());
+            // The user's face replaces the bundled one for SQL, its keywords and comments too.
+            for family in [
+                egui::FontFamily::Monospace,
+                crate::theme::mono_semibold_family(),
+                crate::theme::mono_italic_family(),
+            ] {
+                if let Some(list) = fonts.families.get_mut(&family) {
+                    list.insert(0, "user-mono".into());
+                }
             }
         }
         Err(error) => {

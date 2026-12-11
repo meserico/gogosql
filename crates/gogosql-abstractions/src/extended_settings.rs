@@ -15,7 +15,7 @@ pub enum ThemeChoice {
 }
 
 impl ThemeChoice {
-    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+    pub const ALL: [Self; 3] = [Self::Dark, Self::Light, Self::System];
     pub fn key(self) -> &'static str {
         match self {
             Self::System => "Settings_ThemeSystem",
@@ -225,7 +225,7 @@ pub struct ExtendedSettings {
     pub reduce_motion: bool,
     /// Zoom of the whole interface (1.0 = 100 %).
     pub ui_scale: f32,
-    /// A TTF/OTF file used for SQL text instead of the bundled Cascadia Mono; empty for that one.
+    /// A TTF/OTF file used for SQL text instead of the bundled monospace font; empty for that one.
     pub editor_font_file: String,
     /// How the explorer panel arranges connections and objects.
     pub explorer_layout: ExplorerLayout,

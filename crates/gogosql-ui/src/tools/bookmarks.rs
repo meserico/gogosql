@@ -92,7 +92,7 @@ impl BookmarksTool {
             }
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new(t("Bookmarks_Loading")).color(p.muted));
+                ui.label(RichText::new(t("Bookmarks_Loading")).color(p.ink_muted));
             });
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
@@ -101,7 +101,7 @@ impl BookmarksTool {
         self.loading = None;
         let all = self.rows(state);
         if all.is_empty() {
-            ui.label(RichText::new(t("Bookmarks_Empty")).color(p.muted));
+            ui.label(RichText::new(t("Bookmarks_Empty")).color(p.ink_muted));
             return;
         }
         let mut remove = None;
@@ -122,7 +122,7 @@ impl BookmarksTool {
                             ui.label(
                                 RichText::new(row.connection.as_str())
                                     .size(11.0)
-                                    .color(p.muted),
+                                    .color(p.ink_muted),
                             );
                         }
                     });

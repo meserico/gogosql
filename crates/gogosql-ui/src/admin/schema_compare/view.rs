@@ -59,7 +59,7 @@ fn subheading(ui: &mut Ui, text: &str) {
     ui.label(
         RichText::new(text)
             .size(12.0)
-            .color(p.muted)
+            .color(p.ink_muted)
             .family(theme::semibold_family()),
     );
 }
@@ -101,7 +101,7 @@ fn field_row<R>(
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.set_min_width(label_width);
-                ui.label(RichText::new(label).color(p.muted));
+                ui.label(RichText::new(label).color(p.ink_muted));
             },
         );
         let width = ui.available_width();
@@ -462,7 +462,7 @@ impl SchemaCompare {
                         .color(if self.include_drops {
                             p.danger
                         } else {
-                            p.muted
+                            p.ink_muted
                         }),
                 )
                 .wrap(),
@@ -491,13 +491,13 @@ impl SchemaCompare {
             }
             ui.add_space(4.0);
             if self.loading.is_some() {
-                ui.label(RichText::new(t("Metadata_Loading")).color(p.muted));
+                ui.label(RichText::new(t("Metadata_Loading")).color(p.ink_muted));
                 ui.spinner();
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(150));
             } else if let Some(reason) = reason {
-                ui.label(RichText::new(t(reason)).color(p.muted));
-                ui.label(RichText::new(icons::INFO).color(p.muted));
+                ui.label(RichText::new(t(reason)).color(p.ink_muted));
+                ui.label(RichText::new(icons::INFO).color(p.ink_muted));
             }
         });
     }
@@ -555,7 +555,7 @@ impl SchemaCompare {
                     ui.set_width(ui.available_width());
                     ui.add_space(18.0);
                     ui.vertical_centered(|ui| {
-                        ui.label(RichText::new(text).color(p.muted));
+                        ui.label(RichText::new(text).color(p.ink_muted));
                     });
                     ui.add_space(18.0);
                 });
@@ -569,7 +569,7 @@ impl SchemaCompare {
         ui.horizontal(|ui| {
             widgets::section_header(ui, t("Compare_Results"));
             if let Some((summary, _)) = &self.counts {
-                ui.label(RichText::new(summary).size(12.0).color(p.muted));
+                ui.label(RichText::new(summary).size(12.0).color(p.ink_muted));
             }
             at_right(ui, ROW_HEIGHT, |ui| {
                 if ui
@@ -625,7 +625,7 @@ impl SchemaCompare {
                                         ui.set_min_width(kind_width);
                                         ui.label(
                                             RichText::new(kind_label(r.kind))
-                                                .color(p.muted)
+                                                .color(p.ink_muted)
                                                 .size(12.0),
                                         );
                                     },
@@ -638,7 +638,7 @@ impl SchemaCompare {
                                 }
                                 at_right(ui, row_height, |ui| {
                                     let color = match r.status {
-                                        Status::Identical => p.muted,
+                                        Status::Identical => p.ink_muted,
                                         Status::Different => p.warning,
                                         Status::OnlySource => p.success,
                                         Status::OnlyTarget | Status::Error => p.danger,
@@ -917,11 +917,7 @@ impl Overlay for SchemaCompare {
             id.and_then(|id| sessions.iter().find(|s| s.id() == id).cloned())
         };
 
-        ui.label(
-            RichText::new(t("Compare_Title"))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t("Compare_Title")).font(crate::theme::font::title()));
         widgets::hint(ui, t("Compare_Intro"));
         ui.add_space(GAP);
 

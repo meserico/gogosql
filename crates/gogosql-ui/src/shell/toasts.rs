@@ -2,7 +2,7 @@
 //! workspace, because the docked panel says nothing while it is closed or behind another tab,
 //! which is exactly when something happens. At most four are visible; errors stay 12 s,
 //! warnings 10 s, everything else 6 s, unless the notification says otherwise. Toasts slide in
-//! from the right and fade, and leave the same way ([`crate::motion`], `Gentle`); between those
+//! from the right and fade, and leave the same way ([`crate::motion`], `Standard`); between those
 //! the window is only woken when the next toast expires.
 
 use crate::commands::AppCommand;
@@ -175,7 +175,7 @@ pub fn show(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, state: &mut
             queue.dismiss_all(now);
         }
     }
-    let leave_seconds = crate::motion::duration(ctx, Speed::Gentle) as f64;
+    let leave_seconds = crate::motion::duration(ctx, Speed::Standard) as f64;
     queue.tick(now, leave_seconds);
     if queue.toasts.is_empty() {
         return;
@@ -204,10 +204,10 @@ fn draw(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, now: f64) -> bo
     // Newest first: the top-right corner is where the eye lands.
     for (slot, toast) in queue.toasts.iter().rev().take(AREA_POOL).enumerate() {
         let n = &toast.entry.notification;
-        let enter = crate::motion::since(ctx, now, toast.shown_at, Speed::Gentle);
+        let enter = crate::motion::since(ctx, now, toast.shown_at, Speed::Standard);
         let leave = toast
             .leaving_since
-            .map_or(0.0, |s| crate::motion::since(ctx, now, s, Speed::Gentle));
+            .map_or(0.0, |s| crate::motion::since(ctx, now, s, Speed::Standard));
         let opacity = enter * (1.0 - leave);
         let slide = SLIDE * (1.0 - enter) + SLIDE * leave;
 
@@ -236,12 +236,12 @@ fn draw(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, now: f64) -> bo
                     NotificationSeverity::Success => p.success,
                     NotificationSeverity::Warning => p.warning,
                     NotificationSeverity::Error => p.danger,
-                    NotificationSeverity::Information => p.accent,
+                    NotificationSeverity::Information => p.info,
                 };
                 let frame = egui::Frame::new()
-                    .fill(p.surface)
-                    .corner_radius(CornerRadius::same(theme::TOAST_RADIUS))
-                    .shadow(p.float_shadow())
+                    .fill(p.surface_raised)
+                    .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                    .shadow(p.popup_shadow())
                     .inner_margin(egui::Margin {
                         left: 16,
                         right: 30,
@@ -258,20 +258,15 @@ fn draw(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, now: f64) -> bo
                         NotificationSeverity::Information => icons::INFO,
                     };
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(icon).color(accent).size(15.0));
+                        ui.label(RichText::new(icon).color(accent).size(theme::ICON_SIZE));
                         ui.label(
                             RichText::new(title)
                                 .family(theme::semibold_family())
-                                .color(p.foreground),
+                                .color(p.ink),
                         );
                     });
                     if !message.is_empty() {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(message).color(p.foreground.gamma_multiply(0.8)),
-                            )
-                            .wrap(),
-                        );
+                        ui.add(egui::Label::new(RichText::new(message).color(p.ink_muted)).wrap());
                     }
                 });
                 let rect = inner.response.rect;
@@ -279,7 +274,7 @@ fn draw(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, now: f64) -> bo
                 crate::widgets::paint_accent_edge(
                     ui.painter(),
                     rect,
-                    theme::TOAST_RADIUS,
+                    theme::RADIUS_MD,
                     theme::TOAST_EDGE_WIDTH,
                     accent,
                     Stroke::new(1.0, p.border),
@@ -297,11 +292,7 @@ fn draw(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, now: f64) -> bo
                         crate::i18n::t("Common_Close"),
                     )
                 });
-                let color = if close.hovered() {
-                    p.foreground
-                } else {
-                    p.muted
-                };
+                let color = if close.hovered() { p.ink } else { p.ink_muted };
                 ui.painter().text(
                     close_rect.center(),
                     Align2::CENTER_CENTER,

@@ -8,8 +8,8 @@ confirm; transfers and comparisons run in the background with a live log.
 
 ## Export data
 
-- **Where:** Tools > Export Data…; context menu on a table or view > Export Data…; on a
-  multi-selection > Export Data….
+- **Where:** Tools > Export data…; context menu on a table or view > Export data…; on a
+  multi-selection > Export data….
 - **How:**
   - What to export: a whole table or view, several tables and views (filter, Select all /
     Select none), or the result of a query.
@@ -93,7 +93,7 @@ confirm; transfers and comparisons run in the background with a live log.
 ![Recent exports](../screenshots/19-export-history.png)
 
 - **Where:** last step of the export wizard > Save as repeatable task; the switch at the top of
-  the export wizard (Tools > Export Data…) > **Recent exports (N)**; the import wizard has the
+  the export wizard (Tools > Export data…) > **Recent exports (N)**; the import wizard has the
   same switch, **Recent imports (N)**. There are no separate history entries in the menus.
 - **How:** a saved export keeps its choices under a name (written in the background), to run
   again by hand or from a scheduled task. The button is enabled only when the export could
@@ -125,7 +125,7 @@ confirm; transfers and comparisons run in the background with a live log.
 
 ![Import wizard](../screenshots/12-import-wizard.png)
 
-- **Where:** Tools > Import Data…; context menu on a table > Import Data…; drag a file from the
+- **Where:** Tools > Import data…; context menu on a table > Import data…; drag a file from the
   desktop onto a table or schema in the explorer.
 - **How:**
   - Read from CSV, Excel, LibreOffice Calc, JSON, XML, Parquet or fixed-width text, with a
@@ -390,7 +390,7 @@ Copies tables from one connection to another, of the same engine or a different 
   - Selecting an object shows source and target DDL side by side, differences highlighted, and the
     statements that bring the target in line. The line diff is worked out in the background (a
     spinner shows meanwhile) and kept while the object stays selected; it stops when cancelled in
-    the Task Center, and a diff that fails or is cancelled says "The definitions could not be
+    the Task center, and a diff that fails or is cancelled says "The definitions could not be
     compared line by line: …". Only tables are said to differ in column order alone.
   - Tick the objects to include in the Migration script; Options > Migration script >
     "Drop what is only in the target" adds the drops; its note "Objects found only in the target
@@ -407,7 +407,7 @@ Copies tables from one connection to another, of the same engine or a different 
 - **Notes:** tables are compared across engines (types translated); other objects are compared by
   their CREATE scripts and only between connections of the same engine. A schema name is
   ignored only where it qualifies a name (`s.t`, `"s".t`, `[s].t`), never inside another
-  identifier. Save script… writes the file in the background; Cancel in the Task Center stops a
+  identifier. Save script… writes the file in the background; Cancel in the Task center stops a
   comparison between steps. The MCP `schema_compare` tool reports the unreadable objects with
   their error. A DDL file is read for
   CREATE TABLE and CREATE INDEX only; other statements are ignored and counted. A column clause
@@ -459,7 +459,7 @@ Collects objects from several connections and deploys them together.
     one rule.
   - Script before and Script after run around the deployment.
   - Export script writes one deployment script, reading the rows a batch at a time into a
-    temporary file (it can be cancelled in the Task Center); **Open in editor** opens it when it
+    temporary file (it can be cancelled in the Task center); **Open in editor** opens it when it
     fits the editor's 32 MB limit ("Too large for the editor: save it to a file." otherwise) and
     **Save script** copies it to a file of your choice.
   - Copy to connection deploys everything to a target. The target's safety rules apply as to

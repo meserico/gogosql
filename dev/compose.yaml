@@ -12,7 +12,7 @@ services:
       POSTGRES_USER: gogosql
       POSTGRES_PASSWORD: GoGoSql2026
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${GOGOSQL_DEV_POSTGRES_PORT:-5432}:5432"
     healthcheck:
       # Over TCP, so the temporary server the image runs its init scripts on does not count.
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U gogosql -d shop"]
@@ -32,7 +32,7 @@ services:
       MYSQL_PASSWORD: GoGoSql2026
       MYSQL_ROOT_PASSWORD: GoGoSql2026
     ports:
-      - "127.0.0.1:3306:3306"
+      - "127.0.0.1:${GOGOSQL_DEV_MYSQL_PORT:-3306}:3306"
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 2s
@@ -48,7 +48,7 @@ services:
       MARIADB_PASSWORD: GoGoSql2026
       MARIADB_ROOT_PASSWORD: GoGoSql2026
     ports:
-      - "127.0.0.1:3307:3306"
+      - "127.0.0.1:${GOGOSQL_DEV_MARIADB_PORT:-3307}:3306"
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
       interval: 2s
@@ -64,7 +64,7 @@ services:
       ACCEPT_EULA: "Y"
       MSSQL_SA_PASSWORD: GoGoSql2026
     ports:
-      - "127.0.0.1:1433:1433"
+      - "127.0.0.1:${GOGOSQL_DEV_SQLSERVER_PORT:-1433}:1433"
     healthcheck:
       test:
         - CMD-SHELL
@@ -84,7 +84,7 @@ services:
       APP_USER: gogosql
       APP_USER_PASSWORD: GoGoSql2026
     ports:
-      - "127.0.0.1:1521:1521"
+      - "127.0.0.1:${GOGOSQL_DEV_ORACLE_PORT:-1521}:1521"
     healthcheck:
       test: ["CMD", "healthcheck.sh"]
       interval: 5s

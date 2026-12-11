@@ -1,4 +1,4 @@
-//! The Object Explorer: one lazily
+//! The Object explorer: one lazily
 //! loaded catalogue tree per open session, a filter box that finds objects, and the context menus
 //! that start everything an object can do — queries, scripts, the data editor, properties, and the
 //! phase-2 designers.
@@ -12,7 +12,7 @@ use crate::state::AppState;
 use crate::tasks::Pending;
 use crate::theme::Palette;
 use crate::widgets::{self, IconButton};
-use egui::{CornerRadius, RichText, Sense, Ui, Vec2};
+use egui::{CornerRadius, Rect, RichText, Sense, Ui, Vec2};
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, MetadataNode, MetadataNodeKind, ScriptKind,
 };
@@ -106,7 +106,7 @@ enum FlatRow {
 type CaptionGalley = std::cell::RefCell<Option<(f32, Arc<egui::Galley>)>>;
 
 /// The height of every row of the tree (fixed, so only the rows in view are laid out).
-const ROW_HEIGHT: f32 = 24.0;
+const ROW_HEIGHT: f32 = crate::theme::TREE_ROW_HEIGHT;
 
 impl Tree {
     fn toggle(&mut self, id: &str) {
@@ -451,15 +451,21 @@ pub fn kind_icon(kind: MetadataNodeKind) -> &'static str {
     }
 }
 
-/// The colour of a node kind's glyph, the same in every layout.
-fn node_color(p: &Palette, kind: MetadataNodeKind) -> egui::Color32 {
-    match kind {
-        MetadataNodeKind::Table => p.accent,
-        MetadataNodeKind::View | MetadataNodeKind::MaterializedView => p.success,
-        MetadataNodeKind::Procedure | MetadataNodeKind::Function => p.warning,
-        MetadataNodeKind::Folder => p.muted,
-        _ => p.foreground.gamma_multiply(0.75),
-    }
+/// The colour of a node kind's glyph, the same in every layout: databases `info`, tables
+/// `accent`, views `brand_ink`, routines `syn_number`, keys and indexes `warning`, the rest
+/// (folders, schemas, columns…) `ink_muted`.
+pub fn node_color(p: &Palette, kind: MetadataNodeKind) -> egui::Color32 {
+    use crate::theme::ObjectTone as T;
+    p.object(match kind {
+        MetadataNodeKind::Database => T::Database,
+        MetadataNodeKind::Table => T::Table,
+        MetadataNodeKind::View | MetadataNodeKind::MaterializedView => T::View,
+        MetadataNodeKind::Procedure | MetadataNodeKind::Function | MetadataNodeKind::Trigger => {
+            T::Routine
+        }
+        MetadataNodeKind::Index | MetadataNodeKind::Constraint => T::Key,
+        _ => T::Neutral,
+    })
 }
 
 /// The localization key of a kind of catalogue object (hover cards, the details panel).
@@ -894,8 +900,12 @@ impl ExplorerTool {
         let p = Palette::of(ui.ctx());
         ui.add_space(24.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new(icons::DISCONNECT).size(28.0).color(p.muted));
-            ui.label(RichText::new(t("Connection_None")).color(p.muted));
+            ui.label(
+                RichText::new(icons::DISCONNECT)
+                    .size(28.0)
+                    .color(p.ink_muted),
+            );
+            ui.label(RichText::new(t("Connection_None")).color(p.ink_muted));
             ui.add_space(8.0);
             if ui
                 .add(
@@ -994,7 +1004,7 @@ impl ExplorerTool {
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
                 ui.spinner();
-                ui.label(RichText::new(t("Explorer_Finding")).color(p.muted));
+                ui.label(RichText::new(t("Explorer_Finding")).color(p.ink_muted));
             });
         }
         let mut close_found = false;
@@ -1011,7 +1021,7 @@ impl ExplorerTool {
                             Some(nodes) => tf("Explorer_FoundOnServer", &[&nodes.len()]),
                         };
                         ui.add(
-                            egui::Label::new(RichText::new(caption).size(12.0).color(p.muted))
+                            egui::Label::new(RichText::new(caption).size(12.0).color(p.ink_muted))
                                 .wrap(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1185,7 +1195,7 @@ impl ExplorerTool {
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
                         ui.spinner();
-                        ui.label(RichText::new(t("Metadata_Loading")).color(p.muted));
+                        ui.label(RichText::new(t("Metadata_Loading")).color(p.ink_muted));
                     });
                 }
                 true => {
@@ -1228,7 +1238,7 @@ impl ExplorerTool {
                     shown_total = shown;
                     if shown == 0 && !filter.is_empty() {
                         ui.add_space(12.0);
-                        ui.label(RichText::new(t("Explorer_NoMatches")).color(p.muted));
+                        ui.label(RichText::new(t("Explorer_NoMatches")).color(p.ink_muted));
                     }
                 }
             }
@@ -1669,7 +1679,7 @@ fn draw_rows(
                     ui.set_height(ROW_HEIGHT);
                     ui.horizontal_centered(|ui| {
                         ui.add_space(32.0 + *depth as f32 * 16.0);
-                        ui.label(RichText::new(text).size(12.0).color(p.muted));
+                        ui.label(RichText::new(text).size(12.0).color(p.ink_muted));
                     });
                 });
             }
@@ -1774,13 +1784,22 @@ fn row_ui(
     );
     crate::widgets::tree_item(&response, caption);
     {
+        // No zebra and no borders between rows: hover `surface_hover`, selection
+        // `surface_active`, plus a 2 px accent bar on the left while the tree has the focus.
         let fill = crate::widgets::row_fill(ui, &response, selected);
-        ui.painter().rect_filled(
-            rect.shrink2(Vec2::new(4.0, 1.0)),
-            CornerRadius::same(6),
-            fill,
-        );
-        let mut x = rect.left() + 8.0 + depth as f32 * 16.0;
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(crate::theme::RADIUS_SM), fill);
+        if selected && response.has_focus() {
+            ui.painter().rect_filled(
+                Rect::from_min_size(
+                    rect.min,
+                    Vec2::new(crate::theme::STROKE_FOCUS, rect.height()),
+                ),
+                CornerRadius::ZERO,
+                p.accent,
+            );
+        }
+        let mut x = rect.left() + crate::theme::SPACE_1 + depth as f32 * crate::theme::SPACE_3;
         let y = rect.center().y;
         if node.has_children {
             let caret = if expanded {
@@ -1793,19 +1812,19 @@ fn row_ui(
                 egui::Align2::CENTER_CENTER,
                 caret,
                 egui::FontId::proportional(11.0),
-                p.muted,
+                p.ink_faint,
             );
         }
-        x += 16.0;
+        x += crate::theme::SPACE_4;
         let icon_color = node_color(p, node.kind);
         ui.painter().text(
             egui::pos2(x + 7.0, y),
             egui::Align2::CENTER_CENTER,
             kind_icon(node.kind),
-            egui::FontId::proportional(14.0),
+            egui::FontId::proportional(crate::theme::ICON_SIZE),
             icon_color,
         );
-        x += 20.0;
+        x += crate::theme::ICON_SIZE + crate::theme::SPACE_2;
         let ppp = ui.ctx().pixels_per_point();
         let galley = {
             let mut slot = galley.borrow_mut();
@@ -1816,7 +1835,7 @@ fn row_ui(
                     // needs no new layout.
                     let g = ui.painter().layout_no_wrap(
                         caption.to_string(),
-                        egui::FontId::proportional(13.0),
+                        crate::theme::font::body(),
                         egui::Color32::PLACEHOLDER,
                     );
                     *slot = Some((ppp, g.clone()));
@@ -1825,11 +1844,8 @@ fn row_ui(
             }
         };
         let w = galley.size().x;
-        ui.painter().galley(
-            egui::pos2(x, y - galley.size().y / 2.0),
-            galley,
-            p.foreground,
-        );
+        ui.painter()
+            .galley(egui::pos2(x, y - galley.size().y / 2.0), galley, p.ink);
         let mut right = rect.right() - 14.0;
         if view.favorites.contains(&node.id) {
             ui.painter().text(
@@ -1849,8 +1865,8 @@ fn row_ui(
                             egui::pos2(right, y),
                             egui::Align2::RIGHT_CENTER,
                             text,
-                            egui::FontId::proportional(11.0),
-                            p.muted,
+                            crate::theme::font::code_small(),
+                            p.ink_faint,
                         );
                         right = drawn.left() - crate::widgets::ANNOTATION_GAP;
                     }
@@ -1870,12 +1886,15 @@ fn row_ui(
                 let galley = crate::widgets::elided(
                     ui.painter(),
                     annotation,
-                    egui::FontId::proportional(11.5),
-                    p.muted,
+                    crate::theme::font::code_small(),
+                    p.ink_faint,
                     right - left,
                 );
-                ui.painter()
-                    .galley(egui::pos2(left, y - galley.size().y / 2.0), galley, p.muted);
+                ui.painter().galley(
+                    egui::pos2(left, y - galley.size().y / 2.0),
+                    galley,
+                    p.ink_faint,
+                );
             }
         }
         if tree.loading.contains_key(&node.id) {
@@ -1884,7 +1903,7 @@ fn row_ui(
                 egui::Align2::CENTER_CENTER,
                 icons::TASKS,
                 egui::FontId::proportional(12.0),
-                p.muted,
+                p.ink_muted,
             );
         }
     }

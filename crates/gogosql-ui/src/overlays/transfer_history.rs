@@ -587,7 +587,7 @@ impl<E: TransferRecord> HistoryPanel<E> {
         if self.loading.is_some() {
             widgets::placeholder(ui, t("Metadata_Loading"));
         } else if self.rows.is_empty() {
-            ui.label(RichText::new(t(E::LABELS.empty)).color(p.muted));
+            ui.label(RichText::new(t(E::LABELS.empty)).color(p.ink_muted));
         }
         egui::ScrollArea::vertical()
             .id_salt("transfer_history")
@@ -603,12 +603,12 @@ impl<E: TransferRecord> HistoryPanel<E> {
                                 ui.label(
                                     RichText::new(&row.title).family(theme::semibold_family()),
                                 );
-                                ui.label(RichText::new(&row.details).size(12.0).color(p.muted));
+                                ui.label(RichText::new(&row.details).size(12.0).color(p.ink_muted));
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&row.path)
                                             .size(11.0)
-                                            .color(p.muted)
+                                            .color(p.ink_muted)
                                             .monospace(),
                                     )
                                     .truncate(),

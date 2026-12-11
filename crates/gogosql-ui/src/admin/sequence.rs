@@ -277,11 +277,7 @@ impl Overlay for SequenceEditor {
         } else {
             t("Admin_NewSequence").to_string()
         };
-        ui.label(
-            RichText::new(&title)
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(&title).font(theme::font::title()));
         ui.add_space(8.0);
         if let Some(existing) = &self.existing {
             if let Some(error) = &existing.error {
@@ -326,7 +322,7 @@ impl Overlay for SequenceEditor {
                                 .map(|v| v.to_string())
                                 .unwrap_or_else(|| t("Sequence_NotUsedYet").to_string()),
                         )
-                        .color(p.muted),
+                        .color(p.ink_muted),
                     );
                     ui.end_row();
                 } else {
@@ -363,7 +359,7 @@ impl Overlay for SequenceEditor {
         ui.label(
             RichText::new(t("Sequence_Statement"))
                 .size(12.0)
-                .color(p.muted),
+                .color(p.ink_muted),
         );
         let mut shown: &str = sql.unwrap_or("");
         if sql.is_none() {
@@ -375,7 +371,7 @@ impl Overlay for SequenceEditor {
                     _ => t("Admin_NotSupported"),
                 })
                 .size(12.0)
-                .color(p.muted),
+                .color(p.ink_muted),
             );
         } else {
             crate::widgets::name_field(

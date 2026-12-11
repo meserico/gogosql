@@ -91,6 +91,7 @@ change can affect. Details (areas, optional servers, cross-engine copies, ODBC, 
 
 ```bash
 python scripts/dev-databases.py up     # PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, seeded
+python scripts/dev-databases.py up postgres sqlserver   # only some of them, to save memory
 python scripts/dev-databases.py info   # connection parameters
 python scripts/dev-databases.py down   # stop and remove them
 ```

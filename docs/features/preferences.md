@@ -17,15 +17,26 @@ be used entirely from the keyboard and with a screen reader.
   the dialog is open (a remembered answer, the privacy toggle) is kept.
 
 ## Theme and appearance
+The whole interface follows one design system: dark is the default theme and light its faithful
+translation; IBM Plex Sans for the interface and a monospace font for SQL and data (both bundled, OFL);
+surfaces step down from the window to the work area (editor and result grid are the calmest);
+**Run** is the only filled colour of a view (orange, dark text); a dialog's confirm is violet;
+links, focus and the active tab's line are cyan; states (connected, warning, error, information)
+are always said with a word or an icon on a soft tint; a connection's own colour shows only as a
+3 px band on its document tabs, connection rows and the status bar, never as a fill. Text reaches
+a 4.5:1 contrast on every surface in both themes, control borders and the focus ring 3:1.
+
 
 - **Where:** Preferences > Appearance.
 - **How:**
-  - **Theme**: Follow the system, Light, Dark. Follow the system is the default; when the
-    system states no preference (a plain X11 session, for one) it shows the light theme.
+  - **Theme**: Dark, Light, Follow the system. Follow the system is the default; when the
+    system states no preference (a plain X11 session, for one) it shows the dark theme, the
+    design's default.
   - **High contrast** strengthens text and borders in either theme.
   - **Reduce motion** (off by default) makes every interface animation instant: dialogs
-    fading and rising into place (180 ms), toasts sliding in and out (180 ms), accordion
-    sections unfolding and the main area fading in when you switch work session (150 ms),
+    fading and rising into place, toasts sliding in and out, accordion sections unfolding and
+    the main area fading in when you switch work session (120 ms each, the longest any
+    interface transition takes),
     hover and selection fills of buttons, list, sidebar and explorer rows and session cards
     (100 ms). Progress bars keep moving. Animations run only while something changes: an idle
     window draws nothing.
@@ -33,7 +44,7 @@ be used entirely from the keyboard and with a screen reader.
   - **Editor font file**: a `.ttf`/`.otf` font for the SQL editor (read in the background, at
     most 64 MiB, and checked with the renderer's own font parsers; the editor uses it as soon as
     it is read). A file that is not a TrueType or OpenType font (a text file, a web font, a
-    truncated download) is not installed: the editor keeps its own font and the field shows
+    truncated download) is not installed: the editor keeps its own bundled monospace font and the field shows
     "The editor font … is not used: …" with code GGS-PREF-0001, at start-up too.
   - **Explorer layout**: Default, Unified, Grouped, Selector, Columns, Tabs (also in the View
     menu).

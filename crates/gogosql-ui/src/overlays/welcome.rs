@@ -62,8 +62,8 @@ impl Welcome {
             paint_preview(ui.painter(), rect, self.selected, p);
         }
         ui.add_space(8.0);
-        ui.label(RichText::new(name).family(theme::bold_family()));
-        ui.label(RichText::new(t(help_key(self.selected))).color(p.muted));
+        ui.label(RichText::new(name).family(theme::semibold_family()));
+        ui.label(RichText::new(t(help_key(self.selected))).color(p.ink_muted));
     }
 }
 
@@ -96,12 +96,8 @@ impl Overlay for Welcome {
             apply = enter;
         }
 
-        ui.label(
-            RichText::new(t("Welcome_Title"))
-                .size(22.0)
-                .family(theme::bold_family()),
-        );
-        ui.label(RichText::new(t("Welcome_Intro")).color(p.muted));
+        ui.label(RichText::new(t("Welcome_Title")).font(theme::font::display()));
+        ui.label(RichText::new(t("Welcome_Intro")).color(p.ink_muted));
         ui.add_space(12.0);
         if ui.available_width() >= SIDE_BY_SIDE {
             ui.horizontal_top(|ui| {
@@ -179,7 +175,7 @@ const CATALOGUE: [Row; 5] = [
 pub fn paint_preview(painter: &Painter, rect: Rect, layout: ExplorerLayout, p: &Palette) {
     let painter = painter.with_clip_rect(rect);
     let r = CornerRadius::same(6);
-    painter.rect_filled(rect, r, p.workbench);
+    painter.rect_filled(rect, r, p.surface_sunken);
     let u = (rect.height() / 180.0).clamp(0.4, 2.5);
     let title_h = 10.0 * u;
     let title = Rect::from_min_size(rect.min, egui::vec2(rect.width(), title_h));
@@ -191,7 +187,7 @@ pub fn paint_preview(painter: &Painter, rect: Rect, layout: ExplorerLayout, p: &
             sw: 0,
             se: 0,
         },
-        p.title_bar[0],
+        p.bg,
     );
     let body =
         Rect::from_min_max(egui::pos2(rect.left(), title.bottom()), rect.max).shrink(4.0 * u);
@@ -213,7 +209,7 @@ pub fn paint_preview(painter: &Painter, rect: Rect, layout: ExplorerLayout, p: &
     for i in 0..3 {
         let x = inner.left() + i as f32 * 7.0 * u;
         let b = Rect::from_min_size(egui::pos2(x, inner.top()), egui::vec2(5.0 * u, 5.0 * u));
-        painter.rect_filled(b, CornerRadius::same(1), p.muted);
+        painter.rect_filled(b, CornerRadius::same(1), p.ink_muted);
     }
     let c = Rect::from_min_max(egui::pos2(inner.left(), inner.top() + 8.0 * u), inner.max);
     match layout {
@@ -266,7 +262,7 @@ pub fn paint_preview(painter: &Painter, rect: Rect, layout: ExplorerLayout, p: &
             painter.rect(
                 combo,
                 CornerRadius::same(2),
-                p.button_bg,
+                p.surface_raised,
                 Stroke::new(1.0, p.border_strong),
                 egui::StrokeKind::Inside,
             );
@@ -282,7 +278,7 @@ pub fn paint_preview(painter: &Painter, rect: Rect, layout: ExplorerLayout, p: &
                 combo.center().y,
                 combo.width() * 0.45,
                 u,
-                p.foreground,
+                p.ink,
             );
             chevron(
                 &painter,
@@ -338,7 +334,7 @@ pub fn paint_preview(painter: &Painter, rect: Rect, layout: ExplorerLayout, p: &
             painter.rect(
                 details,
                 CornerRadius::same(2),
-                p.card,
+                p.surface_raised,
                 Stroke::new(1.0, p.border),
                 egui::StrokeKind::Inside,
             );
@@ -350,7 +346,7 @@ pub fn paint_preview(painter: &Painter, rect: Rect, layout: ExplorerLayout, p: &
                     y,
                     details.width() * 0.25,
                     u,
-                    p.muted,
+                    p.ink_muted,
                 );
                 caption(
                     &painter,
@@ -358,7 +354,7 @@ pub fn paint_preview(painter: &Painter, rect: Rect, layout: ExplorerLayout, p: &
                     y,
                     details.width() * 0.3,
                     u,
-                    p.foreground,
+                    p.ink,
                 );
                 y += 7.0 * u;
             }
@@ -378,7 +374,7 @@ pub fn paint_preview(painter: &Painter, rect: Rect, layout: ExplorerLayout, p: &
                         sw: 0,
                         se: 0,
                     },
-                    if active { p.card } else { p.chrome },
+                    if active { p.surface_raised } else { p.bg },
                 );
                 if active {
                     painter.line_segment(
@@ -392,7 +388,7 @@ pub fn paint_preview(painter: &Painter, rect: Rect, layout: ExplorerLayout, p: &
                     tab.center().y,
                     tab_w * 0.6,
                     u,
-                    if active { p.foreground } else { p.muted },
+                    if active { p.ink } else { p.ink_muted },
                 );
             }
             tree(
@@ -435,7 +431,7 @@ fn dot(painter: &Painter, at: egui::Pos2, u: f32, p: &Palette) {
 /// A caret: pointing down when `open`, right otherwise.
 fn chevron(painter: &Painter, at: egui::Pos2, u: f32, open: bool, p: &Palette) {
     let s = 2.0 * u;
-    let stroke = Stroke::new(1.0, p.muted);
+    let stroke = Stroke::new(1.0, p.ink_muted);
     let (a, b, c) = if open {
         (
             at + egui::vec2(-s, -s / 2.0),
@@ -457,7 +453,7 @@ fn chevron(painter: &Painter, at: egui::Pos2, u: f32, open: bool, p: &Palette) {
 fn header(painter: &Painter, area: Rect, u: f32, p: &Palette, open: bool) -> f32 {
     let h = 9.0 * u;
     let bar = Rect::from_min_size(area.min, egui::vec2(area.width(), h));
-    painter.rect_filled(bar, CornerRadius::same(2), p.chrome);
+    painter.rect_filled(bar, CornerRadius::same(2), p.bg);
     chevron(
         painter,
         bar.left_center() + egui::vec2(4.0 * u, 0.0),
@@ -471,7 +467,7 @@ fn header(painter: &Painter, area: Rect, u: f32, p: &Palette, open: bool) -> f32
         bar.center().y,
         bar.width() * 0.45,
         u,
-        p.foreground,
+        p.ink,
     );
     bar.bottom() + 2.0 * u
 }
@@ -504,7 +500,7 @@ fn tree(
                 let color = match glyph {
                     Glyph::Folder => p.warning,
                     Glyph::Group => p.accent,
-                    _ => p.muted,
+                    _ => p.ink_muted,
                 };
                 painter.rect_filled(
                     Rect::from_center_size(center, egui::vec2(4.0 * u, 4.0 * u)),
@@ -520,7 +516,7 @@ fn tree(
             row.center().y,
             (row.right() - start) * len,
             u,
-            p.foreground,
+            p.ink,
         );
         y += row_h;
     }
@@ -543,9 +539,9 @@ fn code(painter: &Painter, area: Rect, u: f32, p: &Palette) {
             break;
         }
         let color = match kind {
-            0 => p.syntax_keyword,
-            1 => p.syntax_identifier,
-            _ => p.syntax_string,
+            0 => p.syn_keyword,
+            1 => p.syn_identifier,
+            _ => p.syn_string,
         };
         caption(
             painter,

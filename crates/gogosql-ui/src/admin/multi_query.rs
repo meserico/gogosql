@@ -248,11 +248,7 @@ impl Overlay for MultiQuery {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(200));
         }
-        ui.label(
-            RichText::new(t("Admin_MultiQuery"))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t("Admin_MultiQuery")).font(theme::font::title()));
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             for s in sessions.iter() {
@@ -274,7 +270,7 @@ impl Overlay for MultiQuery {
                 ui.spinner();
                 ui.label(
                     RichText::new(tf("Admin_MultiConnecting", &[&self.waiting.len()]))
-                        .color(p.muted),
+                        .color(p.ink_muted),
                 );
             });
         }
@@ -296,7 +292,7 @@ impl Overlay for MultiQuery {
             if ui
                 .add(
                     AccentButton::new(tf("Admin_MultiRun", &[&chosen.len()]))
-                        .icon(icons::PLAY)
+                        .run()
                         .enabled(!chosen.is_empty() && self.running.is_none()),
                 )
                 .clicked()

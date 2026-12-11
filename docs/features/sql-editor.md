@@ -11,21 +11,24 @@ helps while typing with completion, hover cards, templates, folding and multiple
 Run the statement under the caret, the selection, or the whole script. Each statement's outcome
 appears in the results area as soon as it finishes, so a long script fills in tab by tab.
 
-- **Where:** Query menu, editor header buttons.
+- **Where:** Query menu, editor header buttons: **Execute (F5)** is the one filled (orange)
+  button of the toolbar, with a filled play glyph; **Explain query** beside it is outlined in
+  violet. The editor colours keywords (semi-bold), functions, types, strings, numbers,
+  parameters (`:id`, `@name`, `$1`, `?`) and comments (italic).
 - **How:**
 
   | Command | Shortcut | Runs |
   |---|---|---|
   | Execute | F5 | the selection, or the whole script when nothing is selected |
-  | Execute Selection | Ctrl+F5 | only the selected text |
-  | Execute Current Statement | Ctrl+Enter | the statement under the caret |
-  | Execute Whole Script | Ctrl+Shift+Enter | every statement in the editor |
-  | Cancel Execution | Shift+F5 | stops the run |
+  | Execute selection | Ctrl+F5 | only the selected text |
+  | Execute current statement | Ctrl+Enter | the statement under the caret |
+  | Execute whole script | Ctrl+Shift+Enter | every statement in the editor |
+  | Cancel execution | Shift+F5 | stops the run |
 
 - The statement that Ctrl+Enter would run is underlined in the editor as the caret moves.
 - The connection list in the editor header ignores a new choice while a run or an EXPLAIN is
   still working, so its outcome always belongs to the connection it ran on.
-- **Notes:** a cancelled run keeps the results already received. Cancel Execution and the
+- **Notes:** a cancelled run keeps the results already received. Cancel execution and the
   command timeout stop the command on every engine and show it as cancelled, never as an error;
   a timeout reports "The command did not finish within N seconds and was cancelled.". The
   interrupt is sent from a background thread, so the window never waits for a server that does
@@ -257,8 +260,8 @@ Change the current database or schema of the editor's connection without leaving
 |---|---|
 | Find / Replace (match case, replace all) | Ctrl+F / Ctrl+H, Edit menu |
 | Go to Line | Ctrl+G |
-| Toggle Comment | Ctrl+/ |
-| Make Uppercase / Make Lowercase | Ctrl+Shift+U / Ctrl+Shift+L |
+| Toggle comment | Ctrl+/ |
+| Make uppercase / Make lowercase | Ctrl+Shift+U / Ctrl+Shift+L |
 | Format SQL | Ctrl+Shift+F |
 | Duplicate line | Ctrl+Shift+D |
 | Insert UUID | Query menu |
@@ -313,14 +316,14 @@ Format SQL lays a statement out one clause per line; its style is configurable.
 
 ## Drag from the object explorer
 
-Drag an object from the Object Explorer into the editor: its name is
+Drag an object from the Object explorer into the editor: its name is
 inserted where it is dropped.
 
 ## Query history
 
 Every statement that ran is recorded and searchable.
 
-- **Where:** View > Query History.
+- **Where:** View > Query history.
 - **How:** search by statement, connection or error; open an entry in a new editor; "Remove from
   history"; "Clear history" (asks first). Hovering an entry shows its statement, or its error
   (with connection names masked in privacy mode), cut to 1200 characters.
@@ -402,8 +405,8 @@ Per-run measures to compare one version of a query with the previous one.
   - **Write SQL**, **Explain query** and **Explain error** send the request (with the editor's
     text as context when there is one) to the chosen assistant.
   - The table list is read, the API key is taken from the system keychain and the request is
-    sent in one background task, "Asking the assistant" in the Task Center: the window never
-    waits, and **Cancel** (in the panel or the Task Center) drops the question. When the
+    sent in one background task, "Asking the assistant" in the Task center: the window never
+    waits, and **Cancel** (in the panel or the Task center) drops the question. When the
     schema cannot be read, the question is sent without it and the answer is headed by
     "Asked without the schema: it could not be read (…)."
   - Failures carry a code and a translated message: no API key (`GGS-AI-0001`), assistant not

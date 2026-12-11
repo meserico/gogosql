@@ -69,11 +69,7 @@ impl<T: Send + 'static> Overlay for LoadThen<T> {
                 .owner(self.session_id.to_string());
             self.pending = Some(state.spawn(descriptor, move |_, cancel| work(cancel)));
         }
-        ui.label(
-            RichText::new(&self.title)
-                .size(16.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(&self.title).font(theme::font::title()));
         ui.add_space(8.0);
         match take_finished(&mut self.pending) {
             Some(Ok(value)) => {

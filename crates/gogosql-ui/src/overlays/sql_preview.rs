@@ -36,16 +36,12 @@ impl Overlay for SqlPreview {
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
-        ui.label(
-            RichText::new(&self.title)
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(&self.title).font(theme::font::title()));
         ui.add_space(8.0);
         // A &str buffer is read-only to egui: selectable and copyable, never edited, never cloned.
         let mut shown: &str = &self.sql;
         egui::Frame::new()
-            .fill(p.surface_alt)
+            .fill(p.surface_raised)
             .stroke(egui::Stroke::new(1.0, p.border))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(8))

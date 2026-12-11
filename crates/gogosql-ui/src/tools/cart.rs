@@ -813,7 +813,7 @@ impl CartTool {
         });
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            ui.label(RichText::new(t("Transfer_Target")).color(p.muted));
+            ui.label(RichText::new(t("Transfer_Target")).color(p.ink_muted));
             let selected = sessions
                 .iter()
                 .find(|s| Some(s.id()) == self.target)
@@ -868,7 +868,7 @@ impl CartTool {
                     .show(ui, |ui| {
                         let cart = &mut slot.cart;
                         if cart.items.is_empty() {
-                            ui.label(RichText::new(t("Cart_Empty")).color(p.muted));
+                            ui.label(RichText::new(t("Cart_Empty")).color(p.ink_muted));
                         }
                         let mut removed = None;
                         for (index, item) in cart.items.iter_mut().enumerate() {
@@ -881,7 +881,7 @@ impl CartTool {
                                         &item.connection_id,
                                     ))
                                     .size(11.5)
-                                    .color(p.muted),
+                                    .color(p.ink_muted),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -889,7 +889,7 @@ impl CartTool {
                                         if ui
                                             .add(
                                                 IconButton::new(icons::CLOSE, t("Query_RemoveRow"))
-                                                    .color(p.muted),
+                                                    .color(p.ink_muted),
                                             )
                                             .clicked()
                                         {
@@ -936,7 +936,7 @@ impl CartTool {
                             (t("Cart_PreScript"), &mut cart.pre_script),
                             (t("Cart_PostScript"), &mut cart.post_script),
                         ] {
-                            ui.label(RichText::new(label).color(p.muted));
+                            ui.label(RichText::new(label).color(p.ink_muted));
                             changed |= crate::widgets::name_field(
                                 ui.add(
                                     egui::TextEdit::multiline(text)
@@ -1011,7 +1011,7 @@ impl CartTool {
             let color = if line.starts_with('×') {
                 p.danger
             } else {
-                p.foreground
+                p.ink
             };
             ui.label(RichText::new(line).monospace().size(11.5).color(color));
         }

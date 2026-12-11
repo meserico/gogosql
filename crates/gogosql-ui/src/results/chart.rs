@@ -139,7 +139,7 @@ struct SceneKey {
 pub const GUESS_ROWS: usize = 20;
 
 impl ChartState {
-    /// Writes the current scene as SVG through the file facade (a Task Center task).
+    /// Writes the current scene as SVG through the file facade (a Task center task).
     fn write_svg(&mut self, app: &AppState, path: std::path::PathBuf, surface: Color32) {
         if let Some((_, scene)) = &self.scene {
             let svg = to_svg(scene, surface);
@@ -1101,7 +1101,7 @@ fn show(
             ));
         }
         if let Some(message) = &state.message {
-            ui.label(RichText::new(message).size(12.0).color(p.muted));
+            ui.label(RichText::new(message).size(12.0).color(p.ink_muted));
         }
     });
 
@@ -1112,7 +1112,7 @@ fn show(
     painter.rect_filled(rect, 0.0, p.surface);
     // Laid out over the projected rows: the axes point into `needed`, and so do the columns.
     let axes = state.narrow_axes(&data.needed);
-    let colors = [p.foreground, p.muted, p.border];
+    let colors = [p.ink, p.ink_muted, p.border];
     state.scene_for(&axes, &data.charted, rows, rect.size(), colors);
     let ppp = ui.ctx().pixels_per_point();
     if state
@@ -1466,7 +1466,7 @@ mod tests {
         );
         assert!(
             !app.tasks.completed().is_empty(),
-            "it ran as a Task Center task"
+            "it ran as a Task center task"
         );
     }
 }

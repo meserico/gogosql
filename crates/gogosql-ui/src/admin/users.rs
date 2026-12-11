@@ -272,7 +272,7 @@ impl UsersAndRoles {
         }
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(t("Admin_User_ColumnGrants")).color(p.muted));
+            ui.label(RichText::new(t("Admin_User_ColumnGrants")).color(p.ink_muted));
             if self.grants_loading.is_none()
                 && ui.button(t("Admin_User_ColumnGrantsRefresh")).clicked()
             {
@@ -282,7 +282,7 @@ impl UsersAndRoles {
         if self.grants_loading.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new(t("Admin_User_ColumnGrantsLoading")).color(p.muted));
+                ui.label(RichText::new(t("Admin_User_ColumnGrantsLoading")).color(p.ink_muted));
             });
             return;
         }
@@ -292,7 +292,7 @@ impl UsersAndRoles {
                 return;
             }
             Ok(g) if g.is_empty() => {
-                ui.label(RichText::new(t("Admin_User_ColumnGrantsNone")).color(p.muted));
+                ui.label(RichText::new(t("Admin_User_ColumnGrantsNone")).color(p.ink_muted));
                 return;
             }
             Ok(g) => g,
@@ -468,15 +468,16 @@ impl UsersAndRoles {
         }
         let (text, color) = match &self.source_roles {
             Some((of, Ok(roles))) if of == source && roles.is_empty() => {
-                (t("Admin_User_CopyNoRoles").to_string(), p.muted)
+                (t("Admin_User_CopyNoRoles").to_string(), p.ink_muted)
             }
-            Some((of, Ok(roles))) if of == source => {
-                (tf("Admin_User_CopyRoles", &[&roles.join(", ")]), p.muted)
-            }
+            Some((of, Ok(roles))) if of == source => (
+                tf("Admin_User_CopyRoles", &[&roles.join(", ")]),
+                p.ink_muted,
+            ),
             Some((of, Err(e))) if of == source => {
                 (tf("Admin_User_CopyRolesFailed", &[e]), p.danger)
             }
-            _ => (t("Admin_User_CopyRolesLoading").to_string(), p.muted),
+            _ => (t("Admin_User_CopyRolesLoading").to_string(), p.ink_muted),
         };
         ui.label(RichText::new(text).size(12.0).color(color));
     }
@@ -686,11 +687,7 @@ impl Overlay for UsersAndRoles {
         if self.grants_loading.is_none() {
             self.prefill();
         }
-        ui.label(
-            RichText::new(t("Admin_UsersRoles"))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t("Admin_UsersRoles")).font(theme::font::title()));
         // The accounts or the table's columns could not be read: typing them still works.
         if let Some(failure) = &self.read_failure {
             ui.label(RichText::new(failure).size(12.0).color(p.danger));
@@ -793,7 +790,7 @@ impl Overlay for UsersAndRoles {
             });
         if matches!(self.action, Action::Grant | Action::Revoke) {
             ui.add_space(6.0);
-            ui.label(RichText::new(t("Admin_User_Privileges")).color(p.muted));
+            ui.label(RichText::new(t("Admin_User_Privileges")).color(p.ink_muted));
             egui::ScrollArea::vertical()
                 .max_height(160.0)
                 .show(ui, |ui| {
@@ -815,9 +812,9 @@ impl Overlay for UsersAndRoles {
             }
             let column_privileges = self.session.provider().admin().column_privileges();
             ui.add_space(6.0);
-            ui.label(RichText::new(t("Admin_User_Columns")).color(p.muted));
+            ui.label(RichText::new(t("Admin_User_Columns")).color(p.ink_muted));
             if column_privileges.is_empty() {
-                ui.label(RichText::new(t("Admin_User_NoColumnPrivileges")).color(p.muted));
+                ui.label(RichText::new(t("Admin_User_NoColumnPrivileges")).color(p.ink_muted));
             } else if self.table_columns.is_empty() {
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.columns_text)

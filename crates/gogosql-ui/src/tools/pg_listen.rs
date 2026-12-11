@@ -93,7 +93,7 @@ impl PgListenTool {
         if let Some((_, old)) = self.connecting.take() {
             old.cancel();
         }
-        // On the task service: shown in the Task Center, cancellable there.
+        // On the task service: shown in the Task center, cancellable there.
         let session = s.clone();
         let ctx = ctx.clone();
         let task = BackgroundTaskDescriptor::new("PgListen_Opening")
@@ -181,7 +181,7 @@ impl PgListenTool {
             }
         });
         if sessions.is_empty() {
-            ui.label(RichText::new(t("PgListen_NoSessions")).color(p.muted));
+            ui.label(RichText::new(t("PgListen_NoSessions")).color(p.ink_muted));
         }
         if let Some(error) = &self.error {
             ui.label(RichText::new(error).color(p.danger));
@@ -245,9 +245,9 @@ impl PgListenTool {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(t("PgListen_Listening")).color(p.muted));
+            ui.label(RichText::new(t("PgListen_Listening")).color(p.ink_muted));
             if channels.is_empty() {
-                ui.label(RichText::new("—").color(p.muted));
+                ui.label(RichText::new("—").color(p.ink_muted));
             }
             for c in &channels {
                 if ui
@@ -272,7 +272,7 @@ impl PgListenTool {
             self.refresh_notes(listener);
             let shown = &self.shown;
             ui.label(
-                RichText::new(tf("PgListen_Count", &[&shown.len().to_string()])).color(p.muted),
+                RichText::new(tf("PgListen_Count", &[&shown.len().to_string()])).color(p.ink_muted),
             );
             if widgets::button(ui, Some(ph::COPY), t("Menu_Edit_Copy")).clicked() {
                 let text: Vec<String> = shown.iter().map(|&i| row_text(&self.notes[i])).collect();
@@ -285,7 +285,7 @@ impl PgListenTool {
             if self.dropped > 0 {
                 ui.label(
                     RichText::new(tf("PgListen_Dropped", &[&self.dropped.to_string()]))
-                        .color(p.muted),
+                        .color(p.ink_muted),
                 );
             }
         });

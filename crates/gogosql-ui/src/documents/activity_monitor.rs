@@ -490,7 +490,7 @@ impl Document for ActivityMonitorDocument {
             ui.label(
                 RichText::new(t("Activity_Refresh"))
                     .size(12.0)
-                    .color(p.muted),
+                    .color(p.ink_muted),
             );
             widgets::combo(
                 ui,
@@ -548,7 +548,7 @@ impl Document for ActivityMonitorDocument {
                 ui.label(
                     RichText::new(tf("Activity_Count", &[&self.rows.len()]))
                         .size(12.0)
-                        .color(p.muted),
+                        .color(p.ink_muted),
                 );
             });
         });
@@ -702,13 +702,13 @@ fn chart(ui: &mut Ui, title: &str, history: &VecDeque<Sample>, series: &[Series<
         return;
     }
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 6.0, p.surface_alt);
+    painter.rect_filled(rect, 6.0, p.surface_raised);
     painter.text(
         rect.left_top() + egui::vec2(8.0, 4.0),
         egui::Align2::LEFT_TOP,
         t(title),
         egui::FontId::new(11.5, theme::semibold_family()),
-        p.foreground,
+        p.ink,
     );
     let mut x = rect.right() - 8.0;
     for ((_, color, _), text) in series.iter().zip(&legend).rev() {

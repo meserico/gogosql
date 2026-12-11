@@ -591,11 +591,7 @@ impl Overlay for DataCompare {
         let target = self
             .target
             .and_then(|id| sessions.iter().find(|s| s.id() == id).cloned());
-        ui.label(
-            RichText::new(t("Admin_CompareData"))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t("Admin_CompareData")).font(theme::font::title()));
         ui.label(
             RichText::new(format!(
                 "{}: {} / {}",
@@ -603,7 +599,7 @@ impl Overlay for DataCompare {
                 crate::workspace::connection_name(self.source.descriptor()),
                 self.node.name
             ))
-            .color(p.muted),
+            .color(p.ink_muted),
         );
         ui.add_space(6.0);
         ui.horizontal(|ui| {

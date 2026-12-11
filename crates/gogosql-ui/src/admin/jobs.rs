@@ -340,13 +340,12 @@ impl Overlay for JobEditor {
                 } else {
                     t("Jobs_NewTitle")
                 })
-                .size(18.0)
-                .family(theme::semibold_family()),
+                .font(crate::theme::font::title()),
             );
         });
         ui.label(
             RichText::new(crate::workspace::connection_name(self.session.descriptor()))
-                .color(p.muted),
+                .color(p.ink_muted),
         );
         ui.add_space(8.0);
         egui::Grid::new("job_form")
@@ -443,7 +442,7 @@ impl Overlay for JobEditor {
                         }
                         ScheduleMode::Keep => {
                             if let Some(job) = &self.original {
-                                ui.label(RichText::new(job.schedule.trim()).color(p.muted));
+                                ui.label(RichText::new(job.schedule.trim()).color(p.ink_muted));
                             }
                         }
                         ScheduleMode::None => {}
@@ -483,7 +482,7 @@ impl Overlay for JobEditor {
                 }
             });
         ui.add_space(6.0);
-        ui.label(RichText::new(t("Jobs_Body")).color(p.muted));
+        ui.label(RichText::new(t("Jobs_Body")).color(p.ink_muted));
         let r = ui.add(
             egui::TextEdit::multiline(&mut self.body)
                 .code_editor()
@@ -501,7 +500,7 @@ impl Overlay for JobEditor {
             return OverlayResult::Keep;
         };
         let statements = &preview.statements;
-        ui.label(RichText::new(t("Admin_Preview")).color(p.muted));
+        ui.label(RichText::new(t("Admin_Preview")).color(p.ink_muted));
         match statements {
             Ok(_) => {
                 let mut shown: &str = &preview.shown;

@@ -1,4 +1,4 @@
-//! The Task Center, Notifications and Messages tools: what is running, what happened, and what
+//! The Task center, Notifications and Messages tools: what is running, what happened, and what
 //! the engines said.
 
 use crate::commands::AppCommand;
@@ -12,7 +12,7 @@ use egui::{Align, Layout, RichText, Ui};
 use gogosql_abstractions::{BackgroundTaskState, NotificationSeverity};
 use gogosql_core::TaskSnapshot;
 
-/// The Task Center's snapshots, taken again only when the task service changed (its version)
+/// The Task center's snapshots, taken again only when the task service changed (its version)
 /// or a task is running (its elapsed time moves): an idle panel clones nothing per frame.
 #[derive(Default)]
 pub struct TaskCenterTool {
@@ -84,7 +84,7 @@ fn task_center(
                     crate::admin::scheduler::task_center_section(ui, state);
                     ui.separator();
                     if active.is_empty() && completed.is_empty() {
-                        ui.label(RichText::new(t("TaskCenter_Empty")).color(p.muted));
+                        ui.label(RichText::new(t("TaskCenter_Empty")).color(p.ink_muted));
                         return;
                     }
                     for (title_key, list) in [
@@ -98,7 +98,7 @@ fn task_center(
                             RichText::new(t(title_key))
                                 .size(11.5)
                                 .family(theme::semibold_family())
-                                .color(p.muted),
+                                .color(p.ink_muted),
                         );
                         ui.add_space(2.0);
                         for task in list.iter().rev() {
@@ -108,7 +108,7 @@ fn task_center(
                                         (icons::TASKS, p.accent)
                                     }
                                     BackgroundTaskState::Completed => (icons::SUCCESS, p.success),
-                                    BackgroundTaskState::Cancelled => (icons::STOP, p.muted),
+                                    BackgroundTaskState::Cancelled => (icons::STOP, p.ink_muted),
                                     BackgroundTaskState::Faulted => (icons::ERROR, p.danger),
                                 };
                                 ui.label(RichText::new(icon).color(color));
@@ -117,13 +117,15 @@ fn task_center(
                                     &task.descriptor.title_arguments,
                                 ));
                                 ui.label(
-                                    RichText::new(t(task.state.key())).size(11.5).color(p.muted),
+                                    RichText::new(t(task.state.key()))
+                                        .size(11.5)
+                                        .color(p.ink_muted),
                                 );
                                 if task.state.is_finished() || task.elapsed.as_millis() > 0 {
                                     ui.label(
                                         RichText::new(format_elapsed(task.elapsed))
                                             .size(11.5)
-                                            .color(p.muted),
+                                            .color(p.ink_muted),
                                     );
                                 }
                                 if let Some(message) = &task.progress.message_key {
@@ -133,7 +135,7 @@ fn task_center(
                                             &task.progress.message_arguments,
                                         ))
                                         .size(11.5)
-                                        .color(p.muted),
+                                        .color(p.ink_muted),
                                     );
                                 }
                                 if !task.state.is_finished() {
@@ -287,7 +289,9 @@ pub fn notifications(ui: &mut Ui, state: &mut AppState) {
                                         }
                                         ui.label(title);
                                         ui.label(
-                                            RichText::new(time.as_str()).size(11.0).color(p.muted),
+                                            RichText::new(time.as_str())
+                                                .size(11.0)
+                                                .color(p.ink_muted),
                                         );
                                     });
                                     if !message.is_empty() {
@@ -295,7 +299,7 @@ pub fn notifications(ui: &mut Ui, state: &mut AppState) {
                                             egui::Label::new(
                                                 RichText::new(message.as_str())
                                                     .size(12.5)
-                                                    .color(p.foreground.gamma_multiply(0.8)),
+                                                    .color(p.ink.gamma_multiply(0.8)),
                                             )
                                             .wrap()
                                             .selectable(true),
@@ -309,7 +313,7 @@ pub fn notifications(ui: &mut Ui, state: &mut AppState) {
                                                 RichText::new(technical)
                                                     .monospace()
                                                     .size(11.5)
-                                                    .color(p.muted),
+                                                    .color(p.ink_muted),
                                             )
                                             .wrap()
                                             .selectable(true),
@@ -496,7 +500,7 @@ impl MessagesTool {
                                     RichText::new(row.time.as_str())
                                         .monospace()
                                         .size(11.5)
-                                        .color(p.muted),
+                                        .color(p.ink_muted),
                                 ),
                             );
                             if !row.source.is_empty() {
@@ -506,7 +510,7 @@ impl MessagesTool {
                                         .color(p.accent),
                                 );
                             }
-                            let color = if row.is_error { p.danger } else { p.foreground };
+                            let color = if row.is_error { p.danger } else { p.ink };
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(row.text.as_str())

@@ -100,11 +100,7 @@ impl Overlay for TemplatesOverlay {
 
     fn ui(&mut self, ui: &mut Ui, _state: &mut AppState) -> OverlayResult {
         let p = Palette::of(ui.ctx());
-        ui.label(
-            RichText::new(t("Templates_Title"))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t("Templates_Title")).font(theme::font::title()));
         widgets::hint(ui, t("Templates_Hint"));
         ui.add_space(8.0);
         let mut remove = None;
@@ -126,7 +122,8 @@ impl Overlay for TemplatesOverlay {
                                     ui.label(template.name.as_str());
                                     if !template.trigger.is_empty() {
                                         ui.label(
-                                            RichText::new(template.trigger.as_str()).color(p.muted),
+                                            RichText::new(template.trigger.as_str())
+                                                .color(p.ink_muted),
                                         );
                                     }
                                 },
@@ -215,7 +212,7 @@ impl Overlay for TemplatesOverlay {
                     let preview = self.preview.as_ref().map_or("", |(_, text)| text.as_str());
                     ui.label(
                         RichText::new(t("Templates_Preview"))
-                            .color(p.muted)
+                            .color(p.ink_muted)
                             .size(12.0),
                     );
                     let mut shown: &str = preview;

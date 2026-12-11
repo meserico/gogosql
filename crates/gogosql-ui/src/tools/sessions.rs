@@ -106,10 +106,10 @@ fn session_node(ui: &mut Ui, state: &mut AppState, s: &SessionSummary, p: &Palet
     });
     collapsing.store(ui.ctx());
     collapsing.show_body_indented(&header.response, ui, |ui| {
-        ui.label(RichText::new(&s.counts).size(11.5).color(p.muted));
+        ui.label(RichText::new(&s.counts).size(11.5).color(p.ink_muted));
         for name in &s.connections {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(ph::DATABASE).size(12.5).color(p.muted));
+                ui.label(RichText::new(ph::DATABASE).size(12.5).color(p.ink_muted));
                 ui.label(RichText::new(name).size(12.5));
             });
         }

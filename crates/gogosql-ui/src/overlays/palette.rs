@@ -460,8 +460,8 @@ impl Overlay for Palette {
                 crate::widgets::indeterminate_bar(ui, 80.0, 3.0);
                 ui.label(
                     RichText::new(t("Palette_SearchingObjects"))
-                        .size(11.5)
-                        .color(p.muted),
+                        .font(crate::theme::font::caption())
+                        .color(p.ink_muted),
                 );
             });
         }
@@ -472,13 +472,27 @@ impl Overlay for Palette {
                 for (index, &at) in self.shown.iter().enumerate() {
                     let entry = self.entry(at);
                     let selected = index == self.selected;
-                    let r = crate::widgets::list_row(ui, selected, 30.0, &entry.text, |ui| {
-                        ui.label(RichText::new(entry.icon).color(p.accent));
-                        ui.label(&entry.text);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(&entry.detail).size(11.5).color(p.muted));
-                        });
-                    });
+                    let r = crate::widgets::list_row(
+                        ui,
+                        selected,
+                        crate::theme::CONTROL_HEIGHT,
+                        &entry.text,
+                        |ui| {
+                            let icon = if selected { p.accent } else { p.ink_muted };
+                            ui.label(RichText::new(entry.icon).color(icon));
+                            ui.label(&entry.text);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(&entry.detail)
+                                            .font(crate::theme::font::caption())
+                                            .color(p.ink_faint),
+                                    );
+                                },
+                            );
+                        },
+                    );
                     if selected && (down || up) {
                         r.scroll_to_me(None);
                     }
@@ -487,7 +501,7 @@ impl Overlay for Palette {
                     }
                 }
                 if count == 0 {
-                    ui.label(RichText::new(t("Palette_NoMatch")).color(p.muted));
+                    ui.label(RichText::new(t("Palette_NoMatch")).color(p.ink_muted));
                 }
             });
         if let Some(at) = clicked {

@@ -117,13 +117,9 @@ impl Overlay for PrerequisitesDialog {
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
 
-        ui.label(
-            RichText::new(t(self.view.label_key()))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t(self.view.label_key())).font(crate::theme::font::title()));
         ui.add_space(4.0);
-        ui.add(egui::Label::new(RichText::new(t("Prereq_Intro")).color(p.muted)).wrap());
+        ui.add(egui::Label::new(RichText::new(t("Prereq_Intro")).color(p.ink_muted)).wrap());
         ui.add_space(8.0);
 
         if let Some(error) = &self.error {
@@ -175,7 +171,9 @@ impl Overlay for PrerequisitesDialog {
                             ui.horizontal(|ui| {
                                 ui.add_space(24.0);
                                 ui.label(
-                                    RichText::new(t("Prereq_Manual")).size(12.0).color(p.muted),
+                                    RichText::new(t("Prereq_Manual"))
+                                        .size(12.0)
+                                        .color(p.ink_muted),
                                 );
                                 if widgets::button(ui, Some(icons::COPY), t("Menu_Edit_Copy"))
                                     .clicked()
@@ -184,7 +182,7 @@ impl Overlay for PrerequisitesDialog {
                                 }
                             });
                             egui::Frame::new()
-                                .fill(p.surface_alt)
+                                .fill(p.surface_raised)
                                 .stroke(egui::Stroke::new(1.0, p.border))
                                 .corner_radius(egui::CornerRadius::same(6))
                                 .inner_margin(egui::Margin::same(6))

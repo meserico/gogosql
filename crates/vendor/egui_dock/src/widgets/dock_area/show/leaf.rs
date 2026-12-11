@@ -596,6 +596,16 @@ impl<Tab> DockArea<'_, Tab> {
             let tab_style = tab_viewer.tab_style_override(tab, &style.tab);
             let tab_style = tab_style.as_ref().unwrap_or(&style.tab);
 
+            // GoGoSql patch: the active tab's top line.
+            if is_active && tab_style.active_top_line.width > 0.0 {
+                let line = tab_style.active_top_line;
+                tabs_ui.painter().hline(
+                    response.rect.x_range(),
+                    response.rect.top() + line.width * 0.5,
+                    line,
+                );
+            }
+
             if !is_active || tab_style.hline_below_active_tab_name {
                 let px = tabs_ui.ctx().pixels_per_point().recip();
                 tabs_ui.painter().hline(

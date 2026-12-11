@@ -24,6 +24,40 @@ pub fn password_parameter(provider: &dyn DatabaseProvider) -> Option<&'static st
         .map(|p| p.name)
 }
 
+/// The password parameter a connect has to ask for: the connection asks every time, or keeps
+/// its password but has none saved (never saved, or lost by the system's store), and the
+/// authentication it uses takes a password (SQL Server's Windows sign-in does not). `None` when
+/// the connection can open as it is.
+pub fn password_to_ask(
+    provider: &dyn DatabaseProvider,
+    descriptor: &ConnectionDescriptor,
+) -> Option<&'static str> {
+    use gogosql_abstractions::connection_options::PasswordSource;
+    let parameter = provider
+        .connection_parameters()
+        .into_iter()
+        .find(|p| p.kind == ConnectionParameterKind::Password)?;
+    if let Some((depends_on, values)) = parameter.shown_when {
+        let value = descriptor
+            .parameters
+            .get(depends_on)
+            .map(String::as_str)
+            .or_else(|| default_of(provider, depends_on))
+            .unwrap_or_default();
+        if !values.contains(&value) {
+            return None;
+        }
+    }
+    let missing = descriptor
+        .parameters
+        .get(parameter.name)
+        .is_none_or(String::is_empty);
+    match PasswordSource::of(descriptor) {
+        PasswordSource::Ask | PasswordSource::Saved if missing => Some(parameter.name),
+        _ => None,
+    }
+}
+
 fn default_of(provider: &dyn DatabaseProvider, name: &str) -> Option<&'static str> {
     provider
         .connection_parameters()

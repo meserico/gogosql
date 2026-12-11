@@ -92,7 +92,7 @@ fn run_grid(session: &Session, sql: &str) -> gogosql_abstractions::GgsResult<Gri
 fn show_grid(ui: &mut Ui, id: &str, grid: &Grid) {
     let p = Palette::of(ui.ctx());
     if grid.1.is_empty() {
-        ui.label(RichText::new(t("Detail_None")).color(p.muted));
+        ui.label(RichText::new(t("Detail_None")).color(p.ink_muted));
         return;
     }
     egui::Grid::new(id)
@@ -363,7 +363,7 @@ impl PropertiesTool {
                                 "Props_ReferencesTruncated",
                                 &[&REFERENCES_SCAN],
                             ))
-                            .color(p.muted),
+                            .color(p.ink_muted),
                         );
                     }
                 }
@@ -399,7 +399,7 @@ impl PropertiesTool {
             ui.horizontal(|ui| {
                 ui.add_space(10.0);
                 ui.spinner();
-                ui.label(RichText::new(t("Detail_Loading")).color(p.muted));
+                ui.label(RichText::new(t("Detail_Loading")).color(p.ink_muted));
             });
             return;
         }
@@ -457,11 +457,10 @@ impl PropertiesTool {
                             );
                             ui.label(
                                 RichText::new(super::explorer::node_caption(node))
-                                    .size(16.0)
-                                    .family(theme::semibold_family()),
+                                    .font(crate::theme::font::title()),
                             );
                             if let Some(schema) = &node.schema_name {
-                                widgets::soft_badge(ui, schema, p.muted);
+                                widgets::soft_badge(ui, schema, p.ink_muted);
                             }
                         });
                         ui.add_space(8.0);
@@ -477,7 +476,7 @@ impl PropertiesTool {
                             return;
                         }
                         let Some(detail) = &self.detail else {
-                            ui.label(RichText::new(t("Detail_None")).color(p.muted));
+                            ui.label(RichText::new(t("Detail_None")).color(p.ink_muted));
                             return;
                         };
                         if !detail.properties.is_empty() {
@@ -490,7 +489,8 @@ impl PropertiesTool {
                                     .show(ui, |ui| {
                                         for property in &detail.properties {
                                             ui.label(
-                                                RichText::new(t(&property.name_key)).color(p.muted),
+                                                RichText::new(t(&property.name_key))
+                                                    .color(p.ink_muted),
                                             );
                                             ui.add(
                                                 egui::Label::new(&property.value).selectable(true),
@@ -564,7 +564,7 @@ impl PropertiesTool {
                                 }
                             });
                             egui::Frame::new()
-                                .fill(p.surface_alt)
+                                .fill(p.surface_raised)
                                 .stroke(egui::Stroke::new(1.0, p.border))
                                 .corner_radius(egui::CornerRadius::same(8))
                                 .inner_margin(egui::Margin::same(8))
@@ -602,7 +602,11 @@ fn references_graph(ui: &mut Ui, table: &str, outgoing: &[[String; 4]], incoming
         painter.rect_filled(
             r,
             egui::CornerRadius::same(6),
-            if strong { p.accent_soft } else { p.surface_alt },
+            if strong {
+                p.accent_soft
+            } else {
+                p.surface_raised
+            },
         );
         painter.rect_stroke(
             r,
@@ -615,7 +619,7 @@ fn references_graph(ui: &mut Ui, table: &str, outgoing: &[[String; 4]], incoming
             egui::Align2::CENTER_CENTER,
             text,
             font.clone(),
-            p.foreground,
+            p.ink,
         );
     };
     let arrow = |from: egui::Pos2, to: egui::Pos2, label: &str| {
@@ -625,7 +629,7 @@ fn references_graph(ui: &mut Ui, table: &str, outgoing: &[[String; 4]], incoming
             egui::Align2::CENTER_CENTER,
             label,
             egui::FontId::proportional(10.5),
-            p.muted,
+            p.ink_muted,
         );
     };
     draw_box(centre, table, true);
@@ -655,7 +659,7 @@ fn references_graph(ui: &mut Ui, table: &str, outgoing: &[[String; 4]], incoming
         );
     }
     if outgoing.is_empty() && incoming.is_empty() {
-        ui.label(RichText::new(t("Props_NoReferences")).color(p.muted));
+        ui.label(RichText::new(t("Props_NoReferences")).color(p.ink_muted));
     }
 }
 

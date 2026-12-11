@@ -989,7 +989,7 @@ impl QueryBuilderDocument {
             ui.label(
                 RichText::new(t("Query_LoadSql_Hint"))
                     .size(12.0)
-                    .color(Palette::of(ui.ctx()).muted),
+                    .color(Palette::of(ui.ctx()).ink_muted),
             );
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
@@ -1037,7 +1037,7 @@ impl QueryBuilderDocument {
         ui.horizontal(|ui| {
             ui.label(RichText::new(t("Query_Having")).family(theme::semibold_family()));
             if ui
-                .add(IconButton::new(icons::PLUS, t("Query_AddHaving")).color(p.muted))
+                .add(IconButton::new(icons::PLUS, t("Query_AddHaving")).color(p.ink_muted))
                 .clicked()
             {
                 let (alias, column) = self
@@ -1142,7 +1142,7 @@ impl QueryBuilderDocument {
                     |k| t(k.key()).to_string(),
                 );
                 if ui
-                    .add(IconButton::new(icons::CLOSE, t("Query_RemoveRow")).color(p.muted))
+                    .add(IconButton::new(icons::CLOSE, t("Query_RemoveRow")).color(p.ink_muted))
                     .clicked()
                 {
                     removed = Some(index);
@@ -1157,7 +1157,7 @@ impl QueryBuilderDocument {
         ui.horizontal(|ui| {
             ui.label(RichText::new(t("Query_Unions")).family(theme::semibold_family()));
             if ui
-                .add(IconButton::new(icons::PLUS, t("Query_AddUnion")).color(p.muted))
+                .add(IconButton::new(icons::PLUS, t("Query_AddUnion")).color(p.ink_muted))
                 .clicked()
             {
                 self.design.unions.push(UnionPart {
@@ -1180,7 +1180,7 @@ impl QueryBuilderDocument {
                     |o| o.keyword().to_string(),
                 );
                 if ui
-                    .add(IconButton::new(icons::CLOSE, t("Query_RemoveRow")).color(p.muted))
+                    .add(IconButton::new(icons::CLOSE, t("Query_RemoveRow")).color(p.ink_muted))
                     .clicked()
                 {
                     removed = Some(index);
@@ -1263,7 +1263,7 @@ impl QueryBuilderDocument {
                 ui.label(
                     RichText::new(t("Validation_ViewNameRequired"))
                         .size(12.0)
-                        .color(Palette::of(ui.ctx()).muted),
+                        .color(Palette::of(ui.ctx()).ink_muted),
                 );
             }
             if valid && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -1328,10 +1328,10 @@ impl QueryBuilderDocument {
                         icons::VIEW
                     };
                     let response = widgets::list_row(ui, false, 24.0, &node.name, |ui| {
-                        ui.label(RichText::new(icon).color(p.muted));
+                        ui.label(RichText::new(icon).color(p.ink_muted));
                         ui.label(&node.name);
                         if let Some(schema) = &node.schema_name {
-                            ui.label(RichText::new(schema).size(11.0).color(p.muted));
+                            ui.label(RichText::new(schema).size(11.0).color(p.ink_muted));
                         }
                     })
                     .on_hover_text(t("Query_AddTable"));
@@ -1352,7 +1352,7 @@ impl QueryBuilderDocument {
         let (rect, background) =
             ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, p.surface_alt);
+        painter.rect_filled(rect, 0.0, p.surface_raised);
         // A dotted grid says "this is a canvas you can move".
         let origin = rect.min;
         let spacing = 24.0 * self.canvas.zoom;
@@ -1375,7 +1375,7 @@ impl QueryBuilderDocument {
                 Align2::CENTER_CENTER,
                 t("Query_Empty"),
                 FontId::proportional(14.0),
-                p.muted,
+                p.ink_muted,
             );
         } else {
             painter.text(
@@ -1383,7 +1383,7 @@ impl QueryBuilderDocument {
                 Align2::LEFT_BOTTOM,
                 t("Query_JoinHint"),
                 FontId::proportional(12.0),
-                p.muted,
+                p.ink_muted,
             );
         }
         let zoom = self.canvas.zoom;
@@ -1429,7 +1429,7 @@ impl QueryBuilderDocument {
                     Align2::CENTER_CENTER,
                     t(join.kind.key()),
                     FontId::proportional(10.0 * zoom.max(0.8)),
-                    p.muted,
+                    p.ink_muted,
                 );
             }
         }
@@ -1468,7 +1468,7 @@ impl QueryBuilderDocument {
                 Align2::LEFT_CENTER,
                 format!("{}  {}", table.node.name, table.alias),
                 FontId::proportional(13.0 * zoom),
-                p.foreground,
+                p.ink,
             );
             let close = Rect::from_center_size(
                 header.right_center() - vec2(12.0 * zoom, 0.0),
@@ -1487,7 +1487,7 @@ impl QueryBuilderDocument {
                 if close_response.hovered() {
                     p.danger
                 } else {
-                    p.muted
+                    p.ink_muted
                 },
             );
             close_response.widget_info(|| {
@@ -1513,7 +1513,7 @@ impl QueryBuilderDocument {
                     Align2::CENTER_CENTER,
                     "*",
                     FontId::monospace(14.0 * zoom),
-                    p.muted,
+                    p.ink_muted,
                 );
             }
             if table.columns.len() > MAX_ROWS {
@@ -1543,7 +1543,7 @@ impl QueryBuilderDocument {
                     Sense::click_and_drag(),
                 );
                 if response.hovered() {
-                    painter.rect_filled(row, 0.0, p.hover);
+                    painter.rect_filled(row, 0.0, p.surface_hover);
                 }
                 let selected =
                     selected_columns.contains(&(table.alias.as_str(), column.name.as_str()));
@@ -1592,10 +1592,10 @@ impl QueryBuilderDocument {
                     row.center().y,
                     &name,
                     FontId::proportional(12.0 * zoom),
-                    p.foreground,
+                    p.ink,
                     &column.type_name,
                     FontId::monospace(10.0 * zoom),
-                    p.muted,
+                    p.ink_muted,
                 );
                 if response.clicked() {
                     toggled = Some((table.alias.clone(), column.name.clone()));
@@ -1685,7 +1685,7 @@ impl QueryBuilderDocument {
                             "Query_Grid_ValueKind",
                             "Query_Grid_Or",
                         ] {
-                            ui.label(RichText::new(t(key)).size(12.0).color(p.muted));
+                            ui.label(RichText::new(t(key)).size(12.0).color(p.ink_muted));
                         }
                         ui.label("");
                         ui.end_row();
@@ -1863,7 +1863,7 @@ impl QueryBuilderDocument {
                         .size(12.0),
                 );
                 if ui
-                    .add(IconButton::new(icons::CLOSE, t("Query_RemoveJoin")).color(p.muted))
+                    .add(IconButton::new(icons::CLOSE, t("Query_RemoveJoin")).color(p.ink_muted))
                     .clicked()
                 {
                     removed = Some(index);
@@ -2017,11 +2017,7 @@ impl Document for QueryBuilderDocument {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let has_sql = !self.sql.is_empty();
                 if ui
-                    .add(
-                        AccentButton::new(t("Query_Run"))
-                            .icon(icons::PLAY)
-                            .enabled(has_sql),
-                    )
+                    .add(AccentButton::new(t("Query_Run")).run().enabled(has_sql))
                     .clicked()
                 {
                     action = Some(0);

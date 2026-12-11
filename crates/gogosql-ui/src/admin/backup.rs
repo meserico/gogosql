@@ -294,8 +294,7 @@ impl Overlay for BackupDialog {
             } else {
                 t("Admin_Backup")
             })
-            .size(18.0)
-            .family(theme::semibold_family()),
+            .font(theme::font::title()),
         );
         ui.add_space(8.0);
         egui::Grid::new("backup_form")
@@ -397,7 +396,7 @@ impl Overlay for BackupDialog {
         ui.add_space(8.0);
         ui.label(
             RichText::new(t("Admin_CommandPreview"))
-                .color(p.muted)
+                .color(p.ink_muted)
                 .size(12.0),
         );
         let mut shown: &str = self.plan.as_ref().map_or("", |c| c.preview.as_str());
@@ -580,11 +579,7 @@ impl Overlay for RunSqlFile {
                 vec![("SQL".into(), vec!["sql".into(), "txt".into()])],
             ));
         }
-        ui.label(
-            RichText::new(t("Admin_RunSqlFile"))
-                .size(16.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t("Admin_RunSqlFile")).font(theme::font::title()));
         if let Some(d) = &self.dialog
             && let Some(answer) = d.poll()
         {

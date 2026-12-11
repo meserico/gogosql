@@ -1,6 +1,6 @@
 //! A handle on background work as an immediate-mode view sees it: polled once per frame until
 //! the result lands. The work itself always runs on `gogosql_core::BackgroundTaskService`, so it
-//! appears in the Task Center, can be cancelled there, and a failure is reported once, by the
+//! appears in the Task center, can be cancelled there, and a failure is reported once, by the
 //! service.
 
 use gogosql_abstractions::{BackgroundTaskState, GgsResult};

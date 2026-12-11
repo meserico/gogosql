@@ -145,8 +145,8 @@ fn header(
         ui.ctx(),
         key,
         response.hovered() || is_open,
-        p.card,
-        p.hover,
+        p.surface_raised,
+        p.surface_hover,
     );
     let corners = if is_open {
         CornerRadius {
@@ -180,17 +180,17 @@ fn header(
     let caret = painter.layout_no_wrap(
         icons::CARET_RIGHT.to_owned(),
         FontId::proportional(12.0),
-        p.muted,
+        p.ink_muted,
     );
     let angle = openness * std::f32::consts::FRAC_PI_2;
     let half = caret.size() * 0.5;
     let rot = egui::emath::Rot2::from_angle(angle);
     let pos = caret_center - rot * half;
-    painter.add(egui::epaint::TextShape::new(pos, caret, p.muted).with_angle(angle));
+    painter.add(egui::epaint::TextShape::new(pos, caret, p.ink_muted).with_angle(angle));
 
     let text_left = rect.left() + 34.0;
     let badge_width = badge.map_or(0.0, |b| {
-        let galley = painter.layout_no_wrap(b.to_owned(), FontId::proportional(12.0), p.muted);
+        let galley = painter.layout_no_wrap(b.to_owned(), FontId::proportional(12.0), p.ink_muted);
         let w = galley.size().x;
         painter.galley(
             egui::pos2(
@@ -198,7 +198,7 @@ fn header(
                 rect.center().y - galley.size().y * 0.5,
             ),
             galley,
-            p.muted,
+            p.ink_muted,
         );
         w + 14.0
     });
@@ -209,11 +209,11 @@ fn header(
     let title_galley = painter.layout_no_wrap(
         title.to_owned(),
         FontId::new(13.0, theme::semibold_family()),
-        p.foreground,
+        p.ink,
     );
     let title_pos = egui::pos2(text_left, rect.center().y - title_galley.size().y * 0.5);
     painter
         .with_clip_rect(title_rect)
-        .galley(title_pos, title_galley, p.foreground);
+        .galley(title_pos, title_galley, p.ink);
     response
 }

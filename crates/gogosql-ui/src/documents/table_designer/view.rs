@@ -500,9 +500,7 @@ impl DesignerView {
                 let r = ui
                     .add(
                         egui::Button::new(
-                            RichText::new(&labels.title)
-                                .family(theme::semibold_family())
-                                .size(17.0),
+                            RichText::new(&labels.title).font(crate::theme::font::title()),
                         )
                         .frame(false),
                     )
@@ -640,7 +638,7 @@ impl DesignerView {
             return;
         }
         let frame = egui::Frame::new()
-            .fill(p.surface_alt)
+            .fill(p.surface_raised)
             .inner_margin(Margin::symmetric(10, 6));
         let header = |ui: &mut Ui, open: &mut bool| {
             ui.horizontal(|ui| {
@@ -685,7 +683,7 @@ impl DesignerView {
                 header(ui, &mut self.changes_open);
                 if !design.limitations.is_empty() {
                     egui::Frame::new()
-                        .fill(p.warning.gamma_multiply(0.12))
+                        .fill(p.warning_soft)
                         .corner_radius(6)
                         .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
@@ -940,12 +938,16 @@ impl DesignerView {
                 "Designer_Type",
                 "Designer_Nullable",
             ]) {
-                cell(ui, *width, RichText::new(t(key)).size(11.0).color(p.muted));
+                cell(
+                    ui,
+                    *width,
+                    RichText::new(t(key)).size(11.0).color(p.ink_muted),
+                );
             }
             ui.label(
                 RichText::new(t("Designer_Default"))
                     .size(11.0)
-                    .color(p.muted),
+                    .color(p.ink_muted),
             );
         });
         let (yes, no) = (t("Common_Yes"), t("Common_No"));
@@ -955,7 +957,7 @@ impl DesignerView {
             let style = |text: &str| {
                 let text = RichText::new(text);
                 if deleted {
-                    text.strikethrough().color(p.muted)
+                    text.strikethrough().color(p.ink_muted)
                 } else {
                     text
                 }
@@ -1204,7 +1206,7 @@ impl DesignerView {
                     });
                     if let Some(reason) = refused {
                         ui.label(RichText::new(icons::WARNING).color(p.warning));
-                        ui.label(RichText::new(t(reason)).small().color(p.muted));
+                        ui.label(RichText::new(t(reason)).small().color(p.ink_muted));
                     }
                 });
                 ui.end_row();
@@ -1270,10 +1272,10 @@ impl DesignerView {
         self.clamp(count);
         let event = self.rows(ui, &labels.keys, count, false, |ui, i, deleted| {
             let icon = if i == 0 { icons::KEY } else { icons::INDEX };
-            cell(ui, 18.0, RichText::new(icon).color(p.muted));
+            cell(ui, 18.0, RichText::new(icon).color(p.ink_muted));
             let text = RichText::new(labels.keys.text(i));
             let text = if deleted {
-                text.strikethrough().color(p.muted)
+                text.strikethrough().color(p.ink_muted)
             } else {
                 text
             };
@@ -1327,7 +1329,7 @@ impl DesignerView {
         let mut removed = None;
         for (index, id) in design.key_order.iter().enumerate() {
             ui.horizontal(|ui| {
-                ui.label(RichText::new((index + 1).to_string()).color(p.muted));
+                ui.label(RichText::new((index + 1).to_string()).color(p.ink_muted));
                 ui.label(RichText::new(icons::KEY).color(p.warning));
                 ui.label(design.column_name(*id));
                 if ui
@@ -1557,10 +1559,10 @@ impl DesignerView {
         let count = design.foreign_keys.len();
         self.clamp(count);
         let event = self.rows(ui, &labels.foreign_keys, count, false, |ui, i, deleted| {
-            cell(ui, 18.0, RichText::new(icons::LINK).color(p.muted));
+            cell(ui, 18.0, RichText::new(icons::LINK).color(p.ink_muted));
             let text = RichText::new(labels.foreign_keys.text(i));
             let text = if deleted {
-                text.strikethrough().color(p.muted)
+                text.strikethrough().color(p.ink_muted)
             } else {
                 text
             };
@@ -1777,10 +1779,10 @@ impl DesignerView {
         let count = design.constraints.len();
         self.clamp(count);
         let event = self.rows(ui, &labels.constraints, count, false, |ui, i, deleted| {
-            cell(ui, 18.0, RichText::new(icons::CHECK).color(p.muted));
+            cell(ui, 18.0, RichText::new(icons::CHECK).color(p.ink_muted));
             let text = RichText::new(labels.constraints.text(i));
             let text = if deleted {
-                text.strikethrough().color(p.muted)
+                text.strikethrough().color(p.ink_muted)
             } else {
                 text
             };
@@ -1959,7 +1961,7 @@ fn form_grid(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
 
 fn form_label(ui: &mut Ui, text: &str) {
     let p = Palette::of(ui.ctx());
-    ui.label(RichText::new(text).size(12.0).color(p.muted));
+    ui.label(RichText::new(text).size(12.0).color(p.ink_muted));
 }
 
 #[cfg(test)]

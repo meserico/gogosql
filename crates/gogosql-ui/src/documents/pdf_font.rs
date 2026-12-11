@@ -10,7 +10,7 @@
 //! in use is split into several. A `/ToUnicode` map makes the text searchable and copyable in
 //! either case.
 //!
-//! [`PdfFonts`] picks the faces: one covering the text (the bundled Inter, then known system
+//! [`PdfFonts`] picks the faces: one covering the text (the bundled IBM Plex Sans, then known system
 //! fonts, then any font installed), its bold sibling when there is one, and a monospaced one for
 //! the column types; and it lists the characters none of them has.
 
@@ -163,7 +163,7 @@ pub struct UnicodeFont {
     units_per_em: f32,
 }
 
-/// TrueType and OpenType fonts tried in order, after the bundled Inter. Collections (`.ttc`) are
+/// TrueType and OpenType fonts tried in order, after the bundled IBM Plex Sans. Collections (`.ttc`) are
 /// read at their first face.
 const SYSTEM_FONTS: &[&str] = &[
     // Linux
@@ -188,7 +188,7 @@ const SYSTEM_FONTS: &[&str] = &[
     "C:\\Windows\\Fonts\\malgun.ttf",
 ];
 
-/// Monospaced fonts tried in order, after the bundled Cascadia Mono.
+/// Monospaced fonts tried in order, after the bundled monospace font.
 const MONO_FONTS: &[&str] = &[
     "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
@@ -719,7 +719,7 @@ impl PdfFonts {
     /// Fonts for `texts` (set in the regular and bold faces) and `mono_texts` (the column types).
     pub fn for_texts(texts: &[String], mono_texts: &[String]) -> Option<Self> {
         let chars = distinct_chars(texts.iter().chain(mono_texts).map(String::as_str));
-        let mut known = vec![Source::Bundled(crate::fonts::INTER_REGULAR)];
+        let mut known = vec![Source::Bundled(crate::fonts::PLEX_REGULAR)];
         known.extend(SYSTEM_FONTS.iter().map(|p| Source::File(p.into())));
         let mut index = FontIndex::new(chars, known);
         let everything = vec![true; index.chars.len()];
@@ -743,7 +743,7 @@ impl PdfFonts {
             .collect();
 
         let bold_sources = match &source {
-            Source::Bundled(_) => vec![Source::Bundled(crate::fonts::INTER_BOLD)],
+            Source::Bundled(_) => vec![Source::Bundled(crate::fonts::PLEX_SEMIBOLD)],
             Source::File(path) => bold_siblings(path).into_iter().map(Source::File).collect(),
         };
         let bold = bold_sources.into_iter().find_map(|s| {
@@ -754,7 +754,7 @@ impl PdfFonts {
         });
 
         let mono_chars = distinct_chars(mono_texts.iter().map(String::as_str));
-        let mut mono_known = vec![Source::Bundled(crate::fonts::CASCADIA_MONO)];
+        let mut mono_known = vec![Source::Bundled(crate::fonts::MONO_REGULAR)];
         mono_known.extend(MONO_FONTS.iter().map(|p| Source::File(p.into())));
         let mono = best_of(mono_known, &mono_chars, &|d| is_fixed_pitch(d, 0))
             .and_then(|data| UnicodeFont::with_role(data, 0, FontRole::Mono));
@@ -1208,7 +1208,7 @@ mod tests {
 
     #[test]
     fn the_subset_keeps_only_the_glyphs_used_and_still_parses() {
-        let data = crate::fonts::INTER_REGULAR.to_vec();
+        let data = crate::fonts::PLEX_REGULAR.to_vec();
         let mut font = UnicodeFont::new(data.clone(), 0).unwrap();
         let hex = font.encode("Ж");
         assert_eq!(hex.len(), 6, "{hex}");
@@ -1268,10 +1268,10 @@ mod tests {
     #[test]
     fn text_falls_back_per_character_and_bold_without_a_bold_face_is_stroked() {
         let regular =
-            UnicodeFont::with_role(crate::fonts::INTER_REGULAR.to_vec(), 0, FontRole::Regular)
+            UnicodeFont::with_role(crate::fonts::PLEX_REGULAR.to_vec(), 0, FontRole::Regular)
                 .unwrap();
         let fallback = UnicodeFont::with_role(
-            crate::fonts::CASCADIA_MONO.to_vec(),
+            crate::fonts::MONO_REGULAR.to_vec(),
             0,
             FontRole::Fallback(0),
         )

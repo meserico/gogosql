@@ -2,7 +2,7 @@
 //! interface thread.
 //!
 //! **Facade** (GoF): one place owns the rules every view follows for its files: the work runs as
-//! a background task (so it shows in the Task Center and a failure is reported once, with its
+//! a background task (so it shows in the Task center and a failure is reported once, with its
 //! code), writes go through a temporary file renamed into place, loads are capped, and images
 //! are decoded with explicit limits.
 

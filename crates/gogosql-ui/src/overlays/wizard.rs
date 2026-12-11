@@ -91,17 +91,13 @@ pub fn header(
     let p = Palette::of(ui.ctx());
     let steps = *switch.view == WizardView::Steps;
     ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(t(title_key))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t(title_key)).font(crate::theme::font::title()));
         if steps {
             ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
                     RichText::new(tf("Wizard_StepOf", &[&number, &count]))
                         .size(12.0)
-                        .color(p.muted),
+                        .color(p.ink_muted),
                 );
             });
         }
@@ -206,7 +202,7 @@ pub fn summary<L: AsRef<str>, V: AsRef<str>>(ui: &mut Ui, lines: &[(L, V)]) {
             .spacing([16.0, 6.0])
             .show(ui, |ui| {
                 for (label, value) in lines {
-                    ui.label(RichText::new(label.as_ref()).color(p.muted));
+                    ui.label(RichText::new(label.as_ref()).color(p.ink_muted));
                     ui.add(egui::Label::new(value.as_ref()).wrap());
                     ui.end_row();
                 }

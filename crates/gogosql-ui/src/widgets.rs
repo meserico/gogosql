@@ -1,118 +1,53 @@
-//! The shell's own controls: the accent button, icon buttons, cards, toolbars, badges and the
-//! gradient painting they share.
+//! The shell's own controls: the filled buttons (Run, a dialog's confirm), icon buttons, cards,
+//! toolbars, badges, rows and choice controls, all painted from the design system's role tokens
+//! in [`crate::theme`].
 
-use crate::theme::{self, Palette};
-use egui::epaint::{Mesh, Shadow, Vertex, WHITE_UV};
+use crate::theme::{self, Palette, font};
 use egui::{
-    Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, Response,
-    RichText, Sense, Stroke, StrokeKind, Ui, Vec2, Widget, WidgetText,
+    Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Response, RichText, Sense,
+    Stroke, StrokeKind, Ui, Vec2, Widget, WidgetText,
 };
 
-/// Paints `rect` with a gradient running from its top-left to its bottom-right corner,
-/// with rounded corners.
-pub fn paint_gradient(
-    painter: &egui::Painter,
-    rect: Rect,
-    radius: f32,
-    stops: &[(f32, Color32)],
-    opacity: f32,
-) {
-    let t_at = |p: Pos2| {
-        let x = (p.x - rect.left()) / rect.width().max(1.0);
-        let y = (p.y - rect.top()) / rect.height().max(1.0);
-        (x + y) * 0.5
-    };
-    let color_at = |p: Pos2| theme::gradient_at(stops, t_at(p)).gamma_multiply(opacity);
-    let mut mesh = Mesh::default();
-    let radius = radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
-    if radius <= 0.5 {
-        // A plain rectangle, subdivided horizontally so a three-stop gradient keeps its middle.
-        let columns = 48;
-        for i in 0..=columns {
-            let x = rect.left() + rect.width() * i as f32 / columns as f32;
-            for y in [rect.top(), rect.bottom()] {
-                let p = Pos2::new(x, y);
-                mesh.vertices.push(Vertex {
-                    pos: p,
-                    uv: WHITE_UV,
-                    color: color_at(p),
-                });
-            }
-        }
-        for i in 0..columns {
-            let base = (i * 2) as u32;
-            mesh.add_triangle(base, base + 1, base + 2);
-            mesh.add_triangle(base + 1, base + 3, base + 2);
-        }
-    } else {
-        // A fan from the centre over the rounded outline.
-        let center = rect.center();
-        mesh.vertices.push(Vertex {
-            pos: center,
-            uv: WHITE_UV,
-            color: color_at(center),
-        });
-        let corners = [
-            (
-                Pos2::new(rect.right() - radius, rect.top() + radius),
-                -90.0f32,
-            ),
-            (
-                Pos2::new(rect.right() - radius, rect.bottom() - radius),
-                0.0,
-            ),
-            (
-                Pos2::new(rect.left() + radius, rect.bottom() - radius),
-                90.0,
-            ),
-            (Pos2::new(rect.left() + radius, rect.top() + radius), 180.0),
-        ];
-        let steps = 8;
-        for (c, start) in corners {
-            for s in 0..=steps {
-                let a = (start + 90.0 * s as f32 / steps as f32).to_radians();
-                let p = Pos2::new(c.x + radius * a.cos(), c.y + radius * a.sin());
-                mesh.vertices.push(Vertex {
-                    pos: p,
-                    uv: WHITE_UV,
-                    color: color_at(p),
-                });
-            }
-        }
-        let n = mesh.vertices.len() as u32 - 1;
-        for i in 1..=n {
-            let next = if i == n { 1 } else { i + 1 };
-            mesh.add_triangle(0, i, next);
-        }
-    }
-    painter.add(egui::Shape::mesh(mesh));
+/// The keyboard focus ring: 2 px, 1 px away from the control.
+pub fn focus_ring(ui: &Ui, rect: Rect, radius: u8) {
+    let p = Palette::of(ui.ctx());
+    ui.painter().rect_stroke(
+        rect.expand(1.0),
+        CornerRadius::same(radius.saturating_add(1)),
+        Stroke::new(theme::STROKE_FOCUS, p.focus_ring),
+        StrokeKind::Outside,
+    );
 }
 
-/// The title-bar gradient of the current theme.
-pub fn title_bar_stops(p: &Palette) -> [(f32, Color32); 3] {
-    [
-        (0.0, p.title_bar[0]),
-        (0.55, p.title_bar[1]),
-        (1.0, p.title_bar[2]),
-    ]
+/// The play triangle of the Run button, painted filled (the only filled icon of the interface).
+pub fn paint_run_glyph(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let h = size * 0.62;
+    let w = h * 0.88;
+    let points = vec![
+        Pos2::new(center.x - w * 0.42, center.y - h * 0.5),
+        Pos2::new(center.x + w * 0.58, center.y),
+        Pos2::new(center.x - w * 0.42, center.y + h * 0.5),
+    ];
+    painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
-/// The accent gradient (`GgsAccentGradientBrush`).
-pub fn accent_stops(p: &Palette) -> [(f32, Color32); 2] {
-    [(0.0, p.accent_gradient[0]), (1.0, p.accent_gradient[1])]
+/// What a filled button is for, which decides its fill: the design system allows one filled
+/// colour per view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Emphasis {
+    /// A dialog's confirm (Connect, Save, Apply): `brand_fill` with `on_brand` text.
+    Primary,
+    /// Run and its variants: `run` with `on_run` text and the filled play glyph.
+    Run,
 }
 
-/// A soft drop shadow under a rounded rectangle.
-pub fn paint_shadow(painter: &egui::Painter, rect: Rect, radius: u8, shadow: Shadow) {
-    painter.add(shadow.as_shape(rect, CornerRadius::same(radius)));
-}
-
-/// `Button.Accent`: the one button in a view carrying the action the user came for.
+/// The one filled button of a view: a dialog's confirm or, with [`AccentButton::run`], Run.
 pub struct AccentButton<'a> {
     icon: Option<&'a str>,
     text: String,
     enabled: bool,
     min_width: f32,
+    emphasis: Emphasis,
 }
 
 impl<'a> AccentButton<'a> {
@@ -122,10 +57,18 @@ impl<'a> AccentButton<'a> {
             text: text.into(),
             enabled: true,
             min_width: 0.0,
+            emphasis: Emphasis::Primary,
         }
     }
     pub fn icon(mut self, icon: &'a str) -> Self {
         self.icon = Some(icon);
+        self
+    }
+    /// Run (and Run selection, Run script…): the orange fill and the filled play glyph, which
+    /// replaces any icon given.
+    pub fn run(mut self) -> Self {
+        self.emphasis = Emphasis::Run;
+        self.icon = None;
         self
     }
     pub fn enabled(mut self, enabled: bool) -> Self {
@@ -141,16 +84,29 @@ impl<'a> AccentButton<'a> {
 impl Widget for AccentButton<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let p = Palette::of(ui.ctx());
-        let font = FontId::new(13.0, theme::semibold_family());
-        let label = match self.icon {
-            Some(icon) => format!("{icon}  {}", self.text),
-            None => self.text.clone(),
+        let run = self.emphasis == Emphasis::Run;
+        let font = if run {
+            FontId::new(12.0, theme::semibold_family())
+        } else {
+            font::label()
         };
-        // PLACEHOLDER: the text takes the colour given when it is painted (`on_accent`).
+        let label = match (run, self.icon) {
+            (false, Some(icon)) => format!("{icon}  {}", self.text),
+            _ => self.text.clone(),
+        };
+        // PLACEHOLDER: the text takes the colour given when it is painted.
         let galley = ui
             .painter()
             .layout_no_wrap(label, font, Color32::PLACEHOLDER);
-        let size = Vec2::new((galley.size().x + 32.0).max(self.min_width), 30.0);
+        let glyph = if run {
+            theme::ICON_SIZE + theme::SPACE_1
+        } else {
+            0.0
+        };
+        let size = Vec2::new(
+            (galley.size().x + glyph + 2.0 * theme::SPACE_3).max(self.min_width),
+            theme::CONTROL_HEIGHT,
+        );
         let sense = if self.enabled {
             Sense::click()
         } else {
@@ -167,39 +123,39 @@ impl Widget for AccentButton<'_> {
                 self.enabled && response.hovered(),
                 crate::motion::Speed::Quick,
             );
-            let pressed = self.enabled && response.is_pointer_button_down_on();
-            let opacity = if !self.enabled {
-                0.45
-            } else if pressed {
-                0.82
-            } else {
-                1.0 - 0.06 * hovered
-            };
+            let radius = CornerRadius::same(theme::RADIUS_SM);
             let painter = ui.painter();
-            if self.enabled {
-                // The glow lifts with the hover.
-                let shadow = Shadow {
-                    offset: [0, 2 + (2.0 * hovered).round() as i8],
-                    blur: 8 + (6.0 * hovered).round() as u8,
-                    spread: 0,
-                    color: p.accent_glow.gamma_multiply(0.6 + 0.4 * hovered),
-                };
-                paint_shadow(painter, rect, theme::CONTROL_RADIUS, shadow);
+            let fg = if !self.enabled {
+                // Disabled: no fill, the outline and the disabled ink.
+                painter.rect_stroke(
+                    rect,
+                    radius,
+                    Stroke::new(theme::STROKE_HAIRLINE, p.border),
+                    StrokeKind::Inside,
+                );
+                p.ink_disabled
+            } else if run {
+                painter.rect_filled(rect, radius, theme::lerp_color(p.run, p.run_hover, hovered));
+                p.on_run
+            } else {
+                let lit = theme::lerp_color(p.brand_fill, p.brand_ink, 0.25);
+                painter.rect_filled(rect, radius, theme::lerp_color(p.brand_fill, lit, hovered));
+                p.on_brand
+            };
+            let left = rect.center().x - (galley.size().x + glyph) * 0.5;
+            if run {
+                paint_run_glyph(
+                    painter,
+                    Pos2::new(left + theme::ICON_SIZE * 0.5, rect.center().y),
+                    theme::ICON_SIZE,
+                    fg,
+                );
             }
-            paint_gradient(
-                painter,
-                rect,
-                theme::CONTROL_RADIUS as f32,
-                &accent_stops(p),
-                opacity,
-            );
-            let text_pos = rect.center() - galley.size() * 0.5;
-            painter.galley(
-                text_pos,
-                galley,
-                p.on_accent
-                    .gamma_multiply(if self.enabled { 1.0 } else { 0.8 }),
-            );
+            let text_pos = Pos2::new(left + glyph, rect.center().y - galley.size().y * 0.5);
+            painter.galley(text_pos, galley, fg);
+            if response.has_focus() {
+                focus_ring(ui, rect, theme::RADIUS_SM);
+            }
         }
         if self.enabled {
             response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -215,7 +171,7 @@ pub fn button(ui: &mut Ui, icon: Option<&str>, text: &str) -> Response {
         Some(i) => format!("{i}  {text}"),
         None => text.to_string(),
     };
-    ui.add(egui::Button::new(label).min_size(Vec2::new(0.0, 28.0)))
+    ui.add(egui::Button::new(label).min_size(Vec2::new(0.0, theme::CONTROL_HEIGHT)))
 }
 
 /// A plain button that can be disabled.
@@ -226,16 +182,29 @@ pub fn button_enabled(ui: &mut Ui, enabled: bool, icon: Option<&str>, text: &str
     };
     ui.add_enabled(
         enabled,
-        egui::Button::new(label).min_size(Vec2::new(0.0, 28.0)),
+        egui::Button::new(label).min_size(Vec2::new(0.0, theme::CONTROL_HEIGHT)),
     )
 }
 
+/// How an icon button is drawn at rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IconStyle {
+    /// Ghost: no chrome until the pointer is over it.
+    Ghost,
+    /// Loses data (Stop, Delete, Rollback): `danger` on its soft fill when hovered, never a
+    /// solid red.
+    Danger,
+    /// The characteristic, non-primary action (Explain plan): outlined in `brand_ink`.
+    Brand,
+}
+
 /// `Button.Icon`: the icon carries the meaning, so the chrome stays out of the way until the
-/// pointer is over it. Every icon button takes a tooltip.
+/// pointer is over it. Icons are `ink_muted` at rest and `ink` on hover, unless the button is
+/// given a role colour. Every icon button takes a tooltip.
 pub struct IconButton<'a> {
     icon: &'a str,
     tooltip: String,
-    danger: bool,
+    style: IconStyle,
     enabled: bool,
     selected: bool,
     color: Option<Color32>,
@@ -247,15 +216,20 @@ impl<'a> IconButton<'a> {
         Self {
             icon,
             tooltip: tooltip.into(),
-            danger: false,
+            style: IconStyle::Ghost,
             enabled: true,
             selected: false,
             color: None,
-            size: Vec2::new(28.0, 26.0),
+            size: Vec2::splat(theme::CONTROL_HEIGHT),
         }
     }
     pub fn danger(mut self) -> Self {
-        self.danger = true;
+        self.style = IconStyle::Danger;
+        self
+    }
+    /// Outlined in the brand violet: the view's characteristic action (Explain plan).
+    pub fn brand(mut self) -> Self {
+        self.style = IconStyle::Brand;
         self
     }
     pub fn enabled(mut self, enabled: bool) -> Self {
@@ -298,47 +272,56 @@ impl Widget for IconButton<'_> {
                 hovered || self.selected,
                 crate::motion::Speed::Quick,
             );
-            if response.has_focus() {
-                // Keyboard focus ring.
-                ui.painter().rect_stroke(
+            let radius = CornerRadius::same(theme::RADIUS_SM);
+            let painter = ui.painter();
+            let rest = match self.style {
+                IconStyle::Brand => p.brand_ink,
+                _ => self.color.unwrap_or(p.ink_muted),
+            };
+            if self.style == IconStyle::Brand {
+                let stroke = if self.enabled { p.brand_ink } else { p.border };
+                painter.rect_stroke(
                     rect,
-                    CornerRadius::same(theme::CONTROL_RADIUS),
-                    Stroke::new(2.0, p.accent),
-                    egui::StrokeKind::Inside,
+                    radius,
+                    Stroke::new(theme::STROKE_HAIRLINE, stroke),
+                    StrokeKind::Inside,
                 );
             }
-            let painter = ui.painter();
-            let mut fg = self.color.unwrap_or(p.foreground);
+            let mut fg = rest;
             if lit > 0.0 {
-                let fill = if self.danger && hovered {
-                    p.danger
+                let danger = self.style == IconStyle::Danger && hovered;
+                let fill = if danger {
+                    p.danger_soft
                 } else if self.selected {
                     p.accent_soft
                 } else {
-                    p.hover
+                    p.surface_hover
                 };
                 // Fades in on hover and out on leave.
-                painter.rect_filled(
-                    rect,
-                    CornerRadius::same(theme::CONTROL_RADIUS),
-                    fill.gamma_multiply(lit),
-                );
-                if self.danger && hovered {
-                    fg = theme::ON_DANGER;
+                painter.rect_filled(rect, radius, fill.gamma_multiply(lit));
+                fg = if danger {
+                    p.danger
                 } else if self.selected {
-                    fg = p.accent;
-                }
+                    p.accent
+                } else if self.color.is_none() && self.style == IconStyle::Ghost {
+                    theme::lerp_color(rest, p.ink, lit)
+                } else {
+                    rest
+                };
             }
             if !self.enabled {
-                fg = fg.gamma_multiply(0.35);
+                fg = p.ink_disabled;
             }
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 self.icon,
-                FontId::proportional(16.0),
+                FontId::proportional(theme::ICON_SIZE),
                 fg,
             );
+            if response.has_focus() {
+                focus_ring(ui, rect, theme::RADIUS_SM);
+            }
         }
         let response = if self.enabled {
             response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -353,20 +336,22 @@ impl Widget for IconButton<'_> {
     }
 }
 
-/// `Border.Card`: the rounded, faintly tinted surface everything grouped sits on.
+/// `Border.Card`: the raised surface everything grouped sits on (no shadow: only what floats
+/// has one).
 pub fn card_frame(p: &Palette) -> Frame {
     Frame::new()
-        .fill(p.card)
+        .fill(p.surface_raised)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
         .inner_margin(Margin::same(12))
 }
 
-/// `Border.Toolbar`: one row above a grid or a diagram, low contrast.
+/// `Border.Toolbar`: one row above an editor, a grid or a diagram, on the panel surface; with
+/// its 28 px controls it is the design system's 40 px toolbar.
 pub fn toolbar_frame(p: &Palette) -> Frame {
     Frame::new()
-        .fill(p.card)
-        .inner_margin(Margin::symmetric(6, 4))
+        .fill(p.surface)
+        .inner_margin(Margin::symmetric(theme::SPACE_2 as i8, 6))
 }
 
 /// Paints the toolbar's bottom border once the toolbar has been laid out.
@@ -375,7 +360,7 @@ pub fn toolbar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     let response = toolbar_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().item_spacing.x = theme::SPACE_1;
             add(ui);
         });
     });
@@ -401,17 +386,43 @@ pub fn toolbar_separator(ui: &mut Ui) {
 
 /// `TextBlock.SectionHeader`.
 pub fn section_header(ui: &mut Ui, text: impl Into<String>) -> Response {
-    ui.label(
-        RichText::new(text.into())
-            .family(theme::semibold_family())
-            .size(13.0),
-    )
+    ui.label(RichText::new(text.into()).font(font::heading()))
+}
+
+/// `TextBlock.Overline`: a panel's header (EXPLORER, PROPERTIES), 11/600 upper case in
+/// `ink_muted`, the only upper-case text of the interface. The caller passes the sentence-case
+/// label; it is upper-cased only where it is painted, so translations keep one spelling and
+/// screen readers hear the words, not letters.
+pub fn overline(ui: &mut Ui, text: &str) -> Response {
+    let p = Palette::of(ui.ctx());
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_uppercase(),
+        egui::TextFormat {
+            font_id: font::overline(),
+            extra_letter_spacing: 0.66,
+            color: p.ink_muted,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = f32::INFINITY;
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    ui.painter().galley(rect.min, galley, p.ink_muted);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    response
 }
 
 /// `TextBlock.FieldHint`: quieter than the label, always there.
 pub fn hint(ui: &mut Ui, text: impl Into<String>) -> Response {
     let p = Palette::of(ui.ctx());
-    ui.add(egui::Label::new(RichText::new(text.into()).size(11.0).color(p.muted)).wrap())
+    ui.add(
+        egui::Label::new(
+            RichText::new(text.into())
+                .font(font::caption())
+                .color(p.ink_muted),
+        )
+        .wrap(),
+    )
 }
 
 /// Outlines a field whose value is not valid in the danger colour, over its own frame.
@@ -419,8 +430,8 @@ pub fn invalid_outline(ui: &Ui, field: &Response) {
     let p = Palette::of(ui.ctx());
     ui.painter().rect_stroke(
         field.rect,
-        CornerRadius::same(theme::CONTROL_RADIUS),
-        egui::Stroke::new(1.5, p.danger),
+        CornerRadius::same(theme::RADIUS_SM),
+        egui::Stroke::new(theme::STROKE_HAIRLINE, p.danger),
         egui::StrokeKind::Inside,
     );
 }
@@ -436,30 +447,57 @@ pub fn placeholder(ui: &mut Ui, text: impl Into<String>) {
     let p = Palette::of(ui.ctx());
     let text = text.into();
     ui.centered_and_justified(|ui| {
-        ui.add(egui::Label::new(RichText::new(text).color(p.muted)).wrap());
+        ui.add(egui::Label::new(RichText::new(text).color(p.ink_muted)).wrap());
     });
 }
 
-/// A small rounded badge: environment, read-only, unread count.
+/// A small pill: environment, read-only, unread count. `fill` is the soft fill of `fg`'s role.
 pub fn badge(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) -> Response {
-    let font = FontId::proportional(10.5);
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
-    let size = Vec2::new(galley.size().x + 12.0, 17.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), badge_font(), fg);
+    let size = Vec2::new(galley.size().x + 2.0 * theme::SPACE_2, 18.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(theme::RADIUS_PILL), fill);
     ui.painter()
         .galley(rect.center() - galley.size() * 0.5, galley, fg);
     response
 }
 
-/// A soft badge: tinted background, coloured text.
+/// Captions of badges: 11 px, medium.
+fn badge_font() -> FontId {
+    FontId::new(11.0, theme::medium_family())
+}
+
+/// `StatusBadge`: a state said in words, with a dot in the state's colour on its soft fill
+/// (connected, warning, error, information). The colour never speaks alone.
 pub fn soft_badge(ui: &mut Ui, text: &str, color: Color32) -> Response {
-    badge(ui, text, color.gamma_multiply(0.16), color)
+    let p = Palette::of(ui.ctx());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), badge_font(), color);
+    let dot = 6.0;
+    let size = Vec2::new(
+        galley.size().x + dot + theme::SPACE_1 + 2.0 * theme::SPACE_2,
+        20.0,
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_PILL), p.soft(color));
+    let center = Pos2::new(rect.left() + theme::SPACE_2 + dot * 0.5, rect.center().y);
+    painter.circle_filled(center, dot * 0.5, color);
+    let text_pos = Pos2::new(
+        center.x + dot * 0.5 + theme::SPACE_1,
+        rect.center().y - galley.size().y * 0.5,
+    );
+    painter.galley(text_pos, galley, color);
+    response
 }
 
 /// A key combination set apart from the words describing it (`TextBlock.Shortcut`).
 pub fn shortcut_text(text: &str) -> RichText {
-    RichText::new(text).family(FontFamily::Monospace).size(12.0)
+    RichText::new(text).font(font::code_small())
 }
 
 /// An indeterminate progress bar, animated. Callers draw it only while their work runs; it
@@ -526,14 +564,14 @@ pub fn row_fill(ui: &Ui, response: &Response, selected: bool) -> Color32 {
         response.id,
         response.hovered() && !selected,
         Color32::TRANSPARENT,
-        p.hover,
+        p.surface_hover,
     );
     crate::motion::fill(
         ctx,
         response.id.with("selected"),
         selected,
         hover,
-        p.accent_soft,
+        p.surface_active,
     )
 }
 
@@ -569,7 +607,7 @@ pub fn list_row_sensing(
     });
     let fill = row_fill(ui, &response, selected);
     ui.painter()
-        .rect_filled(rect, CornerRadius::same(theme::CONTROL_RADIUS), fill);
+        .rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), fill);
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect.shrink2(Vec2::new(8.0, 3.0)))
@@ -615,15 +653,15 @@ pub fn outline(ui: &Ui, rect: Rect, radius: u8, color: Color32) {
     );
 }
 
-/// `RadioButton`: an outlined circle that fills with the accent and carries a white dot when
-/// chosen. egui's own radio paints its dot in the text colour over the button fill, which in
+/// `RadioButton`: an outlined circle that fills with the accent and carries an `on_accent` dot
+/// when chosen. egui's own radio paints its dot in the text colour over the button fill, which in
 /// this palette all but disappears, so the choice could not be told from the others.
 pub fn radio(ui: &mut Ui, selected: bool, label: impl Into<String>) -> Response {
     let p = Palette::of(ui.ctx());
     let label = label.into();
-    let font = FontId::proportional(13.0);
+    let font = font::body();
     let enabled = ui.is_enabled();
-    let galley = ui.painter().layout_no_wrap(label, font, p.foreground);
+    let galley = ui.painter().layout_no_wrap(label, font, p.ink);
     let diameter = 16.0;
     let size = Vec2::new(
         diameter + 8.0 + galley.size().x,
@@ -641,16 +679,17 @@ pub fn radio(ui: &mut Ui, selected: bool, label: impl Into<String>) -> Response 
         if selected {
             ui.painter()
                 .circle_filled(center, diameter / 2.0, p.accent.gamma_multiply(alpha));
-            ui.painter().circle_filled(
-                center,
-                diameter / 5.0,
-                theme::RADIO_DOT.gamma_multiply(alpha),
-            );
+            ui.painter()
+                .circle_filled(center, diameter / 5.0, p.on_accent.gamma_multiply(alpha));
         } else {
             ui.painter().circle(
                 center,
                 diameter / 2.0 - 0.5,
-                if hovered { p.hover } else { p.button_bg },
+                if hovered {
+                    p.surface_hover
+                } else {
+                    p.surface_sunken
+                },
                 Stroke::new(1.0, if hovered { p.accent } else { p.border_strong }),
             );
         }
@@ -659,7 +698,7 @@ pub fn radio(ui: &mut Ui, selected: bool, label: impl Into<String>) -> Response 
             rect.center().y - galley.size().y / 2.0,
         );
         ui.painter()
-            .galley(text_pos, galley, p.foreground.gamma_multiply(alpha));
+            .galley(text_pos, galley, p.ink.gamma_multiply(alpha));
     }
     if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -669,17 +708,17 @@ pub fn radio(ui: &mut Ui, selected: bool, label: impl Into<String>) -> Response 
 }
 
 /// A segmented control: a few exclusive choices drawn as one rounded track whose chosen segment
-/// is filled with the accent. Announced as a group of radio buttons, each named by its label.
+/// is raised (`surface_active`, `ink`) over the sunken track. Announced as a group of radio buttons, each named by its label.
 /// Returns whether the value changed.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, choices: &[(T, &str)]) -> bool {
     let p = Palette::of(ui.ctx());
-    let font = FontId::new(12.5, theme::semibold_family());
-    let (pad, height, inset) = (12.0, 26.0, 2.0);
+    let font = font::label();
+    let (pad, height, inset) = (theme::SPACE_3, theme::CONTROL_HEIGHT, theme::SPACE_HALF);
     let widths: f32 = choices
         .iter()
         .map(|(_, label)| {
             ui.painter()
-                .layout_no_wrap(label.to_string(), font.clone(), p.foreground)
+                .layout_no_wrap(label.to_string(), font.clone(), p.ink)
                 .size()
                 .x
                 + 2.0 * pad
@@ -690,8 +729,8 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, choices: &[(T,
     let alpha = if enabled { 1.0 } else { 0.5 };
     ui.painter().rect(
         rect,
-        CornerRadius::same(theme::CONTROL_RADIUS),
-        p.button_bg,
+        CornerRadius::same(theme::RADIUS_SM),
+        p.surface_sunken,
         Stroke::new(1.0, p.border),
         StrokeKind::Inside,
     );
@@ -700,7 +739,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, choices: &[(T,
     for (i, (choice, label)) in choices.iter().enumerate() {
         let galley = ui
             .painter()
-            .layout_no_wrap(label.to_string(), font.clone(), p.foreground);
+            .layout_no_wrap(label.to_string(), font.clone(), p.ink);
         let segment = Rect::from_min_size(
             Pos2::new(x, rect.top() + inset),
             Vec2::new(galley.size().x + 2.0 * pad, height - 2.0 * inset),
@@ -712,15 +751,15 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, choices: &[(T,
             egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, *label)
         });
         let (fill, fg) = if selected {
-            (p.accent, p.on_accent)
+            (p.surface_active, p.ink)
         } else if response.hovered() && enabled {
-            (p.hover, p.foreground)
+            (p.surface_hover, p.ink)
         } else {
-            (Color32::TRANSPARENT, p.muted)
+            (Color32::TRANSPARENT, p.ink_muted)
         };
         ui.painter().rect_filled(
             segment,
-            CornerRadius::same(theme::CONTROL_RADIUS - 2),
+            CornerRadius::same(theme::RADIUS_XS),
             fill.gamma_multiply(alpha),
         );
         ui.painter().galley_with_override_text_color(
@@ -860,7 +899,11 @@ pub fn field<R>(
     add: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     let p = Palette::of(ui.ctx());
-    ui.label(RichText::new(label.into()).size(12.0).color(p.muted));
+    ui.label(
+        RichText::new(label.into())
+            .font(font::label())
+            .color(p.ink_muted),
+    );
     let r = add(ui);
     if let Some(e) = error {
         field_error(ui, e);

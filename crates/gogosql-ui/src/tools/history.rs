@@ -1,4 +1,4 @@
-//! The Query History tool: every statement that ran, newest first, searchable by text,
+//! The Query history tool: every statement that ran, newest first, searchable by text,
 //! connection or error, and one click away from a new editor.
 
 use crate::commands::AppCommand;
@@ -156,7 +156,7 @@ impl HistoryTool {
                                 )
                                 .truncate(),
                             );
-                            ui.label(RichText::new(meta.as_str()).size(11.0).color(p.muted));
+                            ui.label(RichText::new(meta.as_str()).size(11.0).color(p.ink_muted));
                         });
                     });
                     // The tooltip text is cut (and the error redacted, as the meta line's

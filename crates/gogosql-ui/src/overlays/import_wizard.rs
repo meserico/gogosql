@@ -1749,7 +1749,7 @@ impl ImportWizard {
                                 ui.label(
                                     RichText::new(tf("ExportHistory_More", &[&hidden]))
                                         .italics()
-                                        .color(p.muted),
+                                        .color(p.ink_muted),
                                 );
                             }
                             ui.end_row();
@@ -1758,7 +1758,7 @@ impl ImportWizard {
                                     match cell {
                                         Some(text) => ui.label(text.as_str()),
                                         None => ui.label(
-                                            RichText::new("NULL").italics().color(p.null_text),
+                                            RichText::new("NULL").italics().color(p.ink_faint),
                                         ),
                                     };
                                 }
@@ -1814,7 +1814,7 @@ impl ImportWizard {
         if self.model.tables_loading {
             ui.horizontal(|ui| {
                 widgets::indeterminate_bar(ui, 80.0, 4.0);
-                ui.label(RichText::new(t("Wizard_Import_LoadingTables")).color(p.muted));
+                ui.label(RichText::new(t("Wizard_Import_LoadingTables")).color(p.ink_muted));
             });
         } else if self.model.tables.is_empty() {
             widgets::hint(ui, t("Wizard_Import_NoTables"));
@@ -2047,7 +2047,7 @@ impl ImportWizard {
                         },
                     ] {
                         header.col(|ui| {
-                            ui.label(RichText::new(caption).size(12.0).color(p.muted));
+                            ui.label(RichText::new(caption).size(12.0).color(p.ink_muted));
                         });
                     }
                 })
@@ -2070,7 +2070,7 @@ impl ImportWizard {
                                 ui.label(
                                     RichText::new(mapping.inferred_label.as_str())
                                         .size(11.0)
-                                        .color(p.muted),
+                                        .color(p.ink_muted),
                                 );
                             });
                         });

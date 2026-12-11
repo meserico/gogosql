@@ -29,7 +29,7 @@ pub struct AssistantTool {
     context_preview: String,
     answer: String,
     sql: Option<String>,
-    /// The question in flight, on the task service (shown in the Task Center, cancellable).
+    /// The question in flight, on the task service (shown in the Task center, cancellable).
     waiting: Option<Pending<Reply>>,
     /// Why the answer came without the schema (its read failed), shown above it.
     note: Option<String>,
@@ -140,7 +140,7 @@ impl AssistantTool {
     pub fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
         let p = Palette::of(ui.ctx());
         if !state.settings.ext.ai.enabled {
-            ui.label(RichText::new(t("Assistant_Disabled")).color(p.muted));
+            ui.label(RichText::new(t("Assistant_Disabled")).color(p.ink_muted));
             if widgets::button(ui, None, t("Menu_Tools_Preferences")).clicked() {
                 state.send(AppCommand::ShowPreferences);
             }
@@ -183,7 +183,7 @@ impl AssistantTool {
             ui.label(
                 RichText::new(t("Assistant_UsingContext"))
                     .size(11.0)
-                    .color(p.muted),
+                    .color(p.ink_muted),
             );
             ui.label(
                 RichText::new(self.context_preview.as_str())

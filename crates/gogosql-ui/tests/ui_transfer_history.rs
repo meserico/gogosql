@@ -1,5 +1,5 @@
 //! Headless UI tests of the transfer histories, which live inside the export and import wizards:
-//! the Tools menu offers only Import Data… and Export Data…, the wizard's switch shows the
+//! the Tools menu offers only Import data… and Export data…, the wizard's switch shows the
 //! history with its count, Remove from the history and Clear the history (asked first) rewrite
 //! it, and Repeat or Open definition… loads a transfer back into the same wizard.
 
@@ -146,8 +146,8 @@ fn the_tools_menu_offers_only_import_and_export() {
     common::enter_last_session(&mut h);
     h.get_by_role_and_label(Role::Button, "Tools").click();
     h.run_steps(4);
-    assert!(common::shows(&h, "Import Data…"));
-    assert!(common::shows(&h, "Export Data…"));
+    assert!(common::shows(&h, "Import data…"));
+    assert!(common::shows(&h, "Export data…"));
     for gone in ["Recent exports", "Recent imports"] {
         assert!(
             !common::shows(&h, gone),

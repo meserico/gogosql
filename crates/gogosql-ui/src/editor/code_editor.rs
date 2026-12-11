@@ -764,7 +764,7 @@ impl CodeEditor {
             keywords.content_id().hash(&mut h);
             splitter.hash(&mut h);
             layout_font.size.to_bits().hash(&mut h);
-            [p.foreground, p.syntax_keyword, p.syntax_comment, p.warning].hash(&mut h);
+            [p.ink, p.syn_keyword, p.syn_comment, p.warning].hash(&mut h);
             h.finish()
         };
         let mut highlight = move |_: &Ui, text: &str| {
@@ -904,7 +904,7 @@ impl CodeEditor {
                 origin,
                 to_char(*s),
                 to_char(*e),
-                Mark::Fill(p.accent.gamma_multiply(0.12)),
+                Mark::Fill(p.accent_soft),
             );
         }
         if let Some((s, e)) = self.decorations.current_statement {
@@ -943,14 +943,7 @@ impl CodeEditor {
         {
             for b in [open, close] {
                 let c = to_char(b);
-                paint(
-                    &painter,
-                    galley,
-                    origin,
-                    c,
-                    c + 1,
-                    Mark::Box(p.syntax_keyword),
-                );
+                paint(&painter, galley, origin, c, c + 1, Mark::Box(p.syn_keyword));
             }
         }
         let response = &out.response;
@@ -977,7 +970,7 @@ impl CodeEditor {
                         ui.label(
                             RichText::new(t("Editor_CtrlClickToOpen"))
                                 .size(11.0)
-                                .color(p.muted),
+                                .color(p.ink_muted),
                         );
                     });
                 }
@@ -1083,7 +1076,7 @@ impl CodeEditor {
                 None if matches.is_empty() => t("Editor_FindNoMatches").to_string(),
                 None => tf("Editor_FindTotal", &[&matches.len()]),
             };
-            ui.label(RichText::new(counter).size(12.0).color(p.muted));
+            ui.label(RichText::new(counter).size(12.0).color(p.ink_muted));
             if self.find.replace {
                 widgets::toolbar_separator(ui);
                 let replace_name = t("Editor_ReplacePlaceholder");
@@ -1547,7 +1540,7 @@ impl CodeEditor {
                     .fill(p.surface)
                     .stroke(Stroke::new(1.0, p.border))
                     .corner_radius(CornerRadius::same(8))
-                    .shadow(p.float_shadow())
+                    .shadow(p.popup_shadow())
                     .inner_margin(Margin::same(4))
                     .show(ui, |ui| {
                         ui.set_width(320.0);
@@ -1575,7 +1568,7 @@ impl CodeEditor {
                                                         ui.label(
                                                             RichText::new(detail)
                                                                 .size(11.0)
-                                                                .color(p.muted),
+                                                                .color(p.ink_muted),
                                                         );
                                                     },
                                                 );
@@ -1634,11 +1627,11 @@ fn kind_icon(kind: CompletionItemKind) -> &'static str {
 
 fn kind_color(kind: CompletionItemKind, p: &Palette) -> Color32 {
     match kind {
-        CompletionItemKind::Keyword => p.syntax_keyword,
+        CompletionItemKind::Keyword => p.syn_keyword,
         CompletionItemKind::Table => p.accent,
         CompletionItemKind::Column => p.success,
         CompletionItemKind::Alias => p.warning,
-        CompletionItemKind::Schema => p.muted,
+        CompletionItemKind::Schema => p.ink_muted,
     }
 }
 

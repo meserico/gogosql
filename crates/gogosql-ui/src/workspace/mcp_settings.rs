@@ -40,7 +40,7 @@ pub fn mcp_settings_ui(ui: &mut egui::Ui, state: &AppState, mcp: &mut McpSetting
         }
     });
     if !mcp.enabled() {
-        ui.colored_label(palette.muted, t("Mcp_DisabledNote"));
+        ui.colored_label(palette.ink_muted, t("Mcp_DisabledNote"));
         return;
     }
 
@@ -55,11 +55,11 @@ pub fn mcp_settings_ui(ui: &mut egui::Ui, state: &AppState, mcp: &mut McpSetting
         t("Mcp_ProcNoteTitle"),
         None,
         |ui| {
-            ui.label(egui::RichText::new(t("Mcp_ProcNoteIntro")).color(palette.muted));
+            ui.label(egui::RichText::new(t("Mcp_ProcNoteIntro")).color(palette.ink_muted));
             for (engine, key) in PROCEDURE_NOTES {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(engine).strong());
-                    ui.label(egui::RichText::new(t(key)).color(palette.muted));
+                    ui.label(egui::RichText::new(t(key)).color(palette.ink_muted));
                 });
             }
             // What each ODBC driver answered to SQL_MODE_READ_ONLY on its last MCP read.

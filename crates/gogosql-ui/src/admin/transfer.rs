@@ -360,11 +360,7 @@ impl Overlay for TransferData {
         }
         let busy = self.running.is_some() || self.loading.is_some();
 
-        ui.label(
-            RichText::new(t("Admin_TransferData"))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t("Admin_TransferData")).font(theme::font::title()));
         ui.label(
             RichText::new(tf(
                 "Transfer_From",
@@ -373,7 +369,7 @@ impl Overlay for TransferData {
                     &self.nodes.len(),
                 ],
             ))
-            .color(p.muted),
+            .color(p.ink_muted),
         );
         ui.add_space(8.0);
         egui::Grid::new("transfer_form")

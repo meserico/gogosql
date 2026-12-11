@@ -660,7 +660,7 @@ impl ConnectionEditor {
             RichText::new(t("Connection_Engine"))
                 .size(12.0)
                 .family(theme::semibold_family())
-                .color(p.muted),
+                .color(p.ink_muted),
         );
         let current = self
             .provider
@@ -891,7 +891,7 @@ impl ConnectionEditor {
             Status::Working(m) => (p.accent, icons::TASKS, m.as_str(), ""),
             Status::Succeeded(title, m) => (p.success, icons::SUCCESS, title.as_str(), m.as_str()),
             Status::Failed(title, m) => (p.danger, icons::ERROR, title.as_str(), m.as_str()),
-            Status::None => (p.muted, "", "", ""),
+            Status::None => (p.ink_muted, "", "", ""),
         };
         let right = 340.0;
         let room = (ui.available_width() - right).max(60.0);
@@ -992,7 +992,7 @@ fn import_summary(
         .map(|e| t(e.display_name_key()).to_string())
         .unwrap_or_else(|| provider.as_str().to_string());
     let (key, color) = if current == Some(provider) {
-        ("ConnectionImport_Engine", p.foreground)
+        ("ConnectionImport_Engine", p.ink)
     } else {
         ("ConnectionImport_SwitchEngine", p.warning)
     };
@@ -1003,7 +1003,7 @@ fn import_summary(
             RichText::new(text)
                 .family(theme::semibold_family())
                 .size(12.5)
-                .color(p.muted),
+                .color(p.ink_muted),
         );
     };
     heading(ui, t("ConnectionImport_Recognised").to_string());
@@ -1031,7 +1031,7 @@ fn import_summary(
                     ui.label(
                         RichText::new(format!("{}  {}", icons::WARNING, item.key)).color(p.warning),
                     );
-                    ui.label(RichText::new(t(item.reason.key())).color(p.muted));
+                    ui.label(RichText::new(t(item.reason.key())).color(p.ink_muted));
                     ui.end_row();
                 }
             });
@@ -1045,7 +1045,7 @@ fn environment_picker(ui: &mut Ui, current: &mut ConnectionEnvironment) {
     let height = 34.0;
     let width = ui.available_width().min(480.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    let radius = egui::CornerRadius::same(theme::CONTROL_RADIUS);
+    let radius = egui::CornerRadius::same(theme::RADIUS_SM);
     ui.painter().rect(
         rect,
         radius,
@@ -1079,9 +1079,9 @@ fn environment_picker(ui: &mut Ui, current: &mut ConnectionEnvironment) {
             // Dark themes use light environment colours: dark text keeps the contrast.
             (color, if p.dark { p.surface } else { p.on_accent })
         } else if response.hovered() {
-            (p.hover, p.foreground)
+            (p.surface_hover, p.ink)
         } else {
-            (egui::Color32::TRANSPARENT, p.foreground)
+            (egui::Color32::TRANSPARENT, p.ink)
         };
         ui.painter()
             .rect_filled(r, egui::CornerRadius::same(6), fill);
@@ -1144,7 +1144,7 @@ impl Overlay for ConnectionEditor {
                 if let Status::Failed(title, message) = &me.status {
                     let p = Palette::of(ui.ctx());
                     egui::Frame::new()
-                        .fill(p.danger.gamma_multiply(0.1))
+                        .fill(p.danger_soft)
                         .stroke(egui::Stroke::new(1.0, p.danger.gamma_multiply(0.4)))
                         .corner_radius(egui::CornerRadius::same(10))
                         .inner_margin(egui::Margin::same(10))

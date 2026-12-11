@@ -211,12 +211,12 @@ impl ReferencedRecord {
 
     fn contents(&mut self, ui: &mut Ui) {
         let p = Palette::of(ui.ctx());
-        ui.label(RichText::new(&self.lookup).size(12.0).color(p.muted));
+        ui.label(RichText::new(&self.lookup).size(12.0).color(p.ink_muted));
         ui.label(
             RichText::new(&self.sql)
                 .monospace()
                 .size(11.0)
-                .color(p.muted),
+                .color(p.ink_muted),
         )
         .on_hover_text(&self.sql);
         ui.separator();
@@ -248,7 +248,7 @@ impl ReferencedRecord {
                                     RichText::new(name).family(crate::theme::semibold_family()),
                                 );
                                 if value.is_null() {
-                                    ui.label(RichText::new("NULL").italics().color(p.null_text));
+                                    ui.label(RichText::new("NULL").italics().color(p.ink_faint));
                                 } else {
                                     // Cut as the grid cuts a cell: a huge value never
                                     // lays out whole every frame.

@@ -50,7 +50,7 @@ The start screen and the place where sessions are managed.
 ## Sessions panel
 
 - **Where:** View > Sessions; in the default layout it has its own group at the top of the left
-  column, above Object Explorer and Connections.
+  column, above Object explorer and Connections.
 - **How:**
   - A tree with each session (colour, name, a tick on the current one); unfolding one shows the
     number of connections and tabs, its connections and its tabs.
@@ -65,8 +65,7 @@ The start screen and the place where sessions are managed.
 - Each session has one of eight colours (Blue, Teal, Green, Amber, Orange, Red, Pink, Violet),
   lighter in the dark theme. A new or duplicated session takes the first colour no other session
   uses; sessions saved by older versions get one by position.
-- The colour draws a thin strip along the bottom of the title bar (with a faint hairline above it,
-  so every colour stays visible on the title bar's blue), rings the title-bar selector,
+- The colour fills the dot of the title-bar selector,
   tints the session's segment at the left of the status bar (a click on it shows every session)
   and marks the session's card and tree entry.
 - The window title (taskbar) reads "GoGoSql — <session name>".
@@ -84,7 +83,7 @@ The start screen and the place where sessions are managed.
 
 - **Each session has its own connections.** Its saved connections (and their stored passwords,
   kept by connection), its connection folders (nested, empty and closed ones included), its
-  open connections, its explorer layout and its tabs belong to it alone: the Object Explorer,
+  open connections, its explorer layout and its tabs belong to it alone: the Object explorer,
   the Connections panel, Open anything, the connection pickers (schema and data compare,
   multi-server query, dashboards, reports, the transfer wizards), Export and Import connections
   and the MCP server all see the session in front only. A connection saved, imported or put in
@@ -106,7 +105,7 @@ The start screen and the place where sessions are managed.
   owns its connection (the one in front when it was saved), and a due task reads its connection
   from that session's file in the background, then applies that connection's safety rules
   before it runs. Tasks saved before sessions had their own connections are given their
-  session once, by looking their connection up across every session's file. The Task Center
+  session once, by looking their connection up across every session's file. The Task center
   names a task's connection even when another session owns it.
 - **How:**
   - Switching keeps the session you leave as it is; the tabs of the new one come back.
@@ -137,8 +136,8 @@ The start screen and the place where sessions are managed.
   be read…").
 
 ## Minimized tool panels
-- **Where:** the tabs of the tool panels (Object Explorer, Connections, Sessions, Properties,
-  Messages, Query History, Notifications and the others). Document tabs keep their close button.
+- **Where:** the tabs of the tool panels (Object explorer, Connections, Sessions, Properties,
+  Messages, Query history, Notifications and the others). Document tabs keep their close button.
 - **How:**
   - A tool panel's tab shows **Minimize** in place of the close button. Its right-click menu
     offers **Minimize**, **Move** and **Close**.
@@ -154,7 +153,7 @@ The start screen and the place where sessions are managed.
   - **Dock** in the panel's header puts it back in its group (or in a new group along its edge
     when the group is gone). The icon's right-click menu offers **Restore** and **Close**.
 - **Notes:** minimized panels and where they came from are saved with the panel layout (and with
-  each work session's layout). **Reset Layout** docks every panel again.
+  each work session's layout). **Reset layout** docks every panel again.
 
 ## Reconnecting a session's connections
 

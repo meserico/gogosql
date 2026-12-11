@@ -388,8 +388,8 @@ pub fn show(ctx: &egui::Context, area: Rect, state: &mut AppState) {
             egui::Frame::new()
                 .fill(p.surface)
                 .stroke(egui::Stroke::new(1.0, p.border))
-                .corner_radius(egui::CornerRadius::same(crate::theme::CARD_RADIUS))
-                .shadow(p.float_shadow())
+                .corner_radius(egui::CornerRadius::same(crate::theme::RADIUS_MD))
+                .shadow(p.popup_shadow())
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.set_width(width);
@@ -432,7 +432,7 @@ fn card(ui: &mut Ui, state: &mut AppState, p: &Palette) {
             let version = version_text(release);
             title(ui, &tf("Update_AvailableTitle", &[&version]), state);
             if !in_place {
-                ui.label(RichText::new(t("Update_ManualHint")).color(p.muted));
+                ui.label(RichText::new(t("Update_ManualHint")).color(p.ink_muted));
             }
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -460,7 +460,7 @@ fn card(ui: &mut Ui, state: &mut AppState, p: &Palette) {
             }
             ui.label(
                 RichText::new(format!("{:.1} MB", received as f64 / 1_048_576.0))
-                    .color(p.muted)
+                    .color(p.ink_muted)
                     .size(12.0),
             );
         }
@@ -483,7 +483,7 @@ fn card(ui: &mut Ui, state: &mut AppState, p: &Palette) {
         Phase::Failed { version } => {
             let version = version.clone();
             title(ui, &tf("Update_FailedTitle", &[&version]), state);
-            ui.label(RichText::new(t("Update_FailedMessage")).color(p.muted));
+            ui.label(RichText::new(t("Update_FailedMessage")).color(p.ink_muted));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 accent(ui, state, t("Update_Retry"), A::Retry);

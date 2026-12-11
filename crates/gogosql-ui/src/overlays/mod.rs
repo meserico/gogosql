@@ -1,6 +1,6 @@
 //! In-window overlay dialogs: a dimmed backdrop that fades in, and a rounded card fading in while
 //! it rises the last few pixels and grows the last few percent into place (see
-//! [`crate::motion`], `Gentle`). On close the backdrop fades out. Dialogs stack; only the top one
+//! [`crate::motion`], `Standard`). On close the backdrop fades out. Dialogs stack; only the top one
 //! is interactive, and Escape cancels it.
 
 /// Height of a dialog's button row. A right-to-left layout given the dialog's whole remaining
@@ -34,7 +34,6 @@ pub mod work_sessions;
 
 use crate::state::AppState;
 use crate::theme::Palette;
-use egui::epaint::Shadow;
 use egui::{CornerRadius, Id, Margin, Order, Rect, Sense, Stroke, Ui, Vec2};
 
 /// An error as a dialog shows it inline: the translated message with its `GGS-` code.
@@ -155,7 +154,7 @@ impl OverlayStack {
         self.last_now = now;
         let p = Palette::of(ctx);
         if let Some(closed_at) = self.closed_at {
-            let gone = crate::motion::since(ctx, now, closed_at, crate::motion::Speed::Gentle);
+            let gone = crate::motion::since(ctx, now, closed_at, crate::motion::Speed::Standard);
             if gone >= 1.0 {
                 self.closed_at = None;
             } else {
@@ -210,11 +209,11 @@ impl OverlayStack {
         }
 
         for (index, (id, overlay, opened_at)) in self.stack.iter_mut().enumerate() {
-            let ease = crate::motion::since(ctx, now, *opened_at, crate::motion::Speed::Gentle);
+            let ease = crate::motion::since(ctx, now, *opened_at, crate::motion::Speed::Standard);
             let layer = Id::unique(("overlay", *id));
             // An opaque backdrop never fades in: nothing behind it may show, not even for a frame.
             let fill = if overlay.opaque_backdrop() {
-                p.workbench
+                p.surface_sunken
             } else {
                 p.overlay.gamma_multiply(ease)
             };
@@ -239,15 +238,10 @@ impl OverlayStack {
                 .map(|s| s.clamp(PANES_MIN.min(limit), limit));
             let frame = |p: &Palette, margin: Margin| {
                 egui::Frame::new()
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(CornerRadius::same(crate::theme::OVERLAY_RADIUS))
-                    .shadow(Shadow {
-                        offset: [0, 24],
-                        blur: 64,
-                        spread: 0,
-                        color: p.dialog_shadow,
-                    })
+                    .fill(p.surface_raised)
+                    .stroke(Stroke::new(crate::theme::STROKE_HAIRLINE, p.border))
+                    .corner_radius(CornerRadius::same(crate::theme::RADIUS_LG))
+                    .shadow(p.dialog_shadow())
                     .inner_margin(margin)
             };
             let result = egui::Area::new(layer.with("dialog"))
@@ -285,14 +279,8 @@ impl OverlayStack {
                         );
                         let drag = ui.interact(grip, layer.with("grip"), Sense::drag());
                         let drag = drag.on_hover_cursor(egui::CursorIcon::ResizeNwSe);
-                        let stroke = Stroke::new(
-                            1.2,
-                            if drag.hovered() {
-                                p.foreground
-                            } else {
-                                p.muted
-                            },
-                        );
+                        let stroke =
+                            Stroke::new(1.2, if drag.hovered() { p.ink } else { p.ink_muted });
                         for k in [4.0, 8.0, 12.0] {
                             ui.painter().line_segment(
                                 [

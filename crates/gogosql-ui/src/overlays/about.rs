@@ -23,12 +23,8 @@ impl Overlay for About {
         ui.vertical_centered(|ui| {
             crate::show_logo(ui, 80.0);
             ui.add_space(10.0);
-            ui.label(
-                RichText::new(t("App_Title"))
-                    .size(26.0)
-                    .family(theme::bold_family()),
-            );
-            ui.label(RichText::new(t("About_Tagline")).color(p.muted));
+            ui.label(RichText::new(t("App_Title")).font(theme::font::display()));
+            ui.label(RichText::new(t("About_Tagline")).color(p.ink_muted));
         });
         ui.add_space(14.0);
         widgets::card_frame(p).show(ui, |ui| {
@@ -37,13 +33,13 @@ impl Overlay for About {
                 .num_columns(2)
                 .spacing([16.0, 6.0])
                 .show(ui, |ui| {
-                    ui.label(RichText::new(t("About_Version")).color(p.muted));
+                    ui.label(RichText::new(t("About_Version")).color(p.ink_muted));
                     ui.label(env!("CARGO_PKG_VERSION"));
                     ui.end_row();
-                    ui.label(RichText::new(t("About_Runtime")).color(p.muted));
+                    ui.label(RichText::new(t("About_Runtime")).color(p.ink_muted));
                     ui.label(concat!("Rust · egui ", env!("GOGOSQL_EGUI_VERSION")));
                     ui.end_row();
-                    ui.label(RichText::new(t("About_System")).color(p.muted));
+                    ui.label(RichText::new(t("About_System")).color(p.ink_muted));
                     ui.label(format!(
                         "{} {}",
                         std::env::consts::OS,

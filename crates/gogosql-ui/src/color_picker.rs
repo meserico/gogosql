@@ -257,8 +257,8 @@ impl ColorPicker {
             rect.min.x + self.hsv.1 * rect.width(),
             rect.min.y + (1.0 - self.hsv.2) * rect.height(),
         );
-        painter.circle_stroke(marker, 5.0, Stroke::new(2.0, p.foreground));
-        painter.circle_stroke(marker, 6.5, Stroke::new(1.0, p.card));
+        painter.circle_stroke(marker, 5.0, Stroke::new(2.0, p.ink));
+        painter.circle_stroke(marker, 6.5, Stroke::new(1.0, p.surface_raised));
         outline(&painter, rect, p, r.has_focus());
     }
 
@@ -305,7 +305,7 @@ impl ColorPicker {
         painter.rect_stroke(
             Rect::from_center_size(pos2(x, rect.center().y), vec2(5.0, rect.height() + 4.0)),
             CornerRadius::same(2),
-            Stroke::new(2.0, p.foreground),
+            Stroke::new(2.0, p.ink),
             egui::StrokeKind::Middle,
         );
         outline(&painter, rect, p, r.has_focus());
@@ -392,7 +392,11 @@ impl ColorPicker {
                 }
             }
             ui.add_space(8.0);
-            ui.label(RichText::new(hex_of(self.color)).monospace().color(p.muted));
+            ui.label(
+                RichText::new(hex_of(self.color))
+                    .monospace()
+                    .color(p.ink_muted),
+            );
         });
     }
 }
@@ -438,7 +442,7 @@ pub fn modal(
 }
 
 fn caption(ui: &mut Ui, p: &Palette, text: &str) {
-    ui.label(RichText::new(text).size(11.5).color(p.muted));
+    ui.label(RichText::new(text).size(11.5).color(p.ink_muted));
 }
 
 fn outline(painter: &egui::Painter, rect: Rect, p: &Palette, focused: bool) {

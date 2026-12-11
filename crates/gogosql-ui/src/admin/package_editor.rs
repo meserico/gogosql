@@ -234,11 +234,7 @@ impl Overlay for PackageEditor {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(120));
         }
-        ui.label(
-            RichText::new(t("Package_Editor"))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t("Package_Editor")).font(theme::font::title()));
         ui.horizontal(|ui| {
             ui.label(t("Package_Name"));
             crate::widgets::name_field(
@@ -286,7 +282,7 @@ impl Overlay for PackageEditor {
                 (t("Package_Spec"), &mut self.spec),
                 (t("Package_Body"), &mut self.body),
             ]) {
-                col.label(RichText::new(title).color(p.muted));
+                col.label(RichText::new(title).color(p.ink_muted));
                 egui::ScrollArea::both()
                     .id_salt(format!("package_{title}"))
                     .max_height(420.0)

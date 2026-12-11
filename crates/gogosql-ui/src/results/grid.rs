@@ -989,7 +989,16 @@ impl ResultGrid {
             .iter()
             .enumerate()
             .map(|(c, column)| {
-                let header = column.name.chars().count() as f32 * 7.5 + 34.0;
+                // The name (semi-bold 12), the state glyph, and the type beside it in
+                // `code_small` (6.6 px a character).
+                let kind = self.type_labels.get(c).map_or(0, |t| t.chars().count());
+                let header = column.name.chars().count() as f32 * 7.5
+                    + 34.0
+                    + if kind > 0 {
+                        kind as f32 * 6.6 + 8.0
+                    } else {
+                        0.0
+                    };
                 let sample = self
                     .result
                     .rows
@@ -1263,7 +1272,7 @@ impl ResultGrid {
             .exact_size(26.0)
             .frame(
                 egui::Frame::new()
-                    .fill(p.card)
+                    .fill(p.surface)
                     .inner_margin(egui::Margin::symmetric(10, 4)),
             )
             .show(ui, |ui| {
@@ -1274,14 +1283,14 @@ impl ResultGrid {
                     } else {
                         tf("Results_FilteredRowCount", &[&self.view.len(), &total])
                     };
-                    ui.label(RichText::new(rows_text).size(12.0));
+                    ui.label(RichText::new(rows_text).font(crate::theme::font::code_small()));
                     ui.label(
                         RichText::new(tf(
                             "Results_Elapsed",
                             &[&format_elapsed(self.result.elapsed)],
                         ))
-                        .size(12.0)
-                        .color(p.muted),
+                        .font(crate::theme::font::code_small())
+                        .color(p.ink_muted),
                     );
                     if self.result.rows.is_truncated {
                         ui.label(
@@ -1290,7 +1299,7 @@ impl ResultGrid {
                                 icons::WARNING,
                                 tf("Results_Truncated", &[&self.originals()])
                             ))
-                            .size(12.0)
+                            .font(crate::theme::font::code_small())
                             .color(p.warning),
                         );
                     }
@@ -1298,13 +1307,13 @@ impl ResultGrid {
                     if let Some(applied) = &self.applied_text {
                         ui.label(
                             RichText::new(format!("{}  {applied}", icons::SUCCESS))
-                                .size(12.0)
+                                .font(crate::theme::font::code_small())
                                 .color(p.success),
                         );
                     }
                     if !self.result.identity.is_editable() && self.editing_allowed {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(icons::LOCK).color(p.muted))
+                            ui.label(RichText::new(icons::LOCK).color(p.ink_muted))
                                 .on_hover_text(t(self.result.identity.reason.reason_key()));
                         });
                     }
@@ -1324,7 +1333,7 @@ impl ResultGrid {
                 .default_size(260.0)
                 .frame(
                     egui::Frame::new()
-                        .fill(p.surface_alt)
+                        .fill(p.surface_raised)
                         .inner_margin(egui::Margin::same(8)),
                 )
                 .show(ui, |ui| self.side_panel(ui));
@@ -1479,7 +1488,7 @@ impl ResultGrid {
         // Borrowed: the state is not needed again until the table is drawn.
         let ext = &state.settings.ext;
         let mut tool_actions: Vec<super::grid_tools::ToolAction> = Vec::new();
-        let row_height = 24.0;
+        let row_height = crate::theme::ROW_HEIGHT;
         let number_width =
             (self.total_rows().max(1).to_string().len() as f32 * 7.5 + 22.0).max(44.0);
         let mut clicked: Option<(usize, usize, bool)> = None; // view row, col, whole-row
@@ -1496,6 +1505,9 @@ impl ResultGrid {
                 let mut builder = TableBuilder::new(ui)
                     .id_salt(self.id.with(("table", self.table_generation)))
                     .striped(ext.zebra_rows)
+                    // A short results pane keeps its body inside it: the table's default
+                    // minimum height (200) would draw the last rows over the footer.
+                    .min_scrolled_height(0.0)
                     .resizable(true)
                     .auto_shrink([false, false])
                     .cell_layout(Layout::left_to_right(Align::Center))
@@ -1510,16 +1522,20 @@ impl ResultGrid {
                 }
                 let sort = self.sort;
                 builder
-                    .header(26.0, |mut header| {
+                    .header(crate::theme::CONTROL_HEIGHT, |mut header| {
                         header.col(|ui| {
-                            ui.painter()
-                                .rect_filled(ui.max_rect(), CornerRadius::ZERO, p.card);
+                            ui.painter().rect_filled(
+                                ui.max_rect(),
+                                CornerRadius::ZERO,
+                                p.grid_header,
+                            );
                         });
                         for &c in visible.iter() {
                             let column = &columns[c];
                             header.col(|ui| {
                                 let rect = ui.max_rect();
-                                ui.painter().rect_filled(rect, CornerRadius::ZERO, p.card);
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::ZERO, p.grid_header);
                                 ui.painter().line_segment(
                                     [rect.left_bottom(), rect.right_bottom()],
                                     Stroke::new(1.0, p.border),
@@ -1552,20 +1568,20 @@ impl ResultGrid {
                                 let label = format!("{pin}{state_icon}{}{arrow}", column.name);
                                 // The name and the type share the line by one rule: the name
                                 // is cut short (or the type dropped) rather than drawn under it.
-                                let type_font = FontId::proportional(10.5);
+                                let type_font = crate::theme::font::code_small();
                                 let (name_width, type_width) = ui.fonts_mut(|f| {
                                     (
                                         f.layout_no_wrap(
                                             label.clone(),
-                                            FontId::new(12.5, crate::theme::semibold_family()),
-                                            p.foreground,
+                                            FontId::new(12.0, crate::theme::semibold_family()),
+                                            p.ink,
                                         )
                                         .size()
                                         .x,
                                         f.layout_no_wrap(
                                             type_labels[c].clone(),
                                             type_font.clone(),
-                                            p.muted,
+                                            p.ink_muted,
                                         )
                                         .size()
                                         .x,
@@ -1588,7 +1604,7 @@ impl ResultGrid {
                                                 egui::Label::new(
                                                     RichText::new(label)
                                                         .family(crate::theme::semibold_family())
-                                                        .size(12.5),
+                                                        .size(12.0),
                                                 )
                                                 .truncate()
                                                 .sense(Sense::click()),
@@ -1654,7 +1670,7 @@ impl ResultGrid {
                                         Align2::RIGHT_CENTER,
                                         type_labels[c].as_str(),
                                         type_font,
-                                        p.muted,
+                                        p.ink_faint,
                                     );
                                 }
                             });
@@ -1668,9 +1684,9 @@ impl ResultGrid {
                             let deleted = self.deleted.contains(&row);
                             let inserted = is_new_row(row);
                             let row_fill = if deleted {
-                                Some(p.deleted_row)
+                                Some(p.danger_soft)
                             } else if inserted {
-                                Some(p.inserted_row)
+                                Some(p.success_soft)
                             } else {
                                 None
                             };
@@ -1681,7 +1697,8 @@ impl ResultGrid {
                                     self.id.with(("rownum", row)),
                                     Sense::click(),
                                 );
-                                ui.painter().rect_filled(rect, CornerRadius::ZERO, p.card);
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::ZERO, p.grid_header);
                                 let marker = if deleted {
                                     "−"
                                 } else if inserted {
@@ -1700,8 +1717,8 @@ impl ResultGrid {
                                     rect.right_center() - Vec2::new(8.0, 0.0),
                                     Align2::RIGHT_CENTER,
                                     number,
-                                    FontId::monospace(11.5),
-                                    p.muted,
+                                    crate::theme::font::code_small(),
+                                    p.ink_faint,
                                 );
                                 if response.clicked() {
                                     clicked = Some((view_row, 0, true));
@@ -1716,10 +1733,23 @@ impl ResultGrid {
                                         ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
                                     }
                                     if changed {
+                                        // Edited, not saved: the run tint and a run line on
+                                        // the left.
                                         ui.painter().rect_filled(
                                             rect,
                                             CornerRadius::ZERO,
-                                            p.pending_row,
+                                            p.run_soft,
+                                        );
+                                        ui.painter().rect_filled(
+                                            egui::Rect::from_min_size(
+                                                rect.min,
+                                                Vec2::new(
+                                                    crate::theme::STROKE_FOCUS,
+                                                    rect.height(),
+                                                ),
+                                            ),
+                                            CornerRadius::ZERO,
+                                            p.run,
                                         );
                                     }
                                     if let Some(tint) = self.cell_tint(row, c, p) {
@@ -1739,7 +1769,7 @@ impl ResultGrid {
                                         ui.painter().rect_filled(
                                             rect,
                                             CornerRadius::ZERO,
-                                            p.accent.gamma_multiply(0.18),
+                                            p.selection_row,
                                         );
                                     }
                                     if self
@@ -1749,7 +1779,7 @@ impl ResultGrid {
                                         ui.painter().rect_stroke(
                                             rect.shrink(0.5),
                                             CornerRadius::ZERO,
-                                            Stroke::new(1.0, p.accent),
+                                            Stroke::new(crate::theme::STROKE_FOCUS, p.accent),
                                             StrokeKind::Inside,
                                         );
                                     }
@@ -1810,7 +1840,7 @@ impl ResultGrid {
                                             if super::grid_tools::as_expression(v).is_some() {
                                                 p.accent
                                             } else {
-                                                p.foreground
+                                                p.ink
                                             },
                                         ),
                                         (Value::Null, None) => (
@@ -1819,14 +1849,14 @@ impl ResultGrid {
                                             } else {
                                                 ext.null_text.clone()
                                             },
-                                            p.null_text,
+                                            p.ink_faint,
                                         ),
                                         (v, None) => (
                                             super::grid_tools::display_with(v, ext).into_owned(),
                                             if ext.color_by_type {
                                                 super::grid_tools::type_color(v, p)
                                             } else {
-                                                p.foreground
+                                                p.ink
                                             },
                                         ),
                                     };
@@ -1862,10 +1892,13 @@ impl ResultGrid {
                                             )
                                         });
                                     }
-                                    let mut font = FontId::proportional(13.0);
-                                    if matches!(value, Value::Null) {
-                                        font = FontId::proportional(12.5);
-                                    }
+                                    // Grid cells in the monospaced `grid` style (tabular
+                                    // figures); NULL in its italic.
+                                    let font = if matches!(value, Value::Null) {
+                                        FontId::new(12.0, crate::theme::mono_italic_family())
+                                    } else {
+                                        crate::theme::font::grid()
+                                    };
                                     let painter = ui.painter_at(rect);
                                     let galley = painter.layout_no_wrap(text, font, color);
                                     let pos = if numeric && !matches!(value, Value::Null) {

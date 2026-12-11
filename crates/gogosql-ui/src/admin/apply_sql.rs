@@ -848,17 +848,13 @@ impl Overlay for ApplySql {
         let busy = self.running.is_some();
 
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(&self.title)
-                    .size(18.0)
-                    .family(theme::semibold_family()),
-            );
+            ui.label(RichText::new(&self.title).font(crate::theme::font::title()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let d = self.session.descriptor();
                 ui.label(
                     RichText::new(crate::workspace::connection_name(d))
                         .size(12.0)
-                        .color(p.muted),
+                        .color(p.ink_muted),
                 );
                 if d.environment == ConnectionEnvironment::Production {
                     widgets::soft_badge(ui, t("Environment_Production"), p.danger);
@@ -867,7 +863,7 @@ impl Overlay for ApplySql {
         });
         if let Some(m) = &self.message {
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(m).color(p.muted)).wrap());
+            ui.add(egui::Label::new(RichText::new(m).color(p.ink_muted)).wrap());
         }
         ui.add_space(8.0);
         if let Some((label, value, build)) = &mut self.input {
@@ -897,12 +893,12 @@ impl Overlay for ApplySql {
                     ],
                 ))
                 .size(12.0)
-                .color(p.muted),
+                .color(p.ink_muted),
             );
             ui.add_space(4.0);
         }
         egui::Frame::new()
-            .fill(p.surface_alt)
+            .fill(p.surface_raised)
             .stroke(egui::Stroke::new(1.0, p.border))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(8))

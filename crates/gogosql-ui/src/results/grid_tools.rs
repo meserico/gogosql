@@ -1214,7 +1214,7 @@ impl ResultGrid {
         let mut changed = false;
         let mut remove = None;
         egui::Frame::new()
-            .fill(p.card)
+            .fill(p.surface_raised)
             .inner_margin(egui::Margin::symmetric(8, 4))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1354,7 +1354,7 @@ impl ResultGrid {
                     && !sql.is_empty()
                 {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("WHERE").monospace().color(p.syntax_keyword));
+                        ui.label(RichText::new("WHERE").monospace().color(p.syn_keyword));
                         ui.add(
                             egui::Label::new(RichText::new(sql).monospace().size(12.0))
                                 .selectable(true)
@@ -1390,7 +1390,7 @@ impl ResultGrid {
                 let Some(a) = self.selection_aggregates(ui.ctx()) else {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new(t("Agg_Computing")).color(p.muted));
+                        ui.label(RichText::new(t("Agg_Computing")).color(p.ink_muted));
                     });
                     return;
                 };
@@ -1398,7 +1398,7 @@ impl ResultGrid {
                     .num_columns(2)
                     .show(ui, |ui| {
                         let mut row = |k: &str, v: String| {
-                            ui.label(RichText::new(t(k)).color(p.muted));
+                            ui.label(RichText::new(t(k)).color(p.ink_muted));
                             ui.add(egui::Label::new(v).selectable(true));
                             ui.end_row();
                         };
@@ -1450,7 +1450,7 @@ impl ResultGrid {
                 ui.label(
                     RichText::new(tf("Group_Summary", &[&shown.len(), &total]))
                         .size(12.0)
-                        .color(p.muted),
+                        .color(p.ink_muted),
                 );
                 let mut filter_to: Option<Vec<Option<String>>> = None;
                 egui::ScrollArea::vertical()
@@ -1474,7 +1474,7 @@ impl ResultGrid {
                                             "{:.1}%",
                                             g.count as f64 * 100.0 / total.max(1) as f64
                                         ))
-                                        .color(p.muted),
+                                        .color(p.ink_muted),
                                     );
                                     ui.end_row();
                                 }
@@ -1529,7 +1529,7 @@ impl ResultGrid {
                                 ui.label(
                                     RichText::new(&column.engine_type_name)
                                         .size(11.0)
-                                        .color(p.muted),
+                                        .color(p.ink_muted),
                                 );
                                 let at = visible.iter().position(|x| *x == c);
                                 if ui
@@ -2008,7 +2008,7 @@ impl ResultGrid {
             if self.find_running() {
                 crate::widgets::indeterminate_bar(ui, 60.0, 4.0);
             } else if let Some(m) = &self.tools.message {
-                ui.label(RichText::new(m).size(12.0).color(p.muted));
+                ui.label(RichText::new(m).size(12.0).color(p.ink_muted));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -3135,7 +3135,7 @@ impl ResultGrid {
                 ui.label(
                     RichText::new(t("Grid_ChooseKeyHint"))
                         .size(12.0)
-                        .color(p.muted),
+                        .color(p.ink_muted),
                 );
                 if choice.tables.len() > 1 {
                     let named = egui::ComboBox::from_id_salt(self.id.with("ck_table"))
@@ -3377,7 +3377,7 @@ impl ResultGrid {
         if !self.tools.find.open
             && let Some(m) = &self.tools.message
         {
-            ui.label(RichText::new(m).size(12.0).color(p.muted));
+            ui.label(RichText::new(m).size(12.0).color(p.ink_muted));
         }
         if self.tools.filter.is_active() {
             ui.label(
@@ -3559,15 +3559,16 @@ fn key_condition(dialect: &dyn gogosql_sql::Dialect, column: &str, value: &Value
 /// The colour of a value by its type.
 pub fn type_color(value: &Value, p: &Palette) -> Color32 {
     match value {
-        Value::Int(_) | Value::UInt(_) | Value::Float(_) | Value::Decimal(_) => p.accent,
-        Value::Bool(_) => p.syntax_keyword,
+        Value::Int(_) | Value::UInt(_) | Value::Float(_) | Value::Decimal(_) => p.syn_number,
+        Value::Bool(true) => p.success,
+        Value::Bool(false) => p.ink_muted,
         Value::Date(_)
         | Value::DateTime(_)
         | Value::DateTimeTz(_)
         | Value::Time(_)
         | Value::Interval(_) => p.success,
-        Value::Bytes(_) | Value::Uuid(_) => p.muted,
-        _ => p.foreground,
+        Value::Bytes(_) | Value::Uuid(_) => p.ink_muted,
+        _ => p.ink,
     }
 }
 

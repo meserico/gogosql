@@ -1023,7 +1023,7 @@ impl Document for ReportsDocument {
             .default_size(260.0)
             .frame(
                 egui::Frame::new()
-                    .fill(p.surface_alt)
+                    .fill(p.surface_raised)
                     .inner_margin(egui::Margin::same(8)),
             )
             .show(ui, |ui| {

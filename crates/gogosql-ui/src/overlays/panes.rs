@@ -28,7 +28,7 @@ pub fn show<T, R>(
 ) -> R {
     let p = Palette::of(ui.ctx());
     let rect = ui.max_rect();
-    let radius = theme::OVERLAY_RADIUS;
+    let radius = theme::RADIUS_LG;
     let footer_rect = Rect::from_min_max(egui::pos2(rect.left(), rect.bottom() - FOOTER), rect.max);
     let side_rect = Rect::from_min_max(
         rect.min,
@@ -46,7 +46,7 @@ pub fn show<T, R>(
             nw: radius,
             ..Default::default()
         },
-        p.chrome,
+        p.bg,
     );
     painter.rect_filled(
         footer_rect,
@@ -55,7 +55,7 @@ pub fn show<T, R>(
             se: radius,
             ..Default::default()
         },
-        p.surface_alt,
+        p.surface_raised,
     );
     painter.vline(
         side_rect.right(),
@@ -83,11 +83,7 @@ pub fn show<T, R>(
             bottom: 8,
         })
         .show(&mut main, |ui| {
-            ui.label(
-                RichText::new(title)
-                    .size(19.0)
-                    .family(theme::semibold_family()),
-            );
+            ui.label(RichText::new(title).font(crate::theme::font::title()));
         });
     egui::ScrollArea::vertical()
         .id_salt(("panes_content", scroll_id))
@@ -131,7 +127,7 @@ pub fn sidebar_item(
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
     let fill = crate::widgets::row_fill(ui, &response, selected);
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(theme::CONTROL_RADIUS), fill);
+    painter.rect_filled(rect, CornerRadius::same(theme::RADIUS_SM), fill);
     if selected {
         let bar = Rect::from_min_size(
             egui::pos2(rect.left(), rect.top() + 7.0),
@@ -140,18 +136,18 @@ pub fn sidebar_item(
         painter.rect_filled(bar, CornerRadius::same(2), p.accent);
     }
     let color = if selected {
-        p.tab_selected_fg
+        p.ink
     } else if dimmed {
-        p.null_text
+        p.ink_faint
     } else {
-        p.foreground
+        p.ink
     };
     painter.text(
         egui::pos2(rect.left() + 14.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         icon,
         egui::FontId::proportional(15.0),
-        if selected { p.accent } else { p.muted },
+        if selected { p.accent } else { p.ink_muted },
     );
     let font = if selected {
         egui::FontId::new(13.0, theme::semibold_family())
@@ -184,13 +180,13 @@ pub fn card(ui: &mut Ui, caption: Option<&str>, body: impl FnOnce(&mut Ui)) {
             RichText::new(caption)
                 .size(12.0)
                 .family(theme::semibold_family())
-                .color(p.muted),
+                .color(p.ink_muted),
         );
     }
     egui::Frame::new()
-        .fill(p.card)
+        .fill(p.surface_raised)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(theme::CARD_RADIUS))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
         .inner_margin(Margin::symmetric(16, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

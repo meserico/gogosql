@@ -937,11 +937,7 @@ impl Overlay for FakeData {
             Some(Err(e)) => self.error = Some(crate::results::file_io::error_text(&e)),
             None => {}
         }
-        ui.label(
-            RichText::new(t("Admin_FakeData"))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t("Admin_FakeData")).font(theme::font::title()));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(t("Admin_FakeRows"));

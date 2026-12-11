@@ -12,7 +12,7 @@ safety rules decide what must be confirmed or is refused.
 Creates or edits a saved connection. A dot in the editor's sidebar marks every tab that holds
 settings different from the defaults.
 
-- **Where:** Database > New Connection… (Ctrl+Shift+N); Edit in a connection's context menu in
+- **Where:** Database > New connection… (Ctrl+Shift+N); Edit in a connection's context menu in
   the Connections panel.
 - **How:** tabs: the engine's own fields, **SSH tunnel**, **SOCKS proxy**, **SSL certificates**,
   **Session**, **Safety & environment**, **Appearance and URL**.
@@ -20,7 +20,7 @@ settings different from the defaults.
   Disconnect, Duplicate and Forget (removes the connection and its stored password; a
   connection that is open is disconnected first, and the question says so). Saving,
   moving, renaming and forgetting a connection, and reloading the list, run in the background
-  ("Saving the connections" in the Task Center), one batch after another, so a locked system
+  ("Saving the connections" in the Task center), one batch after another, so a locked system
   keyring never freezes the window; the list updates when the change has landed. A password
   is removed from the system keyring and from where earlier versions kept it; when that older
   place refuses, the failure is reported and the old copy is never read back.
@@ -61,7 +61,9 @@ Saved connections can be grouped in folders and given their own colour.
     empty and closed folders are kept with the work session (`work-sessions.json`).
   - Saved connections and folders belong to the work session in front: each session has its
     own (see [Work sessions](workspaces.md#what-a-session-keeps)).
-  - The colour tints the connection's indicator in the status bar and marks its document tabs.
+  - The colour is a 3 px band, never a fill: at the left edge of the status bar, before the
+    name on its document tabs, and at the left of its rows in the explorer and the Connections
+    panel (not in high contrast). The name itself stays in the text colour.
 
 ## Databases listed in the explorer (SQL Server)
 The further databases a SQL Server connection lists in the object explorer, added with
@@ -261,7 +263,15 @@ Where the password comes from.
     start, once the keychain has taken the password; while passwords are not remembered, or the
     keychain refuses, the file is left as it was and nothing is lost. A string that cannot be parsed but names a password (`pwd=` or `password=`) is
     kept whole in the keychain, and the file keeps it empty.
+    A connection that keeps its password but has none saved yet (or whose keychain entry is
+    gone) asks for it when it opens, unless its sign-in takes none (SQL Server's Windows
+    authentication); **Remember password**, ticked there, keeps it in the keychain so the next
+    opening does not ask ("Kept in the system's secure store: the connection opens without
+    asking next time."). It is disabled, with the reason, while **Remember passwords** is off
+    in Preferences › General.
   - **Ask every time**: asked at each connect; used for that connection only, never saved.
+    Ticking **Remember password** in that question switches the connection to keeping its
+    password from then on.
     A password typed in the connection editor is used by **Test** and **Connect** and dropped
     when the connection is saved; with none typed, Connect asks for it. Every other way of
     opening the connection (the Connections panel, Open anything, repeating a transfer,
@@ -424,7 +434,7 @@ Keeps secrets out of the query history and hides connection details on screen.
 
 Reaches any engine that has an ODBC driver when GoGoSql has no native provider for it.
 
-- **Where:** Database > New Connection… > **Other database (ODBC)**; fields **Data source name
+- **Where:** Database > New connection… > **Other database (ODBC)**; fields **Data source name
   (DSN)** and **ODBC connection string** (the connection string takes precedence), user name and
   password.
 - **How:**

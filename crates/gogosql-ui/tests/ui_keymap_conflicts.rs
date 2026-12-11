@@ -60,6 +60,6 @@ fn a_clashing_binding_is_shown() {
             screen,
         );
     h.run_steps(4);
-    h.get_by_label("Same key as New Query");
+    h.get_by_label("Same key as New query");
     h.get_by_label("Same key as Format SQL");
 }

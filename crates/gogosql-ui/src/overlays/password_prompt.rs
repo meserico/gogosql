@@ -1,6 +1,9 @@
-//! "Ask every time": the password of a connection, typed for this opening only and never kept.
+//! The password of a connection asked when it opens: one that asks every time, or one that keeps
+//! its password but has none saved yet. "Remember password" keeps it in the system's secure
+//! store from then on; otherwise it is used for this opening only.
 
 use super::{Overlay, OverlayResult};
+use crate::commands::AppCommand;
 use crate::i18n::{t, tf};
 use crate::state::AppState;
 use crate::theme;
@@ -8,11 +11,14 @@ use crate::widgets::{self, AccentButton};
 use crate::workspace::{WorkbenchCommand as W, wb};
 use egui::{RichText, Ui};
 use gogosql_abstractions::ConnectionDescriptor;
+use gogosql_abstractions::connection_options as opts;
 
 pub struct PasswordPrompt {
     descriptor: ConnectionDescriptor,
     parameter: Option<&'static str>,
     password: String,
+    /// Keep the password in the system's secure store (the connection keeps it from now on).
+    remember: bool,
     focus: bool,
 }
 
@@ -22,12 +28,31 @@ impl PasswordPrompt {
             .registry
             .find(&descriptor.provider_id)
             .and_then(|p| gogosql_data::connection_setup::password_parameter(p.as_ref()));
+        // A connection that keeps its password is offered to keep this one; one that asks
+        // every time keeps asking unless the box is ticked.
+        let remember = state.settings.remember_passwords
+            && opts::PasswordSource::of(&descriptor) == opts::PasswordSource::Saved;
         Self {
             descriptor,
             parameter,
             password: String::new(),
+            remember,
             focus: true,
         }
+    }
+
+    /// The connection to open, the password typed set on it; when it is to be remembered, the
+    /// connection keeps its password from now on.
+    fn typed(&mut self) -> ConnectionDescriptor {
+        let mut d = self.descriptor.clone();
+        if let Some(name) = self.parameter {
+            d.parameters
+                .insert(name.to_string(), std::mem::take(&mut self.password));
+        }
+        if self.remember {
+            d.parameters.remove(opts::PASSWORD_SOURCE);
+        }
+        d
     }
 }
 
@@ -45,11 +70,7 @@ impl Overlay for PasswordPrompt {
     }
 
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
-        ui.label(
-            RichText::new(t("Password_PromptTitle"))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t("Password_PromptTitle")).font(theme::font::title()));
         ui.add_space(6.0);
         ui.label(tf(
             "Password_PromptMessage",
@@ -69,7 +90,22 @@ impl Overlay for PasswordPrompt {
             response.request_focus();
         }
         let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        widgets::hint(ui, t("Password_PromptHint"));
+        ui.add_space(6.0);
+        // Passwords are kept only when the preference allows it; the box says why otherwise.
+        let allowed = state.settings.remember_passwords;
+        ui.add_enabled_ui(allowed, |ui| {
+            widgets::checkbox(ui, &mut self.remember, t("Password_Remember"))
+                .on_disabled_hover_text(t("Password_RememberOff"));
+        });
+        self.remember &= allowed;
+        widgets::hint(
+            ui,
+            t(if self.remember {
+                "Password_PromptHintSaved"
+            } else {
+                "Password_PromptHint"
+            }),
+        );
         ui.add_space(14.0);
         let mut result = OverlayResult::Keep;
         ui.allocate_ui_with_layout(
@@ -77,10 +113,10 @@ impl Overlay for PasswordPrompt {
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
                 if ui.add(AccentButton::new(t("Connection_Connect"))).clicked() || enter {
-                    let mut d = self.descriptor.clone();
-                    if let Some(name) = self.parameter {
-                        d.parameters
-                            .insert(name.to_string(), std::mem::take(&mut self.password));
+                    let remember = self.remember;
+                    let d = self.typed();
+                    if remember {
+                        state.send(AppCommand::SaveConnection(Box::new(d.clone())));
                     }
                     state.send(wb(W::ConnectWithPassword(d)));
                     result = OverlayResult::Close;

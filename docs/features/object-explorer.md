@@ -1,6 +1,6 @@
 # Object explorer and database objects
 
-The Object Explorer shows the catalogue of every open connection as a tree: databases, schemas,
+The Object explorer shows the catalogue of every open connection as a tree: databases, schemas,
 tables, views, routines, triggers, sequences, indexes and packages. From its context menus you
 open data, write scripts, design and edit objects, and run maintenance. Every action that changes
 the server shows its SQL first and asks before it runs.
@@ -9,13 +9,13 @@ Commands that belong to one engine only are not in the main menus: the context m
 connection or database offers them only when its engine supports them, and acts on that
 connection — LISTEN / NOTIFY on PostgreSQL, Query Store and Add database… on SQL Server.
 
-![Object Explorer with the Properties panel](../screenshots/08-explorer-properties.png)
+![Object explorer with the Properties panel](../screenshots/08-explorer-properties.png)
 
 ## Browsing the tree
 
 The tree loads each level on demand and keeps what it read until you refresh it.
 
-- **Where:** View > Object Explorer; Database > Refresh Metadata; context menu > Refresh on any
+- **Where:** View > Object explorer; Database > Refresh metadata; context menu > Refresh on any
   node with children.
 - **How:**
   - Click a node to show it in the Properties panel; double-click a table to open its data, a
@@ -23,7 +23,12 @@ The tree loads each level on demand and keeps what it read until you refresh it.
   - Drag a node onto a SQL editor to drop its name there.
   - Drag a file from the desktop onto a table or schema to open the import wizard for it.
   - Context menu > Copy name copies the qualified name.
-  - The connection picker and the New Connection and Query on several servers… buttons sit above
+  - Rows are 22 px, indented 12 px per level, with no stripes or borders: hover and selection
+    tint the row, and the selected row shows a 2 px cyan bar on its left while the tree has the
+    keyboard. Icons are coloured by kind: databases blue, tables cyan, views violet, functions,
+    procedures and triggers magenta, keys and indexes amber, folders, schemas and columns muted.
+    Row counts and column types sit on the right in small monospace.
+  - The connection picker and the New connection… and Query on several servers… buttons sit above
     the tree.
 - **Notes:** on SQL Server the Users and Roles folders beside the schemas list the database's
   users and roles with their type, and a table's foreign keys name the referenced table with
@@ -48,7 +53,7 @@ schemas, Users and Roles below; further databases of the same server can be list
     connection's own database cannot be removed.
   - The list is saved with the connection, so it comes back after a restart; it is kept when
     the connection is edited, duplicated, exported and imported.
-  - Everything started from a node of an added database works on that database: New Query
+  - Everything started from a node of an added database works on that database: New query
     opens an editor positioned on it, and data, Script as, the table designer, view, routine
     and trigger editors, Properties, ER diagram, Generate scripts, export and import, row
     counts and the cart all use it. Copy name and dropping the node on an editor write the
@@ -107,7 +112,7 @@ read or opened.
 
 | Layout | What you see |
 |---|---|
-| Default layout | Separate Connections and Object Explorer panels |
+| Default layout | Separate Connections and Object explorer panels |
 | Unified layout | One tree: your folders, the connections, then each connection's objects |
 | Grouped layout | One collapsible header per connection with its tree inside |
 | Selector layout | A drop-down of the active connection above its tree |
@@ -146,11 +151,11 @@ Shows the selected object in tabs.
 
 - **Where:** context menu on a table or view.
 - **How:**
-  - New Query opens an editor on the connection.
+  - New query opens an editor on the connection.
   - Select first rows runs a SELECT of the first rows.
   - Edit data (tables) opens the data editor, with a WHERE filter, an ORDER BY box and paging.
   - Build a query… opens the query builder with the object already in it.
-  - Export Data… and Import Data… open the wizards on that object.
+  - Export data… and Import data… open the wizards on that object.
 
 ## Script as
 
@@ -513,17 +518,17 @@ Steps through a stored routine line by line.
 
 - **Where:** Ctrl-click (Cmd-click on macOS) nodes, then right-click one of them.
 - **How:** the menu shows how many objects are selected and offers Script CREATE of the
-  selection, Export Data…, Transfer data to…, ER Diagram, Maintenance, Engine; collation (MySQL),
+  selection, Export data…, Transfer data to…, ER diagram, Maintenance, Engine; collation (MySQL),
   Move to schema… (PostgreSQL, DuckDB, SQL Server, MySQL), Empty (TRUNCATE)… and Drop….
 - **Notes:** each action runs over every selected object and reports failures one by one.
-  Export Data… exports every table, view and materialized view in the selection and is enabled
+  Export data… exports every table, view and materialized view in the selection and is enabled
   as soon as there is one; otherwise it is disabled with "Pick at least one table or view.".
 
 ## Generate scripts
 
 ![Generate scripts](../screenshots/18-generate-scripts.png)
 
-- **Where:** Database > Generate Scripts…; context menu on a schema or database > Generate
+- **Where:** Database > Generate scripts…; context menu on a schema or database > Generate
   Scripts….
 - **How:** the export wizard opens on Structure (DDL): pick the tables, views and routines, choose
   whether to include indexes, foreign keys and a DROP before each CREATE, and write one script or

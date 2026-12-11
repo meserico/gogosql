@@ -640,7 +640,7 @@ pub struct ExportWizard {
     dialog: Option<PendingDialog>,
     /// A history entry to restore once the objects have been read.
     restore: Option<ExportHistoryEntry>,
-    /// The explorer node Generate Scripts was opened on; its objects are ticked once read.
+    /// The explorer node Generate scripts was opened on; its objects are ticked once read.
     scope: Option<MetadataNode>,
     /// The summary's lines, written once while the summary step is shown.
     summary: Option<Vec<(String, String)>>,
@@ -1162,7 +1162,7 @@ impl ExportWizard {
         ui.label(
             RichText::new(t("Wizard_Export_Content"))
                 .size(12.0)
-                .color(p.muted),
+                .color(p.ink_muted),
         );
         ui.horizontal(|ui| {
             for (content, key) in [
@@ -1240,7 +1240,7 @@ impl ExportWizard {
                     &[&self.model.selected_count(), &self.model.offered_count()],
                 ))
                 .size(12.0)
-                .color(p.muted),
+                .color(p.ink_muted),
             );
         });
         let groups = self.model.visible_groups();
@@ -1262,7 +1262,7 @@ impl ExportWizard {
                 if self.model.loading {
                     widgets::indeterminate_bar(ui, 120.0, 4.0);
                 }
-                ui.label(RichText::new(message).color(p.muted));
+                ui.label(RichText::new(message).color(p.ink_muted));
             }
             // Only the lines on screen are laid out: a catalogue of tens of thousands of objects
             // costs no more a frame than one of twenty.
@@ -1630,7 +1630,7 @@ impl ExportWizard {
         ui.add_space(6.0);
         if self.model.loading {
             widgets::indeterminate_bar(ui, 120.0, 4.0);
-            ui.label(RichText::new(t("Wizard_Export_LoadingObjects")).color(p.muted));
+            ui.label(RichText::new(t("Wizard_Export_LoadingObjects")).color(p.ink_muted));
             return;
         }
         if self.summary.is_none() {
@@ -1964,7 +1964,7 @@ impl Overlay for ExportWizard {
 
     fn cancel(&mut self, _state: &mut AppState) -> bool {
         // A running export is the user's work: the wizard waits for it (it can be cancelled from
-        // the Task Center): Cancel is disabled while busy.
+        // the Task center): Cancel is disabled while busy.
         if self.running.is_some() {
             return false;
         }

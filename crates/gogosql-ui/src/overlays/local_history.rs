@@ -217,15 +217,11 @@ impl Overlay for LocalHistory {
         }
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
-        ui.label(
-            RichText::new(t("LocalHistory_Title"))
-                .size(20.0)
-                .family(theme::semibold_family()),
-        );
+        ui.label(RichText::new(t("LocalHistory_Title")).font(theme::font::title()));
         ui.label(
             RichText::new(self.path_label.as_str())
                 .size(11.5)
-                .color(p.muted),
+                .color(p.ink_muted),
         );
         ui.add_space(8.0);
         if self.listing.is_some() {
@@ -233,7 +229,7 @@ impl Overlay for LocalHistory {
         } else if let Some(error) = &self.listing_failed {
             widgets::field_error(ui, error.as_str());
         } else if self.revisions.is_empty() {
-            ui.label(RichText::new(t("LocalHistory_Empty")).color(p.muted));
+            ui.label(RichText::new(t("LocalHistory_Empty")).color(p.ink_muted));
         }
         let mut chosen = None;
         ui.horizontal_top(|ui| {
@@ -263,7 +259,7 @@ impl Overlay for LocalHistory {
                     ui.label(
                         RichText::new(tf("LocalHistory_Changes", &[&added, &removed]))
                             .size(11.5)
-                            .color(p.muted),
+                            .color(p.ink_muted),
                     );
                 }
                 // Only the lines in view are laid out: a revision can be megabytes long.
@@ -271,7 +267,7 @@ impl Overlay for LocalHistory {
                 let starts = &self.line_starts;
                 let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
                 let pane = egui::Frame::new()
-                    .fill(p.surface_alt)
+                    .fill(p.surface_raised)
                     .inner_margin(6.0)
                     .corner_radius(4.0)
                     .show(ui, |ui| {

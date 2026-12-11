@@ -1342,7 +1342,7 @@ impl eframe::App for GoGoSqlApp {
         let full = crate::shell::window_frame::content_rect(ui, window, p);
         let corner = crate::shell::window_frame::radius(ui);
         ui.painter()
-            .rect_filled(full, CornerRadius::same(corner), p.workbench);
+            .rect_filled(full, CornerRadius::same(corner), p.surface_sunken);
         let title_rect =
             Rect::from_min_size(full.min, egui::vec2(full.width(), theme::TITLE_BAR_HEIGHT));
         let status_rect = Rect::from_min_max(
