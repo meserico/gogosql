@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Render every application icon from the two masters in assets/icon/.
 
-gogosql.svg is drawn for sizes above SMALL_MAX; gogosql-small.svg, simplified with bolder
-strokes, for SMALL_MAX and below.
+gogosql.svg is drawn for sizes above SMALL_MAX; gogosql-small.svg, simplified to solid shapes
+without orbits or lettering, for SMALL_MAX and below.
 
-Uses rsvg-convert, magick or inkscape (first one found) and Pillow.
+Uses rsvg-convert, magick or inkscape (first one found), else a headless Chromium-based browser
+(chromium, google-chrome, chrome or msedge on the path, or the standard Windows and macOS install
+locations), and Pillow.
 Run: python scripts/icons.py
 """
 import shutil
 import subprocess
 import sys
 import tempfile
+from os import environ
 from pathlib import Path
 
 from PIL import Image
@@ -35,8 +38,26 @@ ICNS = ROOT / "assets" / "icon" / "gogosql.icns"
 ICO = UI / "gogosql.ico"
 
 
+# Standard install locations of Chromium-based browsers, for systems that keep them off PATH.
+BROWSER_PATHS = [
+    Path(environ.get(var, "")) / rel
+    for var in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")
+    for rel in ("Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe")
+    if environ.get(var)
+] + [Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+     Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")]
+
+
+def browser():
+    """A headless-capable Chromium-based browser, or None."""
+    for name in ("chromium", "chromium-browser", "google-chrome", "chrome", "msedge"):
+        if tool := shutil.which(name):
+            return tool
+    return next((str(p) for p in BROWSER_PATHS if p.is_file()), None)
+
+
 def render_command(svg, png, size):
-    """The renderer command line for the first tool on PATH."""
+    """The renderer command line for the first tool found."""
     if tool := shutil.which("rsvg-convert"):
         return [tool, "-w", str(size), "-h", str(size), "-o", str(png), str(svg)]
     if tool := shutil.which("magick"):
@@ -45,13 +66,27 @@ def render_command(svg, png, size):
     if tool := shutil.which("inkscape"):
         return [tool, str(svg), "--export-type=png", f"--export-filename={png}",
                 "-w", str(size), "-h", str(size)]
+    if tool := browser():
+        # The browser screenshots a page holding only the SVG, on a transparent background.
+        page = Path(png).with_suffix(".html")
+        page.write_text(
+            "<!DOCTYPE html><html><body style='margin:0;background:transparent'>"
+            f"<img src='{Path(svg).resolve().as_uri()}' width='{size}' height='{size}'"
+            " style='display:block'></body></html>", encoding="utf-8")
+        return [tool, "--headless", "--disable-gpu", "--hide-scrollbars",
+                "--allow-file-access-from-files", "--force-device-scale-factor=1",
+                "--default-background-color=00000000", f"--window-size={size},{size}",
+                f"--user-data-dir={Path(png).parent / 'browser-profile'}",
+                f"--screenshot={Path(png).resolve()}", page.resolve().as_uri()]
     sys.exit("icons.py: no SVG renderer found; install rsvg-convert (librsvg), "
-             "ImageMagick (magick) or Inkscape.")
+             "ImageMagick (magick), Inkscape, or a Chromium-based browser.")
 
 
 def render(svg, tmp):
     png = Path(tmp) / (svg.stem + ".png")
-    subprocess.run(render_command(svg, png, 1024), check=True)
+    done = subprocess.run(render_command(svg, png, 1024), capture_output=True, text=True)
+    if done.returncode or not png.is_file():
+        sys.exit(f"icons.py: rendering {svg.name} failed:\n{done.stderr}")
     return Image.open(png).convert("RGBA")
 
 

@@ -1,34 +1,35 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <!-- GoGoSql icon for 32 px and below: two rings and a bolder prompt. -->
+  <!-- GoGoSql icon for 32 px and below: the same tile, a solid hummingbird and database,
+       no orbits and no lettering. -->
   <defs>
-    <!-- Ring colours: one per engine family; the chevron is the query prompt. -->
-    <linearGradient id="teal" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#35CFCB"/><stop offset="1" stop-color="#128492"/>
+    <linearGradient id="tile" gradientUnits="userSpaceOnUse" x1="0" y1="82" x2="0" y2="942">
+      <stop offset="0" stop-color="#1C2A40"/><stop offset="1" stop-color="#0E1424"/>
     </linearGradient>
-    <linearGradient id="amber" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#FFB866"/><stop offset="1" stop-color="#EC6F3C"/>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#62738E"/><stop offset="1" stop-color="#3A475E"/>
     </linearGradient>
-    <linearGradient id="lavender" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#B39BFF"/><stop offset="1" stop-color="#6E4BE3"/>
-    </linearGradient>
-    <linearGradient id="prompt" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#A68BFF"/><stop offset="1" stop-color="#5428D6"/>
-    </linearGradient>
-    <!-- Soft drop shadow that stays clean on light and dark backgrounds. -->
-    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
-      <feGaussianBlur in="SourceAlpha" stdDeviation="10"/>
-      <feOffset dy="10"/>
-      <feComponentTransfer><feFuncA type="linear" slope="0.22"/></feComponentTransfer>
-      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    <linearGradient id="bird" gradientUnits="userSpaceOnUse" x1="356.1" y1="337.6" x2="232.9" y2="770.9"><stop offset="0" stop-color="#FFA43A"/><stop offset="0.08" stop-color="#FF8C42"/><stop offset="0.2" stop-color="#FF5F6A"/><stop offset="0.38" stop-color="#EE4A90"/><stop offset="0.55" stop-color="#B44CE0"/><stop offset="0.75" stop-color="#6E66F7"/><stop offset="1" stop-color="#3BA4FF"/></linearGradient>
+    <linearGradient id="back" gradientUnits="userSpaceOnUse" x1="350.1" y1="222.8" x2="439.5" y2="432.9"><stop offset="0" stop-color="#B04CE8"/><stop offset="1" stop-color="#8A44E0"/></linearGradient>
+    <linearGradient id="db" gradientUnits="userSpaceOnUse" x1="687.8" y1="541.2" x2="687.8" y2="855.4"><stop offset="0" stop-color="#45D2FF"/><stop offset="1" stop-color="#2F7BFF"/></linearGradient>
+    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="14"/><feComponentTransfer result="b"><feFuncA type="linear" slope="0.6"/></feComponentTransfer>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
     </filter>
   </defs>
-  <g filter="url(#shadow)">
-    <circle cx="370" cy="512" r="230" fill="none" stroke="url(#teal)" stroke-width="110"/>
-    <circle cx="654" cy="512" r="230" fill="none" stroke="url(#amber)" stroke-width="110"/>
-    <!-- Teal passes over amber at the top crossing -->
-    <path d="M448.7 295.9 A230 230 0 0 1 558.4 380.1" fill="none" stroke="url(#teal)" stroke-width="110"/>
-    <!-- Prompt chevron with a white keyline -->
-    <path d="M419 362 L605 512 L419 662" fill="none" stroke="#FFFFFF" stroke-width="144" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M419 362 L605 512 L419 662" fill="none" stroke="url(#prompt)" stroke-width="100" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="90" y="90" width="844" height="844" rx="160" fill="url(#tile)" stroke="url(#rim)" stroke-width="16"/>
+  <!-- Enlarged around the centre so the shapes stay readable at 16 px. -->
+  <g transform="translate(512 512) scale(1.15) translate(-500 -536)" filter="url(#glow)">
+    <path d="M 455.4,424.3 C 435.5,357.1 395.8,270.5 344.2,225.0 C 324.3,240.1 320.3,281.3 328.3,318.1 C 338.2,361.4 370.0,396.1 413.7,419.9 Z" fill="url(#back)"/>
+    <path d="M 441.5,437.3 C 389.9,378.8 290.5,309.5 185.3,277.0 C 191.2,357.1 250.8,454.6 352.1,521.7 C 379.9,534.7 403.8,530.4 417.7,508.8 Z" fill="url(#bird)"/>
+    <path d="M 417.7,454.6 C 459.4,411.3 489.2,391.8 517.0,391.8 C 548.7,391.8 572.6,413.4 574.6,448.1 C 574.6,469.8 568.6,482.8 558.7,495.8 C 538.8,556.4 489.2,617.1 399.8,660.4 C 360.1,682.1 320.3,736.2 276.6,805.5 C 290.5,725.4 320.3,638.7 350.1,556.4 C 366.0,508.8 389.9,476.3 417.7,454.6 Z" fill="url(#bird)"/>
+    <path d="M 570.6,456.8 L 673.9,556.4" stroke="#FF5F6A" stroke-width="14.5" stroke-linecap="round"/>
+    <circle cx="534.8" cy="437.3" r="9.3" fill="#0E1424"/>
+    <!-- Database: a solid cylinder cut into three discs. -->
+    <path d="M 573.6,578.1 C 573.6,552.1 624.2,532.6 689.8,532.6 C 755.3,532.6 805.9,552.1 805.9,578.1 L 805.9,797.9 C 805.9,823.9 755.3,843.4 689.8,843.4 C 624.2,843.4 573.6,823.9 573.6,797.9 Z" fill="url(#db)"/>
+    <g fill="none" stroke="#0E1424" stroke-width="14.5">
+      <ellipse cx="689.8" cy="578.1" rx="87.4" ry="23.8" />
+      <path d="M 573.6,650.6 C 573.6,676.6 624.2,696.1 689.8,696.1 C 755.3,696.1 805.9,676.6 805.9,650.6"/>
+      <path d="M 573.6,724.3 C 573.6,750.3 624.2,769.8 689.8,769.8 C 755.3,769.8 805.9,750.3 805.9,724.3"/>
+    </g>
   </g>
 </svg>

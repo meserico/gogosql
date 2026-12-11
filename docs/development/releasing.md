@@ -104,12 +104,17 @@ at the end, as the user who started the update.
 
 ## Icons
 
-The icon has two hand-drawn masters in `assets/icon/`: `gogosql.svg` (three interlocking rings
-around a prompt chevron) for sizes above 32 px, and `gogosql-small.svg` (two rings and a bolder
-chevron) for 32 px and below. `python scripts/icons.py` renders every derived file from them:
-`assets/icon/gogosql-1024.png` and `gogosql.icns` (macOS), `installer/linux/icons/*.png`
+The icon has two hand-drawn masters in `assets/icon/`, both on a rounded navy tile with a thin
+lighter rim. `gogosql.svg`, for sizes above 32 px, is a glowing line-art hummingbird (orange to
+pink, purple and blue from head to tail) dipping its beak into a cyan database cylinder, with thin
+orbit arcs and nodes around it and "SQL" lettered as paths (no font needed). `gogosql-small.svg`,
+for 32 px and below, keeps the tile and draws a solid hummingbird and a solid three-disc cylinder,
+enlarged, without orbits or lettering. `python scripts/icons.py` renders every derived file from
+them: `assets/icon/gogosql-1024.png` and `gogosql.icns` (macOS), `installer/linux/icons/*.png`
 (AppImage and desktop entry, 16 to 512 px), `crates/gogosql-ui/assets/gogosql-256.png`,
 `gogosql-64.png` and `gogosql.ico` (window icon, title bar, welcome page, About dialog, Windows
-installer). It uses the first of `rsvg-convert`, `magick` or `inkscape` found on the path, plus
-Pillow. Never edit the derived files by hand: `scripts/test_icons.py` fails when they drift from
-one another or when a small size is not drawn from the small master.
+installer). It uses the first of `rsvg-convert`, `magick` or `inkscape` found on the path,
+otherwise a Chromium-based browser in headless mode (`chromium`, `google-chrome`, `chrome` or
+`msedge` on the path, or the standard Windows and macOS install folders), plus Pillow. Never edit
+the derived files by hand: `scripts/test_icons.py` fails when they drift from one another or when a
+small size is not drawn from the small master.

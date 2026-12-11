@@ -1,35 +1,67 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <!-- GoGoSql icon: three interlocking engine rings around a query prompt. -->
+  <!-- GoGoSql icon: a line-art hummingbird drinking from a database, inside orbit arcs. -->
   <defs>
-    <!-- Ring colours: one per engine family; the chevron is the query prompt. -->
-    <linearGradient id="teal" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#35CFCB"/><stop offset="1" stop-color="#128492"/>
+    <linearGradient id="tile" gradientUnits="userSpaceOnUse" x1="0" y1="82" x2="0" y2="942">
+      <stop offset="0" stop-color="#1C2A40"/><stop offset="1" stop-color="#0E1424"/>
     </linearGradient>
-    <linearGradient id="amber" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#FFB866"/><stop offset="1" stop-color="#EC6F3C"/>
+    <radialGradient id="tileGlow" cx="0.5" cy="0.38" r="0.6">
+      <stop offset="0" stop-color="#3A4C78" stop-opacity="0.18"/><stop offset="1" stop-color="#3A4C78" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#62738E"/><stop offset="1" stop-color="#3A475E"/>
     </linearGradient>
-    <linearGradient id="lavender" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#B39BFF"/><stop offset="1" stop-color="#6E4BE3"/>
-    </linearGradient>
-    <linearGradient id="prompt" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#A68BFF"/><stop offset="1" stop-color="#5428D6"/>
-    </linearGradient>
-    <!-- Soft drop shadow that stays clean on light and dark backgrounds. -->
-    <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%">
-      <feGaussianBlur in="SourceAlpha" stdDeviation="10"/>
-      <feOffset dy="10"/>
-      <feComponentTransfer><feFuncA type="linear" slope="0.22"/></feComponentTransfer>
-      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    <linearGradient id="bird" gradientUnits="userSpaceOnUse" x1="356.1" y1="337.6" x2="232.9" y2="770.9"><stop offset="0" stop-color="#FFA43A"/><stop offset="0.08" stop-color="#FF8C42"/><stop offset="0.2" stop-color="#FF5F6A"/><stop offset="0.38" stop-color="#EE4A90"/><stop offset="0.55" stop-color="#B44CE0"/><stop offset="0.75" stop-color="#6E66F7"/><stop offset="1" stop-color="#3BA4FF"/></linearGradient>
+    <linearGradient id="back" gradientUnits="userSpaceOnUse" x1="350.1" y1="222.8" x2="439.5" y2="432.9"><stop offset="0" stop-color="#B04CE8"/><stop offset="1" stop-color="#8A44E0"/></linearGradient>
+    <linearGradient id="db" gradientUnits="userSpaceOnUse" x1="687.8" y1="541.2" x2="687.8" y2="855.4"><stop offset="0" stop-color="#45D2FF"/><stop offset="1" stop-color="#2F7BFF"/></linearGradient>
+    <linearGradient id="dotO" gradientUnits="userSpaceOnUse" x1="777.2" y1="439.4" x2="795.0" y2="469.8"><stop offset="0" stop-color="#FFA43A"/><stop offset="1" stop-color="#F2477E"/></linearGradient>
+    <linearGradient id="dotB" gradientUnits="userSpaceOnUse" x1="461.4" y1="688.5" x2="481.2" y2="712.4"><stop offset="0" stop-color="#4FA8FF"/><stop offset="1" stop-color="#8E55F5"/></linearGradient>
+    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="7"/><feComponentTransfer result="b"><feFuncA type="linear" slope="0.75"/></feComponentTransfer>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
     </filter>
+    <filter id="softGlow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="14"/>
+    </filter>
+    <filter id="rimGlow" x="-10%" y="-10%" width="120%" height="120%">
+      <feGaussianBlur stdDeviation="6"/>
+    </filter>
+    <!-- The database fades towards its lower right, behind the "SQL" lettering. -->
+    <linearGradient id="dbFadeG" gradientUnits="userSpaceOnUse" x1="648.1" y1="703.7" x2="787.1" y2="855.4"><stop offset="0" stop-color="#FFFFFF"/><stop offset="0.55" stop-color="#FFFFFF"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0.25"/></linearGradient>
+    <mask id="dbFade" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024"><rect width="1024" height="1024" fill="url(#dbFadeG)"/></mask>
+    <clipPath id="tileClip"><rect x="82" y="82" width="860" height="860" rx="160"/></clipPath>
+    <linearGradient id="oA" gradientUnits="userSpaceOnUse" x1="200" y1="680" x2="830" y2="360"><stop offset="0" stop-color="#A64CDC" stop-opacity="0.35"/><stop offset="0.55" stop-color="#C04CD8"/><stop offset="1" stop-color="#FF8C42"/></linearGradient>
+    <linearGradient id="oB" gradientUnits="userSpaceOnUse" x1="200" y1="360" x2="830" y2="680"><stop offset="0" stop-color="#C04CD8" stop-opacity="0.5"/><stop offset="0.5" stop-color="#6E63F2"/><stop offset="1" stop-color="#3D8BFF" stop-opacity="0.6"/></linearGradient>
   </defs>
-  <g filter="url(#shadow)">
-    <circle cx="512" cy="379" r="215" fill="none" stroke="url(#teal)" stroke-width="78"/>
-    <circle cx="397" cy="579" r="215" fill="none" stroke="url(#amber)" stroke-width="78"/>
-    <circle cx="627" cy="579" r="215" fill="none" stroke="url(#lavender)" stroke-width="78"/>
-    <!-- Teal passes over amber here, so the three rings interlock -->
-    <path d="M493.3 593.2 A215 215 0 0 1 325.8 486.5" fill="none" stroke="url(#teal)" stroke-width="78"/>
-    <!-- Prompt chevron with a white keyline -->
-    <path d="M454 430 L590 540 L454 650" fill="none" stroke="#FFFFFF" stroke-width="114" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M454 430 L590 540 L454 650" fill="none" stroke="url(#prompt)" stroke-width="70" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Tile: navy gradient, soft inner light, thin lighter rim. -->
+  <rect x="82" y="82" width="860" height="860" rx="160" fill="url(#tile)"/>
+  <rect x="82" y="82" width="860" height="860" rx="160" fill="url(#tileGlow)"/>
+  <rect x="82" y="82" width="860" height="860" rx="160" fill="none" stroke="#8FA0C8" stroke-opacity="0.12"
+        stroke-width="18" filter="url(#rimGlow)" clip-path="url(#tileClip)"/>
+  <rect x="84" y="84" width="856" height="856" rx="158" fill="none" stroke="url(#rim)" stroke-width="5"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)">
+    <!-- Orbits and their nodes. -->
+    <ellipse cx="512" cy="520" rx="330" ry="118" transform="rotate(-28 512 520)" stroke="url(#oA)" stroke-width="5.2"/><ellipse cx="512" cy="520" rx="330" ry="118" transform="rotate(28 512 520)" stroke="url(#oB)" stroke-width="5.2"/>
+    <circle cx="257.1" cy="701.2" r="8.9" stroke="#F27A80" stroke-width="4.2"/>
+    <circle cx="792.0" cy="602.1" r="8.9" stroke="#A64CDC" stroke-width="4.2"/>
+    <!-- Database: three stacked discs, filled with the tile so the orbits pass behind it. -->
+    <path d="M 573.6,578.1 C 573.6,552.0 624.2,532.6 689.8,532.6 C 755.3,532.6 805.9,552.0 805.9,578.1 L 805.9,797.9 C 805.9,823.9 755.3,843.4 689.8,843.4 C 624.2,843.4 573.6,823.9 573.6,797.9 Z" fill="#121A2C" stroke="none"/>
+    <g stroke="url(#db)" stroke-width="9.6" mask="url(#dbFade)">
+      <ellipse cx="689.8" cy="578.1" rx="116.2" ry="45.5" />
+      <path d="M 573.6,578.1 L 573.6,797.9 C 573.6,823.9 624.2,843.4 689.8,843.4 C 755.3,843.4 805.9,823.9 805.9,797.9 L 805.9,578.1"/>
+      <path d="M 573.6,650.6 C 573.6,676.6 624.2,696.1 689.8,696.1 C 755.3,696.1 805.9,676.6 805.9,650.6"/>
+      <path d="M 573.6,724.3 C 573.6,750.3 624.2,769.8 689.8,769.8 C 755.3,769.8 805.9,750.3 805.9,724.3"/>
+      <path d="M 761.3,682.1 L 781.1,677.7 M 761.3,753.5 L 781.1,749.2"/>
+    </g>
+    <!-- Hummingbird: back wing first, then the rest. -->
+    <g stroke="url(#back)" stroke-width="6.9"><path d="M 455.4,424.3 C 435.5,357.1 395.8,270.5 344.2,225.0 C 324.3,240.1 320.3,281.3 328.3,318.1 C 338.2,361.4 370.0,396.1 413.7,419.9"/><path d="M 348.1,257.5 C 362.0,303.0 381.9,346.3 405.7,385.3"/></g>
+    <g stroke="url(#bird)" stroke-width="7.3"><path d="M 441.5,437.3 C 389.9,378.8 290.5,309.5 185.3,277.0 C 163.2,275.4 182.3,323.1 199.2,329.0 C 177.9,330.9 202.2,373.4 219.0,376.6 C 198.6,382.0 228.0,419.5 244.9,419.9 C 225.4,427.7 258.2,460.7 274.7,458.9 C 255.6,471.1 295.5,498.8 312.4,493.6 C 294.7,510.3 341.4,530.8 358.1,521.7 C 350.3,542.3 394.0,538.2 403.8,523.9"/><path d="M 205.1,331.1 C 246.8,346.3 290.5,361.4 330.3,387.4"/><path d="M 221.0,374.4 C 260.8,387.4 300.5,400.4 346.2,417.8"/><path d="M 244.9,417.8 C 284.6,428.6 326.3,441.6 362.0,452.4"/><path d="M 274.7,458.9 C 310.4,467.6 346.2,476.3 379.9,484.9"/><path d="M 310.4,493.6 C 336.2,500.1 362.0,504.4 387.9,504.4"/><path d="M 441.5,437.3 C 469.3,422.1 485.2,398.3 513.0,393.9 C 542.8,389.6 566.6,409.1 572.6,448.1"/><path d="M 572.6,448.1 C 608.3,478.4 648.1,517.4 675.9,558.6 C 640.1,526.1 606.3,500.1 574.6,480.6"/><path d="M 574.6,480.6 C 562.6,508.8 536.8,556.4 493.1,593.2 C 457.4,625.7 405.7,651.7 362.0,664.7"/><path d="M 574.6,480.6 C 538.8,474.1 505.0,478.4 489.2,500.1 C 477.2,517.4 473.3,543.4 471.3,569.4"/><path d="M 354.1,530.4 C 334.2,595.4 294.5,682.1 274.7,803.4"/><path d="M 342.2,383.1 C 366.0,413.4 389.9,456.8 399.8,526.1"/><path d="M 274.7,803.4 C 290.5,794.7 300.5,786.0 306.4,773.0"/><path d="M 362.0,664.7 C 346.2,712.4 326.3,760.0 306.4,807.7 C 322.3,799.0 334.2,786.0 342.2,770.9"/><path d="M 362.0,664.7 C 366.0,703.7 362.0,742.7 346.2,786.0"/><path d="M 310.4,677.7 C 302.5,703.7 294.5,725.4 284.6,747.0"/></g>
+    <circle cx="536.8" cy="441.6" r="6.6" fill="#FF5A78" stroke="none"/>
+    <circle cx="766.9" cy="338.8" r="14.1" fill="url(#dotO)" stroke="none"/>
+    <circle cx="257.1" cy="338.8" r="14.1" fill="url(#dotB)" stroke="none"/>
+  </g>
+  <!-- "SQL", drawn as strokes so it needs no font; a tile-coloured halo cuts the cylinder behind it. -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 706.6,795.8 C 701.7,789.3 693.7,786.0 686.8,786.0 C 675.9,786.0 669.9,792.5 669.9,800.8 C 669.9,809.9 676.8,813.1 688.8,815.9 C 700.7,818.5 707.6,823.9 707.6,832.6 C 707.6,841.3 699.7,845.6 688.8,845.6 C 678.8,845.6 671.9,841.9 667.9,835.9 M 756.3,786.0 C 740.4,786.0 731.5,799.0 731.5,815.7 C 731.5,832.6 740.4,845.6 756.3,845.6 C 772.2,845.6 781.1,832.6 781.1,815.7 C 781.1,799.0 772.2,786.0 756.3,786.0 Z M 765.2,829.4 L 785.1,855.4 M 808.9,786.0 L 808.9,844.5 L 840.7,844.5" stroke="url(#tile)" stroke-width="18.7" stroke-opacity="0.85"/>
+    <path d="M 706.6,795.8 C 701.7,789.3 693.7,786.0 686.8,786.0 C 675.9,786.0 669.9,792.5 669.9,800.8 C 669.9,809.9 676.8,813.1 688.8,815.9 C 700.7,818.5 707.6,823.9 707.6,832.6 C 707.6,841.3 699.7,845.6 688.8,845.6 C 678.8,845.6 671.9,841.9 667.9,835.9 M 756.3,786.0 C 740.4,786.0 731.5,799.0 731.5,815.7 C 731.5,832.6 740.4,845.6 756.3,845.6 C 772.2,845.6 781.1,832.6 781.1,815.7 C 781.1,799.0 772.2,786.0 756.3,786.0 Z M 765.2,829.4 L 785.1,855.4 M 808.9,786.0 L 808.9,844.5 L 840.7,844.5" stroke="#97A2B4" stroke-width="12.5"/>
   </g>
 </svg>
