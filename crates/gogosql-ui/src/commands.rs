@@ -312,8 +312,6 @@ pub enum AppCommand {
         session: Option<Arc<Session>>,
         target: Option<MetadataNode>,
     },
-    ExportHistory,
-    ImportHistory,
     GenerateScripts {
         session: Arc<Session>,
         scope: Option<MetadataNode>,
@@ -410,8 +408,6 @@ impl AppCommand {
             Self::OpenErDiagram { .. } => "OpenErDiagram",
             Self::ExportWizard { .. } => "ExportWizard",
             Self::ImportWizard { .. } => "ImportWizard",
-            Self::ExportHistory => "ExportHistory",
-            Self::ImportHistory => "ImportHistory",
             Self::GenerateScripts { .. } => "GenerateScripts",
             Self::ActivityMonitor(_) => "ActivityMonitor",
             Self::ServerProperties(_) => "ServerProperties",

@@ -17,7 +17,8 @@ settings different from the defaults.
 - **How:** tabs: the engine's own fields, **SSH tunnel**, **SOCKS proxy**, **SSL certificates**,
   **Session**, **Safety & environment**, **Appearance and URL**.
 - **Notes:** the editor also offers **Open read-only**. The Connections panel menu has Connect,
-  Disconnect, Duplicate and Forget (removes the connection and its stored password). Saving,
+  Disconnect, Duplicate and Forget (removes the connection and its stored password; a
+  connection that is open is disconnected first, and the question says so). Saving,
   moving, renaming and forgetting a connection, and reloading the list, run in the background
   ("Saving the connections" in the Task Center), one batch after another, so a locked system
   keyring never freezes the window; the list updates when the change has landed. A password
@@ -53,7 +54,7 @@ Saved connections can be grouped in folders and given their own colour.
     empty folders, each keeping its own nesting.
   - **Delete folder** on an empty folder deletes it at once. A folder holding connections or
     subfolders asks first: **Delete the contents too** (after ticking "Forget the N
-    connections inside, with their stored passwords"), **Move the contents to the top level**
+    connections inside, with their stored passwords"; the open ones are disconnected), **Move the contents to the top level**
     (each subfolder and connection keeps its own nesting), or **Cancel**.
   - The connections file stores each connection's folder as a list of names; a file from
     before (a `/`-separated `Ui.Folder` value) is read and rewritten on the next save. The

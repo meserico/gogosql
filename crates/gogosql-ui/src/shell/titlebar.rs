@@ -519,12 +519,6 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
                     sources: Vec::new(),
                 });
             }
-            if item(ui, t("Menu_Tools_ExportHistory"), None, true) {
-                state.send(AppCommand::ExportHistory);
-            }
-            if item(ui, t("Menu_Tools_ImportHistory"), None, true) {
-                state.send(AppCommand::ImportHistory);
-            }
             ui.separator();
             ui.menu_button(t("Menu_Language"), |ui| {
                 let current = gogosql_localization::current_culture();

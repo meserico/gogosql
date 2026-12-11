@@ -99,17 +99,40 @@ impl Demo {
         })
     }
 
-    /// Connects and reads the catalogue on a background task.
+    /// Connects and reads the catalogue on a background task; for the `history` scenario it
+    /// also writes two exports of the demo connection into the (throwaway) export history.
     fn prepare(
         app: &GoGoSqlApp,
         descriptor: ConnectionDescriptor,
         builder: bool,
+        history: bool,
     ) -> crate::tasks::Pending<Prepared> {
         let connections = app.state.connections.clone();
+        let exports = app.state.stores.exports();
         let task = gogosql_abstractions::BackgroundTaskDescriptor::new("Metadata_Loading")
             .category(gogosql_abstractions::BackgroundTaskCategory::Metadata);
         app.state.spawn(task, move |_, cancel| {
             let session = connections.connect(&descriptor, cancel)?;
+            if history {
+                for (name, format, rows) in [("orders", "xlsx", 1250), ("customers", "csv", 84)] {
+                    exports.add(gogosql_abstractions::ExportHistoryEntry {
+                        id: uuid::Uuid::new_v4(),
+                        connection_id: descriptor.id,
+                        connection_name: descriptor.display_name.clone(),
+                        objects: vec![gogosql_abstractions::ExportedObject {
+                            name: name.into(),
+                            schema_name: None,
+                            kind: "Table".into(),
+                            qualified_name: name.into(),
+                        }],
+                        format_id: Some(format.into()),
+                        destination_path: format!("~/exports/{name}.{format}"),
+                        row_count: rows,
+                        exported_at: Some(chrono::Utc::now()),
+                        ..Default::default()
+                    })?;
+                }
+            }
             let tables: std::collections::HashMap<String, MetadataNode> =
                 crate::documents::canvas::collect_tables(&session, None, cancel)?
                     .into_iter()
@@ -152,7 +175,12 @@ impl Demo {
                 .parameters
                 .insert("DataSource".into(), path.clone());
             if self.scenario != "sessions" {
-                self.preparing = Some(Self::prepare(app, descriptor, self.scenario == "builder"));
+                self.preparing = Some(Self::prepare(
+                    app,
+                    descriptor,
+                    self.scenario == "builder",
+                    self.scenario == "history",
+                ));
             }
         }
         if self.scenario == "sessions" {
@@ -207,7 +235,13 @@ impl Demo {
                 session: Some(session.clone()),
                 target: None,
             }),
-            "history" => Some(AppCommand::ExportHistory),
+            "history" => Some(AppCommand::ShowOverlay(Box::new(
+                crate::overlays::export_wizard::ExportWizard::new(
+                    &app.state,
+                    Some(session.clone()),
+                )
+                .showing_history(),
+            ))),
             "designer" => node("orders").map(|node| AppCommand::OpenTableDesigner {
                 session: session.clone(),
                 node,

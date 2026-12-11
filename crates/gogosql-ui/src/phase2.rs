@@ -200,18 +200,6 @@ pub fn import_wizard(
     )))
 }
 
-pub fn export_history(state: &mut AppState) -> Phase2Outcome {
-    Phase2Outcome::Overlay(Box::new(
-        crate::overlays::transfer_history::TransferHistory::exports(state),
-    ))
-}
-
-pub fn import_history(state: &mut AppState) -> Phase2Outcome {
-    Phase2Outcome::Overlay(Box::new(
-        crate::overlays::transfer_history::TransferHistory::imports(state),
-    ))
-}
-
 pub fn generate_scripts(
     state: &mut AppState,
     session: Arc<Session>,

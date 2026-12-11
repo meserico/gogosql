@@ -1,7 +1,8 @@
 //! The wizard frame shared by the export and import wizards: a title, "step n of m", the
 //! current step's header, its content, and Back / Next / Finish / Cancel. Steps can be skipped
 //! by what earlier steps chose (a script has no format to pick), and the numbering counts only
-//! the steps that are shown.
+//! the steps that are shown. A switch at the top turns the wizard to the history of the
+//! transfers that ran ([`super::transfer_history::HistoryPanel`]) and back.
 //!
 //! **Template Method** (GoF): [`WizardNav`] owns the walk through the steps; each wizard fills in
 //! what a step shows and whether it may be left.
@@ -57,23 +58,72 @@ pub enum WizardAction {
     Cancel,
 }
 
-/// The wizard's title, its step counter and the step's header.
-pub fn header(ui: &mut Ui, title_key: &str, step_header_key: &str, number: usize, count: usize) {
+/// Which face of a transfer wizard is shown: a new transfer, walked step by step, or the
+/// history of the ones that ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WizardView {
+    #[default]
+    Steps,
+    History,
+}
+
+/// The switch at the top of a transfer wizard between a new transfer and its history.
+pub struct ViewSwitch<'a> {
+    pub view: &'a mut WizardView,
+    /// "New export" / "New import", with its icon: built once with the wizard.
+    pub steps_label: &'a str,
+    /// "Recent exports (3)", with its icon: built by the history when its entries change.
+    pub history_label: &'a str,
+    /// Off while a transfer runs or the history is busy.
+    pub enabled: bool,
+}
+
+/// The wizard's title with, on the steps, its step counter; under it the switch between a new
+/// transfer and its history; then, on the steps, the progress dots and the step's header.
+pub fn header(
+    ui: &mut Ui,
+    title_key: &str,
+    switch: ViewSwitch<'_>,
+    step_header_key: &str,
+    number: usize,
+    count: usize,
+) {
     let p = Palette::of(ui.ctx());
+    let steps = *switch.view == WizardView::Steps;
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(t(title_key))
                 .size(18.0)
                 .family(theme::semibold_family()),
         );
-        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                RichText::new(tf("Wizard_StepOf", &[&number, &count]))
-                    .size(12.0)
-                    .color(p.muted),
-            );
+        if steps {
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(tf("Wizard_StepOf", &[&number, &count]))
+                        .size(12.0)
+                        .color(p.muted),
+                );
+            });
+        }
+    });
+    ui.add_space(4.0);
+    ui.add_enabled_ui(switch.enabled, |ui| {
+        ui.horizontal(|ui| {
+            for (view, label) in [
+                (WizardView::Steps, switch.steps_label),
+                (WizardView::History, switch.history_label),
+            ] {
+                if ui.selectable_label(*switch.view == view, label).clicked() {
+                    *switch.view = view;
+                }
+            }
         });
     });
+    widgets::hairline(ui);
+    ui.add_space(8.0);
+    if !steps {
+        return;
+    }
     // The dots say how far along the wizard is at a glance.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -224,6 +274,11 @@ pub fn format_settings(
                 ui.end_row();
             }
         });
+}
+
+/// The label of the switch's "new transfer" side: its icon and its name, built once.
+pub fn steps_label(icon: &str, key: &str) -> String {
+    format!("{icon}  {}", t(key))
 }
 
 /// The open connections a wizard offers, read again only when the list of sessions changed

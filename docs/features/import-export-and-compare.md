@@ -92,18 +92,26 @@ confirm; transfers and comparisons run in the background with a live log.
 
 ![Recent exports](../screenshots/19-export-history.png)
 
-- **Where:** last step of the export wizard > Save as repeatable task; Tools > Recent exports….
+- **Where:** last step of the export wizard > Save as repeatable task; the switch at the top of
+  the export wizard (Tools > Export Data…) > **Recent exports (N)**; the import wizard has the
+  same switch, **Recent imports (N)**. There are no separate history entries in the menus.
 - **How:** a saved export keeps its choices under a name (written in the background), to run
   again by hand or from a scheduled task. The button is enabled only when the export could
   run (its tooltip names what is missing: a format, a destination, objects, a whole-number row
   limit); saving again from the same wizard updates the task ("Update repeatable task")
-  instead of adding another (see [Administration](administration.md)). Recent exports lists the exports that
-  ran, newest first; Repeat opens the wizard on its summary with the same choices (on the destination step
+  instead of adding another (see [Administration](administration.md)). Each transfer wizard
+  opens on **New export** / **New import**; the other side of its switch, Recent exports (with
+  the count, read in the background when the wizard opens), lists the exports that
+  ran, newest first, as cards with **Repeat** and **Remove from the history**, and **Clear the
+  history** and **Close** below. The switch is off while a transfer runs or a repeat waits for
+  its connection. Repeat loads the export into the same wizard, back on its steps: on its summary with the same choices (on the destination step
   instead when objects that are gone leave one file where there were several, so the old
   folder or archive path is not used as a file). When the
   export's connection is saved but not open, Repeat opens it the usual way (asking for the
   password of an **Ask every time** connection, without opening an editor) and the wizard
-  follows once it is open; the list itself is read in the background, and **Remove from the history**
+  loads it once it is open; when the connection is neither open nor saved, "Connection no
+  longer available" says so and the history stays up (for an import, "Connection not found",
+  and the import still loads, for you to choose the connection); the list itself is read in the background, and **Remove from the history**
   and **Clear the history** rewrite the history file in the background too (Clear the history
   asks first, "Clear the history?", since it cannot be undone), as does the entry
   each finished export and import adds. With privacy mode on, the connection names in the
@@ -215,8 +223,10 @@ confirm; transfers and comparisons run in the background with a live log.
     dots included (`sales.2024.csv` gives `sales.2024`).
 - **Notes:** Save definition… stores every choice in a `.ggsimport` file (key columns for
   update if exists, the rejected rows file, what is disabled during the import and the edited
-  CREATE TABLE included), written in the background, and so does the import history; Tools >
-  Open import definition… and Tools > Recent imports… run an import again. Whether the file of
+  CREATE TABLE included), written in the background, and so does the import history; the import wizard's Recent
+  imports lists the imports that ran (Repeat, Remove from the history, Clear the history) and
+  has **Open definition…**, which reads a `.ggsimport` file in the background and loads it into
+  the wizard; both run an import again. Whether the file of
   a restored import is still there is asked in the background; when it is gone the wizard opens
   on its first step. A restored import never replaces an existing rejected rows file.
 

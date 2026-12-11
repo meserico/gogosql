@@ -15,7 +15,7 @@ The user interface is an eframe/egui application. `gogosql-app` only calls `gogo
 | `editor/` | The SQL text editor widget: `code_editor` (TextEdit + gutter + find/replace + go to line + async completion), `highlight` (colouring from `gogosql_sql::tokenizer`), `text_ops` (pure, tested), `snippets`. |
 | `results/` | Results area: `ResultsPane` (tabs, pinning), `grid` (virtualised editable grid), `cards` (affected rows / schema change / messages / error), `plan`, `value_viewer`, `copy` (TSV/CSV/JSON/Markdown/INSERT). |
 | `tools/` | Dock tools: explorer, connections (with `folders`: the nested connection folders, their tree, menus and drops), properties, task center / notifications / messages (`activity`), query history. |
-| `overlays/` | In-window dialogs: `OverlayStack` + `Overlay` trait (a barrier dialog, the lock screen, stays on top of any pushed after it); confirmation, connection editor, preferences, about, SQL preview. |
+| `overlays/` | In-window dialogs: `OverlayStack` + `Overlay` trait (a barrier dialog, the lock screen, stays on top of any pushed after it); confirmation, connection editor, preferences, about, SQL preview; the export and import wizards (`wizard.rs` frame, with a switch to the history view of `transfer_history.rs`). |
 | `shell/` | Window chrome: title bar + menus, status bar, toasts, resize handles, the strips and sliding overlay of minimized tool panels. |
 | `updates.rs` | The application update as the interface shows it: the check (start and Help), the card (available, downloading, ready, updated, failed), "Restart now"; the work is `gogosql_update`'s. |
 | `phase2.rs` | Entry points of every phase-2 feature (currently an information toast). |

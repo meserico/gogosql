@@ -10,7 +10,8 @@
 //! file, the target or the connection changed. (Comparing the file's schema by reference would make a revisit look like a new file and
 //! throw the edits away.)
 
-use super::wizard::{self, WizardAction, WizardNav};
+use super::transfer_history::{self, HistoryAction, HistoryPanel, Repeated};
+use super::wizard::{self, WizardAction, WizardNav, WizardView};
 use super::{Overlay, OverlayResult};
 use crate::file_dialogs::{self, DialogPurpose, PendingDialog};
 use crate::i18n::{t, tf};
@@ -884,6 +885,11 @@ pub struct ImportWizard {
     ddl_preview: Option<(Pending<String>, u64)>,
     /// The summary's lines, written once while the summary step is shown.
     summary: Option<Vec<(String, String)>>,
+    /// Whether the steps or the history of the imports that ran are shown.
+    view: WizardView,
+    /// "New import", the switch's other side, built once.
+    steps_label: String,
+    history: HistoryPanel<ImportHistoryEntry>,
 }
 
 impl ImportWizard {
@@ -891,6 +897,16 @@ impl ImportWizard {
         state: &AppState,
         session: Option<Arc<Session>>,
         target: Option<MetadataNode>,
+    ) -> Self {
+        Self::build(state, session, target, HistoryPanel::new(state))
+    }
+
+    /// The wizard with its history already at hand (a repeat keeps the one it came from).
+    fn build(
+        state: &AppState,
+        session: Option<Arc<Session>>,
+        target: Option<MetadataNode>,
+        history: HistoryPanel<ImportHistoryEntry>,
     ) -> Self {
         let sessions = wizard::OpenSessions::new(state);
         let session = session
@@ -928,6 +944,9 @@ impl ImportWizard {
             file_probe: FileProbe::default(),
             done: false,
             ddl_preview: None,
+            view: WizardView::Steps,
+            steps_label: wizard::steps_label(icons::IMPORT, "Wizard_Import_NewTab"),
+            history,
         };
         wizard.set_session(state, session);
         wizard
@@ -1007,13 +1026,28 @@ impl ImportWizard {
         self.ddl_preview = Some((pending, written_for));
     }
 
+    /// Opens on the history of the imports that ran rather than on a new one.
+    pub fn showing_history(mut self) -> Self {
+        self.view = WizardView::History;
+        self
+    }
+
     /// Opens with every choice of an earlier import (history or definition file).
     pub fn restore(
         state: &AppState,
         session: Option<Arc<Session>>,
         entry: ImportHistoryEntry,
     ) -> Self {
-        let mut wizard = Self::new(state, session.clone(), None);
+        Self::restore_with(state, session, entry, HistoryPanel::new(state))
+    }
+
+    fn restore_with(
+        state: &AppState,
+        session: Option<Arc<Session>>,
+        entry: ImportHistoryEntry,
+        history: HistoryPanel<ImportHistoryEntry>,
+    ) -> Self {
+        let mut wizard = Self::build(state, session.clone(), None, history);
         wizard.model.source_path = entry.source_path.clone();
         if let Some(format) = wizard
             .formats
@@ -1059,6 +1093,14 @@ impl ImportWizard {
             wizard.revealed = true;
         }
         wizard
+    }
+
+    /// Loads an import of the history (or of a definition file) into this wizard, in place of
+    /// what it held: the steps come back with the same choices, and the history stays as it is.
+    fn repeat(&mut self, state: &AppState, repeated: Repeated<ImportHistoryEntry>) {
+        let history = std::mem::replace(&mut self.history, HistoryPanel::idle());
+        // The wizard it replaces is dropped: its background reads are cancelled with it.
+        *self = Self::restore_with(state, repeated.session, repeated.entry, history);
     }
 
     fn set_session(&mut self, state: &AppState, session: Option<Arc<Session>>) {
@@ -1432,10 +1474,7 @@ impl ImportWizard {
                 crate::documents::database_of(session),
                 result.inserted_rows,
             ) {
-                super::transfer_history::remember(
-                    state,
-                    super::transfer_history::Remembered::Import(entry),
-                );
+                transfer_history::remember(state, entry);
             }
             // The table may be new: the explorer shows what is there now.
             session.invalidate(None);
@@ -2304,15 +2343,35 @@ impl Overlay for ImportWizard {
         if self.done {
             return OverlayResult::Close;
         }
+        if let Some(repeated) = self.history.poll(state) {
+            self.repeat(state, repeated);
+        }
         let number = self.nav.step_number(|_| false);
         let count = self.nav.step_count(|_| false);
+        let switch_enabled = self.running.is_none() && !self.history.busy();
         wizard::header(
             ui,
             "Wizard_Import_Title",
+            wizard::ViewSwitch {
+                view: &mut self.view,
+                steps_label: &self.steps_label,
+                history_label: self.history.tab_label(),
+                enabled: switch_enabled,
+            },
             STEP_HEADERS[self.nav.current],
             number,
             count,
         );
+        if self.view == WizardView::History {
+            match self.history.ui(ui, state) {
+                HistoryAction::Repeat(repeated) => self.repeat(state, repeated),
+                HistoryAction::Close if Overlay::cancel(self, state) => {
+                    return OverlayResult::Close;
+                }
+                HistoryAction::Close | HistoryAction::None => {}
+            }
+            return OverlayResult::Keep;
+        }
         let restoring = self.restore.is_some();
         egui::ScrollArea::vertical()
             .id_salt("import_step")

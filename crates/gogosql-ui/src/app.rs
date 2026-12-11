@@ -516,6 +516,16 @@ impl GoGoSqlApp {
         ));
     }
 
+    /// The open sessions of saved connection `id` in the work session in front.
+    fn open_sessions_of(&self, id: uuid::Uuid) -> Vec<uuid::Uuid> {
+        self.state
+            .sessions()
+            .iter()
+            .filter(|s| s.descriptor().id == id)
+            .map(|s| s.id())
+            .collect()
+    }
+
     /// Everything that held a session lets go of it.
     fn session_gone(&mut self, session_id: uuid::Uuid) {
         for (_, tab) in self.dock.iter_all_tabs_mut() {
@@ -754,21 +764,31 @@ impl GoGoSqlApp {
             }
             AppCommand::DeleteConnection(id) => {
                 if let Some(d) = self.state.saved_connections.iter().find(|d| d.id == id) {
+                    // An open connection is closed with it: the question says so.
+                    let message = if self.open_sessions_of(id).is_empty() {
+                        "Connection_ForgetMessage"
+                    } else {
+                        "Connection_ForgetOpenMessage"
+                    };
                     let confirmation = Confirmation::new(
                         t("Connection_ForgetTitle"),
-                        tf(
-                            "Connection_ForgetMessage",
-                            &[&crate::workspace::connection_name(d)],
-                        ),
+                        tf(message, &[&crate::workspace::connection_name(d)]),
                         t("Connection_Forget"),
                         vec![AppCommand::DeleteConnectionConfirmed(id)],
                     );
                     self.overlays.push(Box::new(confirmation), now);
                 }
             }
-            AppCommand::DeleteConnectionConfirmed(id) => self
-                .saved_connections
-                .push(&self.state, saved_connections::Change::Delete(id)),
+            AppCommand::DeleteConnectionConfirmed(id) => {
+                // Forgetting a connection closes it first (as Disconnect does): an open session
+                // of a forgotten connection would stay in the tree as an unsaved one. Every
+                // forget (one connection, a folder's contents) comes through here.
+                for session in self.open_sessions_of(id) {
+                    self.disconnect(session);
+                }
+                self.saved_connections
+                    .push(&self.state, saved_connections::Change::Delete(id))
+            }
             AppCommand::SaveConnection(descriptor) => self
                 .saved_connections
                 .push(&self.state, saved_connections::Change::Save(descriptor)),
@@ -1062,8 +1082,6 @@ impl GoGoSqlApp {
             AppCommand::ImportWizard { session, target } => {
                 self.phase2(|s, _| phase2::import_wizard(s, session, target))
             }
-            AppCommand::ExportHistory => self.phase2(|s, _| phase2::export_history(s)),
-            AppCommand::ImportHistory => self.phase2(|s, _| phase2::import_history(s)),
             AppCommand::GenerateScripts { session, scope } => {
                 self.phase2(|s, _| phase2::generate_scripts(s, session, scope))
             }

@@ -208,7 +208,9 @@ fn repeating_a_transfer_opens_its_connection_through_the_shell() {
                 .unwrap();
         }),
         Box::new(|app| {
-            Box::new(gogosql_ui::overlays::transfer_history::TransferHistory::exports(app))
+            Box::new(
+                gogosql_ui::overlays::export_wizard::ExportWizard::new(app, None).showing_history(),
+            )
         }),
     );
     run_until(&mut h, |h| {

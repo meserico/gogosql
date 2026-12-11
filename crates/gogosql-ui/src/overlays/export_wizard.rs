@@ -10,7 +10,8 @@
 //! [`ExportModel`] holds every choice and every rule about them, with no egui and no session, so
 //! the rules are tested on their own; [`ExportWizard`] draws it and runs it.
 
-use super::wizard::{self, WizardAction, WizardNav};
+use super::transfer_history::{self, HistoryAction, HistoryPanel, Repeated};
+use super::wizard::{self, WizardAction, WizardNav, WizardView};
 use super::{Overlay, OverlayResult};
 use crate::file_dialogs::{self, DialogPurpose, PendingDialog};
 use crate::i18n::{t, tf};
@@ -648,10 +649,24 @@ pub struct ExportWizard {
     done: bool,
     /// The scheduled task this wizard saved: saving again updates it instead of adding another.
     saved_task: Option<uuid::Uuid>,
+    /// Whether the steps or the history of the exports that ran are shown.
+    view: WizardView,
+    /// "New export", the switch's other side, built once.
+    steps_label: String,
+    history: HistoryPanel<ExportHistoryEntry>,
 }
 
 impl ExportWizard {
     pub fn new(state: &AppState, session: Option<Arc<Session>>) -> Self {
+        Self::build(state, session, HistoryPanel::new(state))
+    }
+
+    /// The wizard with its history already at hand (a repeat keeps the one it came from).
+    fn build(
+        state: &AppState,
+        session: Option<Arc<Session>>,
+        history: HistoryPanel<ExportHistoryEntry>,
+    ) -> Self {
         let sessions = wizard::OpenSessions::new(state);
         let session = session
             .filter(|s| s.is_open())
@@ -683,6 +698,9 @@ impl ExportWizard {
             summary_missing: None,
             done: false,
             saved_task: None,
+            view: WizardView::Steps,
+            steps_label: wizard::steps_label(icons::EXPORT, "Wizard_Export_NewTab"),
+            history,
         };
         wizard.set_session(state, session);
         wizard
@@ -726,9 +744,20 @@ impl ExportWizard {
         wizard
     }
 
+    /// Opens on the history of the exports that ran rather than on a new one.
+    pub fn showing_history(mut self) -> Self {
+        self.view = WizardView::History;
+        self
+    }
+
     /// Opens on the summary of an export that ran before, with the same choices.
-    pub fn restore(state: &AppState, session: Arc<Session>, entry: ExportHistoryEntry) -> Self {
-        let mut wizard = Self::new(state, Some(session));
+    fn restore(
+        state: &AppState,
+        session: Arc<Session>,
+        entry: ExportHistoryEntry,
+        history: HistoryPanel<ExportHistoryEntry>,
+    ) -> Self {
+        let mut wizard = Self::build(state, Some(session), history);
         wizard.model.set_content(entry.content);
         if let Some(format) = entry.format_id.as_deref().and_then(|id| {
             wizard
@@ -767,6 +796,17 @@ impl ExportWizard {
             wizard.restore = Some(entry);
         }
         wizard
+    }
+
+    /// Loads an export of the history into this wizard, in place of what it held: the steps
+    /// come back on its summary with the same choices, and the history stays as it is.
+    fn repeat(&mut self, state: &AppState, repeated: Repeated<ExportHistoryEntry>) {
+        let Some(session) = repeated.session else {
+            return;
+        };
+        let history = std::mem::replace(&mut self.history, HistoryPanel::idle());
+        // The wizard it replaces is dropped: its catalogue read is cancelled with it.
+        *self = Self::restore(state, session, repeated.entry, history);
     }
 
     fn set_session(&mut self, state: &AppState, session: Option<Arc<Session>>) {
@@ -914,10 +954,7 @@ impl ExportWizard {
                 crate::documents::database_of(session),
                 rows,
             );
-            super::transfer_history::remember(
-                state,
-                super::transfer_history::Remembered::Export(entry),
-            );
+            transfer_history::remember(state, entry);
         }
         self.done = true;
     }
@@ -1774,16 +1811,36 @@ impl Overlay for ExportWizard {
         if self.done {
             return OverlayResult::Close;
         }
+        if let Some(repeated) = self.history.poll(state) {
+            self.repeat(state, repeated);
+        }
         let skipped = |s: &Self, i: usize| s.skipped(i);
         let number = self.nav.step_number(|i| skipped(self, i));
         let count = self.nav.step_count(|i| skipped(self, i));
+        let switch_enabled = self.running.is_none() && !self.history.busy();
         wizard::header(
             ui,
             self.title_key,
+            wizard::ViewSwitch {
+                view: &mut self.view,
+                steps_label: &self.steps_label,
+                history_label: self.history.tab_label(),
+                enabled: switch_enabled,
+            },
             STEP_HEADERS[self.nav.current],
             number,
             count,
         );
+        if self.view == WizardView::History {
+            match self.history.ui(ui, state) {
+                HistoryAction::Repeat(repeated) => self.repeat(state, repeated),
+                HistoryAction::Close if Overlay::cancel(self, state) => {
+                    return OverlayResult::Close;
+                }
+                HistoryAction::Close | HistoryAction::None => {}
+            }
+            return OverlayResult::Keep;
+        }
         egui::ScrollArea::vertical()
             .id_salt("export_step")
             .max_height(480.0)
