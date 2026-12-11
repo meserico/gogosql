@@ -19,7 +19,7 @@
   #define Binary   Root + "\target\release\" + Executable
 #endif
 #ifndef Version
-  #define Version  "0.9.4"
+  #define Version  "0.9.5"
 #endif
 ; Windows version resources take numbers only: a pre-release suffix (1.2.0-rc.1) is dropped
 ; there, while the file name and the displayed version keep it.
