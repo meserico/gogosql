@@ -1634,3 +1634,64 @@ pub fn role_copy_scenario(
         &copied,
     );
 }
+
+/// A result read page by page through the engine's cursor stays editable when its table has a
+/// key: the cursor's fetches return rows only, so the source of the columns is asked of the
+/// engine for the statement itself (`DriverConnection::describe_result`) where the fetches cannot
+/// say it. `table` is a fresh table of the engine's `table` helper (`id` its primary key).
+pub fn scenario_paged_result_is_editable(session: &Session, table: &str) {
+    for i in 101..=130 {
+        exec_raw(
+            session,
+            &format!("INSERT INTO {table} (id, name, qty, code) VALUES ({i}, 'n{i}', {i}, 'p{i}')"),
+        );
+    }
+    let _ = session.with_connection(|c| c.commit());
+    let request = ExecutionRequest {
+        repeats: Vec::new(),
+        statements: session
+            .dialect()
+            .split(&format!("SELECT * FROM {table} WHERE id > 100 ORDER BY id")),
+        options: ExecutionOptions {
+            max_rows: 10,
+            keep_cursor: true,
+            ..ExecutionOptions::default()
+        },
+    };
+    let mut set = None;
+    session
+        .execute(
+            &request,
+            &NullTaskContext,
+            &CancellationToken::none(),
+            &mut |r| {
+                if let StatementResult::ResultSet(rs) = r {
+                    set = Some(rs);
+                }
+            },
+        )
+        .unwrap();
+    let set = set.expect("a result set");
+    assert!(set.rows.is_truncated, "read page by page");
+    assert!(set.rows.cursor.is_some(), "through a cursor");
+    assert!(set.identity.is_editable(), "{:?}", set.identity);
+    // Only the query's own columns: a status column the engine adds to cursor fetches is dropped.
+    assert_eq!(set.shown_ordinals().len(), 4, "{:?}", set.columns);
+    let name = set
+        .columns
+        .iter()
+        .position(|c| c.name.eq_ignore_ascii_case("name"))
+        .expect("the name column");
+    let change = RowChange {
+        kind: RowChangeKind::Update,
+        original_values: Some(set.rows.rows[0].clone()),
+        changed_values: BTreeMap::from([(name, Value::Text("edited".into()))]),
+        original_is_complete: true,
+    };
+    // The grid gives the rest of the result up before writing, as the interface does.
+    session.close_cursor(set.rows.cursor.expect("checked above"));
+    let outcome = apply_grid(session, &set, &[change]).expect("apply");
+    assert_eq!(outcome.affected_rows, 1);
+    let edited = rows(session, &format!("SELECT name FROM {table} WHERE id = 101"));
+    assert_eq!(edited[0][0].as_deref(), Some("edited"));
+}

@@ -39,7 +39,11 @@ Read more of a result than the row limit allowed.
 - **How:** a single plain query cut at the row limit keeps its result open, and Load more / Load
   all read the next rows from it: the statement does not run again and the rows already shown,
   and their edits, stay (rows added in the grid keep their place and their values, after the
-  rows read). When the result could not stay open, Load more / Load all run the statement again
+  rows read). A result kept open this way is editable by the same rules as any other: on SQL
+  Server, whose cursor fetches do not say which table the rows come from, the source of the
+  columns is asked of the server for the statement before the cursor opens (not inside an open
+  transaction), and the status column the server adds to each fetched row is never shown. When
+  the result could not stay open, Load more / Load all run the statement again
   with a higher limit (Load all reads at most 1,000,000 rows, the most a grid holds, and says so:
   "The grid holds at most 1000000 rows. Export writes the whole result."); that replaces the rows, so the buttons are disabled while edits are
   pending ("apply or revert the pending changes first"). When an open result was closed meanwhile

@@ -279,6 +279,19 @@ pub trait DriverConnection: Send {
         true
     }
 
+    /// Where the columns of the first result of `sql` come from, asked of the engine without
+    /// running the statement, one entry per visible column. Used for a result read through a
+    /// server cursor: the cursor's fetches return rows only, so the engine never says there which
+    /// table they come from, and the result would read as of unknown source (not editable) even
+    /// when its table has a key. `None` when the engine cannot tell, or will not now.
+    fn describe_result(
+        &mut self,
+        _sql: &str,
+        _cancel: &CancellationToken,
+    ) -> Option<Vec<Option<ColumnOrigin>>> {
+        None
+    }
+
     /// Whether the connection supports savepoints, which let a grid write inside the user's open
     /// transaction be undone without undoing the user's own earlier work. Where it does not, such
     /// a write is refused rather than risking that work.

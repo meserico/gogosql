@@ -1673,6 +1673,9 @@ impl Session {
             return self.open_native_cursor(id, conn, dialect, statement, request, started, cancel);
         };
         let in_tx = self.transaction.lock().in_transaction();
+        // Asked before the cursor (and any transaction it needs) opens: the fetches cannot say
+        // which table the rows come from, the engine can say it of the statement itself.
+        let described = conn.describe_result(&statement.text, cancel);
         let options = CommandOptions {
             max_rows: 0,
             timeout_seconds: request.options.command_timeout_seconds,
@@ -1743,11 +1746,14 @@ impl Session {
                     _ => None,
                 })
             });
-        let Some((columns, mut rows, describes_source)) = fetched else {
+        let Some((mut columns, mut rows, mut describes_source)) = fetched else {
             let _ = conn.run(&dialect.close_cursor_sql(&handle), &[], &options, cancel);
             undo(conn);
             return None;
         };
+        let extra = dialect.cursor_fetch_extra_columns();
+        columns.truncate(columns.len().saturating_sub(extra));
+        drop_trailing(&mut rows, extra);
         if savepoint {
             let _ = conn.release_savepoint(CURSOR_SAVEPOINT);
         }
@@ -1772,6 +1778,15 @@ impl Session {
             if began {
                 let _ = conn.commit();
             }
+        }
+        if !describes_source
+            && let Some(origins) = described
+            && origins.len() == columns.len()
+        {
+            for (column, origin) in columns.iter_mut().zip(origins) {
+                column.origin = origin;
+            }
+            describes_source = true;
         }
         let identity = identity::resolve(&columns, describes_source, &self.descriptor, dialect);
         Some(Ok(Some(ResultSet {
@@ -1930,7 +1945,7 @@ impl Session {
                 cancel,
             ) {
                 Ok((results, _)) => {
-                    let got: Vec<Vec<gogosql_abstractions::Value>> = results
+                    let mut got: Vec<Vec<gogosql_abstractions::Value>> = results
                         .into_iter()
                         .rev()
                         .find_map(|r| match r {
@@ -1939,6 +1954,7 @@ impl Session {
                         })
                         .unwrap_or_default();
                     let short = got.len() < chunk;
+                    drop_trailing(&mut got, dialect.cursor_fetch_extra_columns());
                     out.extend(got);
                     if short {
                         exhausted = true;
@@ -3005,4 +3021,13 @@ pub fn job_of(node: &MetadataNode) -> Option<(crate::jobs::JobFlavour, crate::jo
             id: text("job_id"),
         },
     ))
+}
+
+/// Drops the `extra` columns a cursor fetch adds after the query's own from every row.
+fn drop_trailing(rows: &mut [Vec<gogosql_abstractions::Value>], extra: usize) {
+    if extra > 0 {
+        for row in rows {
+            row.truncate(row.len().saturating_sub(extra));
+        }
+    }
 }

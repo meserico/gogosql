@@ -58,6 +58,11 @@ impl Dialect for SqlServerDialect {
         ))
     }
 
+    /// `sp_cursorfetch` ends every row with `ROWSTAT`, the fetch status of the row.
+    fn cursor_fetch_extra_columns(&self) -> usize {
+        1
+    }
+
     /// `sp_cursorfetch` with fetch type 2 (NEXT).
     fn fetch_cursor_sql(&self, handle: &str, rows: usize) -> String {
         format!("EXEC sp_cursorfetch {handle}, 2, 0, {rows}")

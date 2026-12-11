@@ -1005,6 +1005,25 @@ pub fn translate(error: tiberius::error::Error) -> GgsError {
 }
 
 impl DriverConnection for SqlServerConnection {
+    /// The same description a plain run gets (`sp_describe_first_result_set` under a lock
+    /// timeout, cached per text), for a result read through `sp_cursoropen`, whose fetches carry
+    /// no browse information. Not inside the user's transaction, as for a plain run: a failed
+    /// description there could doom it under `XACT_ABORT`.
+    fn describe_result(
+        &mut self,
+        sql: &str,
+        cancel: &CancellationToken,
+    ) -> Option<Vec<Option<ColumnOrigin>>> {
+        if self.transaction_open
+            || self.statements_not_executed
+            || !wants_description(sql)
+            || cancel.is_cancelled()
+        {
+            return None;
+        }
+        self.describe(sql, &CommandOptions::default(), cancel)
+    }
+
     fn run(
         &mut self,
         sql: &str,

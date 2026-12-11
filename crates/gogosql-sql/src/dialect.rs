@@ -362,6 +362,12 @@ pub trait Dialect: Send + Sync {
         format!("FETCH NEXT {rows} FROM {handle}")
     }
 
+    /// Columns the engine adds after the query's own in every fetch of an open cursor (SQL
+    /// Server's `sp_cursorfetch` adds `ROWSTAT`): dropped from the result, never shown.
+    fn cursor_fetch_extra_columns(&self) -> usize {
+        0
+    }
+
     /// Closes an open cursor.
     fn close_cursor_sql(&self, handle: &str) -> String {
         format!("CLOSE {handle}")

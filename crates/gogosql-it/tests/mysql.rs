@@ -362,6 +362,15 @@ fn emulated_debugger_function_through_the_controller() {
     assert_eq!(outcome.row_sets[0].1, vec![vec!["42".to_string()]]);
 }
 
+/// A result read page by page through the cursor stays editable (its table has a key).
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn cursor_paged_result_is_editable() {
+    let s = session();
+    let t = table(&s, "paged_edit");
+    common::scenario_paged_result_is_editable(&s, &t);
+}
+
 #[test]
 #[ignore = "needs MySQL (scripts/integration-tests.py)"]
 fn cursor_load_more() {

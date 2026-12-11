@@ -118,6 +118,15 @@ fn connect_and_query() {
     assert_eq!(rs.rows.rows.len(), 1);
 }
 
+/// A result read page by page through the cursor stays editable (its table has a key).
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn cursor_paged_result_is_editable() {
+    let s = session();
+    let t = table(&s, "paged_edit");
+    common::scenario_paged_result_is_editable(&s, &t);
+}
+
 #[test]
 #[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
 fn cursor_load_more() {
