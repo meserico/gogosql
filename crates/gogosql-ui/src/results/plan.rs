@@ -428,6 +428,9 @@ impl PlanView {
             .striped(true)
             .resizable(true)
             .auto_shrink([false, false])
+            // One line per operator: the tree depth indents the operation sideways (a top-down
+            // cell turned it into vertical space and pushed the name out of its row).
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
             .columns(Column::initial(90.0), 5)
             .column(Column::remainder().clip(true))
             .header(22.0, |mut h| {
@@ -505,7 +508,10 @@ impl PlanView {
                             RichText::new(&n.operation).family(crate::theme::semibold_family()),
                         );
                         if let Some(d) = &n.detail {
-                            ui.label(RichText::new(d).size(11.5).color(p.muted));
+                            ui.add(
+                                egui::Label::new(RichText::new(d).size(11.5).color(p.muted))
+                                    .truncate(),
+                            );
                         }
                         if !n.properties.is_empty() {
                             r.on_hover_ui(|ui| {

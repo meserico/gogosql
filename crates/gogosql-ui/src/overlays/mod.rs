@@ -227,7 +227,9 @@ impl OverlayStack {
                     ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
                 });
 
-            let width = overlay.width();
+            // Never wider than the window: a dialog laid out for a wide window adapts to a
+            // narrow one (its margins and the scroll bar lane are taken off).
+            let width = overlay.width().min((area.width() - 96.0).max(280.0));
             let max_height = (area.height() - 80.0).min(720.0);
             let offset = 12.0 * (1.0 - ease);
             // Panes dialogs get a fixed box no larger than the window allows.

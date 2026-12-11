@@ -668,6 +668,77 @@ pub fn radio(ui: &mut Ui, selected: bool, label: impl Into<String>) -> Response 
     }
 }
 
+/// A segmented control: a few exclusive choices drawn as one rounded track whose chosen segment
+/// is filled with the accent. Announced as a group of radio buttons, each named by its label.
+/// Returns whether the value changed.
+pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, choices: &[(T, &str)]) -> bool {
+    let p = Palette::of(ui.ctx());
+    let font = FontId::new(12.5, theme::semibold_family());
+    let (pad, height, inset) = (12.0, 26.0, 2.0);
+    let widths: f32 = choices
+        .iter()
+        .map(|(_, label)| {
+            ui.painter()
+                .layout_no_wrap(label.to_string(), font.clone(), p.foreground)
+                .size()
+                .x
+                + 2.0 * pad
+        })
+        .sum();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(widths + 2.0 * inset, height), Sense::hover());
+    let enabled = ui.is_enabled();
+    let alpha = if enabled { 1.0 } else { 0.5 };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(theme::CONTROL_RADIUS),
+        p.button_bg,
+        Stroke::new(1.0, p.border),
+        StrokeKind::Inside,
+    );
+    let mut changed = false;
+    let mut x = rect.left() + inset;
+    for (i, (choice, label)) in choices.iter().enumerate() {
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), font.clone(), p.foreground);
+        let segment = Rect::from_min_size(
+            Pos2::new(x, rect.top() + inset),
+            Vec2::new(galley.size().x + 2.0 * pad, height - 2.0 * inset),
+        );
+        x = segment.right();
+        let response = ui.interact(segment, ui.scope_id().with(("segment", i)), Sense::click());
+        let selected = *value == *choice;
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, *label)
+        });
+        let (fill, fg) = if selected {
+            (p.accent, p.on_accent)
+        } else if response.hovered() && enabled {
+            (p.hover, p.foreground)
+        } else {
+            (Color32::TRANSPARENT, p.muted)
+        };
+        ui.painter().rect_filled(
+            segment,
+            CornerRadius::same(theme::CONTROL_RADIUS - 2),
+            fill.gamma_multiply(alpha),
+        );
+        ui.painter().galley_with_override_text_color(
+            segment.center() - galley.size() * 0.5,
+            galley,
+            fg.gamma_multiply(alpha),
+        );
+        if enabled && response.clicked() && !selected {
+            *value = *choice;
+            changed = true;
+        }
+        if enabled {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+    }
+    changed
+}
+
 /// Radio buttons over a value; returns whether it changed.
 pub fn radio_value<T: PartialEq + Copy>(
     ui: &mut Ui,

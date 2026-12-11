@@ -34,6 +34,8 @@ use gogosql_data::Session;
 use gogosql_data::admin::Engine;
 use std::sync::Arc;
 
+mod view;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Identical,
@@ -394,8 +396,10 @@ pub struct SchemaCompare {
     counts: Option<(String, Option<String>)>,
     selected: Option<usize>,
     error: Option<String>,
-    /// A DDL script used as the source instead of the connection.
-    source_file: Option<std::path::PathBuf>,
+    /// Whether the source is a connection or a DDL script file.
+    source_kind: SourceKind,
+    /// The DDL script read when the source is a file, with its path as shown.
+    source_file: Option<(std::path::PathBuf, String)>,
     file_dialog: Option<crate::file_dialogs::PendingDialog>,
     /// Statements of the file that are not CREATE TABLE / INDEX.
     file_skipped: usize,
@@ -417,6 +421,21 @@ pub struct SchemaCompare {
     /// The target the rows were compared against: Apply, Open in editor and Save use it, never
     /// what the Target box shows now, and are disabled once that differs.
     compared: Option<(uuid::Uuid, String)>,
+    /// The view's own cached layout and text (see [`view`]).
+    view: view::ViewCache,
+}
+
+/// Where the source definitions come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceKind {
+    Connection,
+    Script,
+}
+
+/// What Compare reads: a pair of connections, or a DDL script and the target connection.
+enum Input {
+    Live(Arc<Session>, Arc<Session>),
+    Script(std::path::PathBuf, Arc<Session>),
 }
 
 /// What the detail pane shows for the selected row, cached with what it was built from.
@@ -485,6 +504,7 @@ impl SchemaCompare {
             compared: None,
             selected: None,
             error: None,
+            source_kind: SourceKind::Connection,
             source_file: None,
             file_dialog: None,
             file_skipped: 0,
@@ -494,6 +514,43 @@ impl SchemaCompare {
             plan: None,
             save_dialog: None,
             saving: None,
+            view: view::ViewCache::default(),
+        }
+    }
+
+    /// What Compare would read with the source and target chosen now, or the localization key
+    /// of what is still missing. The one place that decides whether Compare can run.
+    fn input(
+        &self,
+        source: Option<Arc<Session>>,
+        target: Option<Arc<Session>>,
+    ) -> Result<Input, &'static str> {
+        let need_target = "Compare_NeedTarget";
+        match self.source_kind {
+            SourceKind::Connection => {
+                let source = source.ok_or("Compare_NeedSource")?;
+                Ok(Input::Live(source, target.ok_or(need_target)?))
+            }
+            SourceKind::Script => {
+                let (path, _) = self.source_file.as_ref().ok_or("Compare_NeedFile")?;
+                Ok(Input::Script(path.clone(), target.ok_or(need_target)?))
+            }
+        }
+    }
+
+    /// Starts the comparison `input` describes.
+    fn run(&mut self, state: &AppState, input: Input) {
+        match input {
+            Input::Live(source, target) => self.compare(state, source, target),
+            Input::Script(path, target) => self.compare_file(state, target, path),
+        }
+    }
+
+    /// Source and target trade places (connection and schema); only between two connections.
+    fn swap(&mut self) {
+        if self.source_kind == SourceKind::Connection {
+            std::mem::swap(&mut self.source_id, &mut self.target);
+            std::mem::swap(&mut self.source_container, &mut self.target_container);
         }
     }
 
@@ -1774,491 +1831,7 @@ fn diff_with(
     rows
 }
 
-impl Overlay for SchemaCompare {
-    fn width(&self) -> f32 {
-        980.0
-    }
-
-    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
-        let p = Palette::of(ui.ctx());
-        let mut result = OverlayResult::Keep;
-        match take_finished(&mut self.loading) {
-            Some(Ok((rows, skipped))) => {
-                self.rows = rows;
-                self.compared = self.comparing.take();
-                self.visible = None;
-                self.plan = None;
-                self.file_skipped = skipped;
-            }
-            Some(Err(e)) => self.error = Some(crate::results::file_io::error_text(&e)),
-            None => {}
-        }
-        let sessions = state.sessions();
-        let target = self
-            .target
-            .and_then(|id| sessions.iter().find(|s| s.id() == id).cloned());
-        let source = self
-            .source_id
-            .and_then(|id| sessions.iter().find(|s| s.id() == id).cloned());
-        ui.label(
-            RichText::new(t("Admin_CompareSchemas"))
-                .size(18.0)
-                .family(theme::semibold_family()),
-        );
-        if let Some(dialog) = &self.file_dialog
-            && let Some(answer) = dialog.poll()
-        {
-            self.file_dialog = None;
-            if answer.is_some() {
-                self.source_file = answer;
-            }
-        }
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{}:", t("Compare_Source"))).color(p.muted));
-            let mut from_file = self.source_file.is_some();
-            if ui
-                .radio_value(&mut from_file, false, t("Compare_SourceConnection"))
-                .clicked()
-            {
-                self.source_file = None;
-            }
-            ui.add_enabled_ui(!from_file, |ui| {
-                let named = egui::ComboBox::from_id_salt("compare_source")
-                    .selected_text(
-                        source
-                            .as_ref()
-                            .map(|s| crate::workspace::connection_name(s.descriptor()))
-                            .unwrap_or_else(|| t("Compare_ChooseSource").to_string()),
-                    )
-                    .show_ui(ui, |ui| {
-                        for s in sessions.iter() {
-                            if ui
-                                .selectable_label(
-                                    Some(s.id()) == self.source_id,
-                                    crate::workspace::connection_name(s.descriptor()),
-                                )
-                                .clicked()
-                            {
-                                self.source_id = Some(s.id());
-                            }
-                        }
-                    });
-                crate::widgets::name_combo(&named.response, t("Compare_Source"));
-                let label = ui.label(t("Compare_SourceSchema"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.source_container)
-                        .desired_width(140.0)
-                        .hint_text(t("Compare_DefaultSchema")),
-                )
-                .labelled_by(label.id);
-            });
-            let file_label = self
-                .source_file
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| t("Compare_SourceFile").to_string());
-            if ui.radio(from_file, file_label).clicked() {
-                self.file_dialog = Some(crate::file_dialogs::open_file(
-                    ui.ctx(),
-                    crate::file_dialogs::DialogPurpose::Other("compare_ddl".into()),
-                    t("Compare_SourceFile").to_string(),
-                    vec![("SQL".into(), vec!["sql".into(), "ddl".into(), "txt".into()])],
-                ));
-            }
-        });
-        if self.source_file.is_some() && self.file_skipped > 0 {
-            ui.label(
-                RichText::new(tf("Compare_FileSkipped", &[&self.file_skipped]))
-                    .size(12.0)
-                    .color(p.muted),
-            );
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(t("Transfer_Target"));
-            let named = egui::ComboBox::from_id_salt("compare_target")
-                .selected_text(
-                    target
-                        .as_ref()
-                        .map(|s| crate::workspace::connection_name(s.descriptor()))
-                        .unwrap_or_else(|| t("Transfer_ChooseTarget").to_string()),
-                )
-                .show_ui(ui, |ui| {
-                    for s in sessions.iter() {
-                        if ui
-                            .selectable_label(
-                                Some(s.id()) == self.target,
-                                crate::workspace::connection_name(s.descriptor()),
-                            )
-                            .clicked()
-                        {
-                            self.target = Some(s.id());
-                        }
-                    }
-                });
-            crate::widgets::name_combo(&named.response, t("Transfer_Target"));
-            let label = ui.label(t("Compare_TargetSchema"));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.target_container)
-                    .desired_width(160.0)
-                    .hint_text(t("Compare_DefaultSchema")),
-            )
-            .labelled_by(label.id);
-            ui.checkbox(&mut self.include_drops, t("Compare_IncludeDrops"));
-            if ui
-                .checkbox(&mut self.hide_identical, t("Compare_HideIdentical"))
-                .changed()
-            {
-                self.visible = None;
-            }
-            if ui
-                .add(
-                    AccentButton::new(t("Compare_Run"))
-                        .icon(icons::REFRESH)
-                        .enabled(
-                            target.is_some()
-                                && (source.is_some() || self.source_file.is_some())
-                                && self.loading.is_none(),
-                        ),
-                )
-                .clicked()
-                && let Some(target) = target.clone()
-            {
-                match (self.source_file.clone(), source.clone()) {
-                    (Some(path), _) => self.compare_file(state, target, path),
-                    (None, Some(source)) => self.compare(state, source, target),
-                    (None, None) => {}
-                }
-            }
-        });
-        // From here on the target is the one compared, never what the box shows now.
-        let stale = self.compared.as_ref().is_some_and(|(id, container)| {
-            Some(*id) != self.target || container != self.target_container.trim()
-        });
-        let target = self
-            .compared
-            .as_ref()
-            .filter(|_| !stale)
-            .and_then(|(id, _)| sessions.iter().find(|s| s.id() == *id).cloned());
-        if stale && !self.rows.is_empty() {
-            ui.label(RichText::new(t("Compare_TargetChanged")).color(p.warning));
-        }
-        if let Some(e) = &self.error {
-            ui.label(RichText::new(e).color(p.danger));
-        }
-        if self.loading.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(t("Metadata_Loading"));
-            });
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(150));
-        }
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(t("Compare_ObjectTypes")).color(p.muted));
-            for (kind, key) in FILTER_KINDS {
-                let mut on = self.kinds.contains(&kind);
-                if ui.checkbox(&mut on, t(key)).changed() {
-                    self.plan = None;
-                    self.visible = None;
-                    if on {
-                        self.kinds.push(kind);
-                    } else {
-                        self.kinds.retain(|k| *k != kind);
-                    }
-                }
-            }
-        });
-        self.options_ui(ui);
-        if !self.rows.is_empty() {
-            // Counted and written once per change of the rows or the filters, with the list.
-            let visible = match self.visible.take() {
-                Some(visible) => visible,
-                None => {
-                    self.counts = Some(self.counts_text());
-                    (0..self.rows.len())
-                        .filter(|&i| self.shown(&self.rows[i]))
-                        .collect()
-                }
-            };
-            if let Some((summary, unreadable)) = &self.counts {
-                ui.label(RichText::new(summary).size(12.0).color(p.muted));
-                if let Some(unreadable) = unreadable {
-                    ui.label(RichText::new(unreadable).size(12.0).color(p.danger));
-                }
-            }
-            let mut checks_changed = false;
-            let row_height = ui.spacing().interact_size.y.max(18.0);
-            egui::ScrollArea::vertical()
-                .id_salt("compare_rows")
-                .max_height(200.0)
-                .auto_shrink([false, true])
-                .show_rows(ui, row_height, visible.len(), |ui, range| {
-                    for &i in &visible[range] {
-                        let Some(r) = self.rows.get_mut(i) else {
-                            continue;
-                        };
-                        ui.horizontal(|ui| {
-                            ui.set_min_height(row_height);
-                            let mut check = ui.add_enabled(
-                                r.syncable(),
-                                egui::Checkbox::without_text(&mut r.include),
-                            );
-                            if r.order_only() {
-                                check = check.on_disabled_hover_text(t("Compare_OrderOnly"));
-                            }
-                            crate::widgets::accessible_name(&check, || {
-                                tf("Compare_IncludeObject", &[&r.name])
-                            });
-                            checks_changed |= check.changed();
-                            let color = match r.status {
-                                Status::Identical => p.muted,
-                                Status::Different => p.warning,
-                                Status::OnlySource => p.success,
-                                Status::OnlyTarget | Status::Error => p.danger,
-                            };
-                            ui.label(RichText::new(kind_label(r.kind)).color(p.muted).size(12.0));
-                            if ui
-                                .selectable_label(self.selected == Some(i), &r.name)
-                                .clicked()
-                            {
-                                self.selected = Some(i);
-                            }
-                            let status =
-                                ui.label(RichText::new(t(r.status.key())).color(color).size(12.0));
-                            if let Some(e) = &r.error {
-                                status.on_hover_text(e);
-                            }
-                        });
-                    }
-                });
-            if checks_changed {
-                self.plan = None;
-            }
-            let selected_shown = self.selected.filter(|i| visible.contains(i));
-            self.visible = Some(visible);
-            if let Some(i) = selected_shown
-                && let Some(r) = self.rows.get(i)
-            {
-                let engine = target
-                    .as_ref()
-                    .map_or(Engine::Generic, |s| Engine::of(&s.provider().id()));
-                if self
-                    .diff
-                    .as_ref()
-                    .is_none_or(|v| v.row != i || v.engine != engine)
-                {
-                    let (left, right) = (r.source_ddl.clone(), r.target_ddl.clone());
-                    let schemas = self.schemas.clone();
-                    let descriptor = BackgroundTaskDescriptor::new("Admin_CompareSchemas")
-                        .category(BackgroundTaskCategory::Metadata);
-                    let computing = state.spawn(descriptor, move |_, cancel| {
-                        let schemas = [schemas[0].as_str(), schemas[1].as_str()];
-                        line_diff(&left, &right, &schemas, cancel).map(Arc::new)
-                    });
-                    self.diff = Some(SelectedView {
-                        row: i,
-                        engine,
-                        lines: None,
-                        computing: Some(computing),
-                        script: render_script(
-                            engine,
-                            &r.script
-                                .iter()
-                                .chain(&r.deferred)
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                            false,
-                        ),
-                    });
-                }
-                if let Some(e) = &r.error {
-                    ui.label(RichText::new(e).color(p.danger));
-                }
-                if let Some(v) = &mut self.diff
-                    && let Some(done) = take_finished(&mut v.computing)
-                {
-                    v.lines = Some(done.map_err(|e| {
-                        tf(
-                            "Compare_DiffFailed",
-                            &[&crate::results::file_io::error_text(&e)],
-                        )
-                    }));
-                }
-                match self.diff.as_ref().and_then(|v| v.lines.as_ref()) {
-                    Some(Ok(lines)) => ddl_diff(ui, p, lines),
-                    Some(Err(e)) => {
-                        ui.label(RichText::new(e).color(p.danger));
-                    }
-                    None => {
-                        ui.spinner();
-                        ui.ctx()
-                            .request_repaint_after(std::time::Duration::from_millis(100));
-                    }
-                }
-                let script = self.diff.as_ref().map_or("", |v| v.script.as_str());
-                ui.label(RichText::new(t("Compare_Script")).size(12.0).color(p.muted));
-                egui::ScrollArea::both()
-                    .id_salt("compare_pane_script")
-                    .max_height(140.0)
-                    .show(ui, |ui| {
-                        let mut shown: &str = script;
-                        crate::widgets::name_field(
-                            ui.add(
-                                egui::TextEdit::multiline(&mut shown)
-                                    .code_editor()
-                                    .desired_width(f32::INFINITY),
-                            ),
-                            t("A11y_Preview"),
-                        );
-                    });
-            }
-        }
-        if let Some(dialog) = &self.save_dialog
-            && let Some(answer) = dialog.poll()
-        {
-            self.save_dialog = None;
-            // The target changed (or closed) while the dialog was open: nothing is written,
-            // and the reason is shown rather than the choice dropped in silence.
-            if answer.is_some() && target.is_none() {
-                self.error = Some(t("Compare_TargetChanged").to_string());
-            }
-            if let Some(path) = answer
-                && let Some(target) = &target
-            {
-                let engine = Engine::of(&target.provider().id());
-                let sql = render_script(engine, self.plan(), true);
-                let descriptor = BackgroundTaskDescriptor::new("Compare_SaveScript")
-                    .category(BackgroundTaskCategory::Export);
-                self.error = None;
-                self.saving = Some(state.spawn(descriptor, move |_, _| {
-                    gogosql_persistence::write_atomic(&path, sql.as_bytes())
-                        .map_err(gogosql_abstractions::GgsError::from)
-                }));
-            }
-        }
-        match take_finished(&mut self.saving) {
-            Some(Ok(())) => state.notify(Notification::new(
-                "Compare_ScriptSaved",
-                NotificationSeverity::Success,
-            )),
-            Some(Err(e)) => self.error = Some(crate::results::file_io::error_text(&e)),
-            None => {}
-        }
-        ui.add_space(8.0);
-        let count = self.plan().len();
-        let engine = target
-            .as_ref()
-            .map_or(Engine::Generic, |s| Engine::of(&s.provider().id()));
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), crate::overlays::FOOTER_HEIGHT),
-            egui::Layout::right_to_left(egui::Align::Center),
-            |ui| {
-                let ready = count > 0 && target.is_some();
-                if ui
-                    .add(AccentButton::new(tf("Compare_Apply", &[&count])).enabled(ready))
-                    .clicked()
-                    && let Some(target) = &target
-                {
-                    let statements = self.plan().clone();
-                    let shown = render_script(engine, &statements, false);
-                    state.send(
-                        ApplySql::new(target.clone(), t("Compare_Script"), String::new())
-                            .statements(shown, statements)
-                            .destructive()
-                            .boxed(),
-                    );
-                }
-                if ui
-                    .add_enabled(ready, egui::Button::new(t("Query_OpenInEditor")))
-                    .clicked()
-                    && let Some(target) = &target
-                {
-                    let sql = render_script(engine, self.plan(), true);
-                    state.send(open_query(
-                        target,
-                        t("Compare_Script").to_string(),
-                        sql,
-                        false,
-                    ));
-                }
-                if ui
-                    .add_enabled(
-                        ready && self.save_dialog.is_none(),
-                        egui::Button::new(t("Compare_SaveScript")),
-                    )
-                    .clicked()
-                {
-                    self.save_dialog = Some(crate::file_dialogs::save_file(
-                        ui.ctx(),
-                        crate::file_dialogs::DialogPurpose::Other("compare_script".into()),
-                        t("Compare_SaveScript").to_string(),
-                        "migration.sql".into(),
-                        vec![("SQL".into(), vec!["sql".into()])],
-                    ));
-                }
-                if ui.button(t("Common_Close")).clicked() {
-                    result = OverlayResult::Close;
-                }
-            },
-        );
-        result
-    }
-}
-
 impl SchemaCompare {
-    /// The exclusion options; they take effect at the next Compare.
-    fn options_ui(&mut self, ui: &mut Ui) {
-        let p = Palette::of(ui.ctx());
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(t("Compare_Ignore")).color(p.muted));
-            let o = &mut self.options;
-            ui.checkbox(&mut o.ignore_whitespace, t("Compare_IgnoreWhitespace"));
-            ui.checkbox(&mut o.ignore_comments, t("Compare_IgnoreComments"));
-            ui.checkbox(&mut o.ignore_case, t("Compare_IgnoreCase"));
-            ui.checkbox(&mut o.ignore_column_order, t("Compare_IgnoreColumnOrder"));
-            ui.checkbox(&mut o.ignore_collation, t("Compare_IgnoreCollation"));
-            ui.checkbox(&mut o.ignore_permissions, t("Compare_IgnorePermissions"));
-        });
-        ui.horizontal(|ui| {
-            let label = ui.label(RichText::new(t("Compare_Exclude")).color(p.muted));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.options.exclude)
-                    .desired_width(320.0)
-                    .hint_text("tmp_*, audit_log"),
-            )
-            .labelled_by(label.id)
-            .on_hover_text(t("Compare_ExcludeHint"));
-        });
-    }
-
-    /// The counts line under the filters and the unreadable-objects line, if any.
-    fn counts_text(&self) -> (String, Option<String>) {
-        let counts = |s: Status| {
-            self.rows
-                .iter()
-                .filter(|r| r.status == s && self.kinds.contains(&r.kind))
-                .count()
-        };
-        let summary = format!(
-            "{} {} · {} {} · {} {} · {} {}",
-            counts(Status::Identical),
-            t(Status::Identical.key()),
-            counts(Status::Different),
-            t(Status::Different.key()),
-            counts(Status::OnlySource),
-            t(Status::OnlySource.key()),
-            counts(Status::OnlyTarget),
-            t(Status::OnlyTarget.key())
-        );
-        let unreadable = counts(Status::Error);
-        (
-            summary,
-            (unreadable > 0).then(|| tf("Compare_UnreadableCount", &[&unreadable])),
-        )
-    }
-
     /// The migration script of the checked rows of the kinds shown, built on first use after
     /// a change.
     fn plan(&mut self) -> &Vec<String> {
@@ -2266,51 +1839,6 @@ impl SchemaCompare {
         self.plan
             .get_or_insert_with(|| sync_statements(rows.iter().filter(|r| kinds.contains(&r.kind))))
     }
-}
-
-fn kind_label(kind: MetadataNodeKind) -> &'static str {
-    FILTER_KINDS
-        .iter()
-        .find(|(k, _)| *k == kind)
-        .map(|(_, key)| t(key))
-        .unwrap_or_default()
-}
-
-/// The source and target DDL side by side: lines only on one side, or changed, in the colour
-/// of their side (source lines that go away, target lines that differ).
-fn ddl_diff(ui: &mut Ui, p: &Palette, lines: &[DiffLine]) {
-    ui.columns(2, |cols| {
-        cols[0].label(RichText::new(t("Compare_Source")).size(12.0).color(p.muted));
-        cols[1].label(
-            RichText::new(t("Transfer_Target"))
-                .size(12.0)
-                .color(p.muted),
-        );
-    });
-    // Only the lines in view are laid out: a long routine body diffs to thousands of lines.
-    let font = egui::FontId::monospace(12.0);
-    let height = ui.fonts_mut(|f| f.row_height(&font));
-    let half = (ui.available_width() / 2.0 - 8.0).max(80.0);
-    egui::ScrollArea::vertical()
-        .id_salt("compare_ddl_diff")
-        .max_height(240.0)
-        .auto_shrink([false, true])
-        .show_rows(ui, height, lines.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for (left, right, same) in &lines[range] {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    for (text, color) in [(left, p.danger), (right, p.success)] {
-                        let line = RichText::new(text.as_deref().unwrap_or("")).font(font.clone());
-                        let line = if *same { line } else { line.color(color) };
-                        ui.add_sized(
-                            [half, height],
-                            egui::Label::new(line).truncate().halign(egui::Align::LEFT),
-                        );
-                    }
-                });
-            }
-        });
 }
 
 #[cfg(test)]

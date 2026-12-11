@@ -339,14 +339,32 @@ Copies tables from one connection to another, of the same engine or a different 
 
 - **Where:** Database > Compare schemas…; context menu on a schema or database > Compare,
   transfer and document > Compare schemas….
+- **Layout:** the dialog "Compare schemas" opens with a one-line description, then two cards
+  side by side, Source and Target, each with a label column (Connection, Schema / database)
+  aligned in both; when the dialog is narrower than 640 points the cards stack. Between them
+  "Swap source and target" trades connection and schema (only while the source is a
+  connection). Under the cards, the Options accordion (collapsed at first, its state
+  remembered) shows a summary such as "Object kinds: 7/7 · Ignored: 3". Compare is the accent
+  button at the right under them; while it cannot run, the reason is written beside it
+  ("Choose the source connection", "Choose the DDL script file", "Choose the target
+  connection"), and while a comparison runs a spinner says "Loading…". The Objects list, the
+  side-by-side DDL and the Migration script follow; before the first comparison a placeholder
+  says "Choose the source and the target, then Compare: the objects that differ are listed
+  here.", and a comparison that found nothing says "Neither side has objects of the chosen
+  kinds.". The footer has Close on the left and Save script…, Open in editor and "Apply to
+  target (N)" on the right; Apply is the accent button only when there is something to apply.
 - **How:**
-  - Source: a Connection and its Schema (empty: the default one), or a DDL script file (read
+  - Source: the segmented choice Connection / DDL script. Connection: a connection and its
+    Schema / database (empty: the default one). DDL script: the Script file chosen with
+    Browse… (choosing DDL script with no file yet opens the dialog; cancelling it goes back to
+    Connection), with the note "Only CREATE TABLE and CREATE INDEX statements are read; tables
+    are compared with the target." (read
     with the target engine's lexical rules: a MySQL dump's backslash escapes and `#` comments,
     SQL Server's `GO`; column comments decoded with them; `character varying(n)` and
     `CHARACTER(n)` are types, `CHARACTER SET` a column clause); Target:
     any open connection and its schema. From the Database menu both start on the connection in
     front; from the explorer the source is the schema clicked.
-  - Ignore: Whitespace, Comments, Case, Column order, Collation, Permissions (grants, revokes
+  - Options > Ignore differences in: Whitespace, Comments, Case, Column order, Collation, Permissions (grants, revokes
     and ownership). Whitespace, Case and Column order are on by default. Case never applies to
     string literals: a view filtering on `'Active'` and one on `'active'` are Different. What is ignored makes
     no difference in the status and writes no statement in the script; a different column order,
@@ -358,13 +376,14 @@ Copies tables from one connection to another, of the same engine or a different 
     changes it with the engine's ALTER (see the table designer); with Collation ignored, or
     when the two connections are different engines (collation names are each engine's own),
     the target keeps its collation.
-  - Exclude objects: name patterns separated by commas, with `*` and `?` (`tmp_*, audit_log`),
+  - Options > Exclude objects: name patterns separated by commas, with `*` and `?` (`tmp_*, audit_log`),
     left out of the comparison and of the script, from a connection or a DDL file alike: an
     excluded table is never read, so it never shows as Unreadable either.
-  - Choose the object kinds: tables, views, materialized views, procedures, functions, sequences
-    and triggers.
-  - Each object is Identical, Different, Only in source or Only in target; Hide identical keeps
-    the list short. An object whose definition cannot be read on either side (a missing grant,
+  - Options > Object kinds: Tables, Views, Materialized views, Stored procedures, Functions,
+    Sequences and Triggers, with Select all and Select none; they filter the list and the script
+    at once.
+  - Each object is Identical, Different, Only in source or Only in target; Hide identical (over
+    the Objects list, beside the counts) keeps the list short. An object whose definition cannot be read on either side (a missing grant,
     a timeout, an engine that cannot script it), a table included, is marked Unreadable, with the reason on hover
     and in the detail pane: it is never checked and never written in the script, so a definition
     that could not be read never drops the target's object.
@@ -373,8 +392,9 @@ Copies tables from one connection to another, of the same engine or a different 
     spinner shows meanwhile) and kept while the object stays selected; it stops when cancelled in
     the Task Center, and a diff that fails or is cancelled says "The definitions could not be
     compared line by line: …". Only tables are said to differ in column order alone.
-  - Tick the objects to include in the Migration script; "Drop what is only in the target" adds
-    the drops. Apply to target, Open in editor or Save script… (a notification says "The
+  - Tick the objects to include in the Migration script; Options > Migration script >
+    "Drop what is only in the target" adds the drops; its note "Objects found only in the target
+    are dropped when the script runs." turns to the danger colour while it is on. Apply to target, Open in editor or Save script… (a notification says "The
     migration script was saved"). These always use the target the list was compared against:
     once the Target box or schema shows another one, they are disabled and "The target changed
     since this comparison: compare again to apply, open or save its script." is shown. A file

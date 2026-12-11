@@ -73,3 +73,45 @@ fn the_diagram_exports_svg_with_the_heaviest_path() {
         "the heaviest edge is outlined"
     );
 }
+
+/// The Table view draws each operator on one line of its own row: the tree depth indents the
+/// operation sideways, never pushing it below the row (a nested operator used to be drawn half
+/// out of its row, its detail lost).
+#[test]
+fn the_table_view_keeps_each_operator_inside_its_row() {
+    let mut child = node("Clustered Index Scan", 2.84, vec![]);
+    child.detail = Some("[db].[dbo].[Product].[PK_Product]".into());
+    let plan = ExecutionPlan {
+        text: "plan".into(),
+        roots: vec![node("SELECT", 2.84, vec![child])],
+        ..Default::default()
+    };
+    let data = tempfile::tempdir().unwrap();
+    let mut h = Harness::builder().with_size([900.0, 400.0]).build_ui_state(
+        |ui, (app, view): &mut (Option<AppState>, PlanView)| {
+            if common::ready(ui) {
+                let app = app.get_or_insert_with(|| {
+                    let paths = gogosql_core::AppPaths::with_user_data_dir(data.path());
+                    let stores =
+                        gogosql_ui::stores::Stores::open(&paths, gogosql_providers::registry());
+                    AppState::new(ui.ctx().clone(), paths, stores)
+                });
+                view.show(ui, app);
+            }
+        },
+        (None, PlanView::new(plan, "select * from Product".into())),
+    );
+    h.run_steps(3);
+    let root = h.get_by_label("SELECT").rect();
+    let scan = h.get_by_label("Clustered Index Scan").rect();
+    let detail = h.get_by_label("[db].[dbo].[Product].[PK_Product]").rect();
+    // Rows are 22 points high: the nested operator lies one row below the root, on the same
+    // line as its detail, and further right than the root.
+    let step = scan.center().y - root.center().y;
+    assert!((18.0..=26.0).contains(&step), "one row apart, got {step}");
+    assert!(
+        (detail.center().y - scan.center().y).abs() < 2.0,
+        "detail on the same line"
+    );
+    assert!(scan.left() > root.left() + 8.0, "indented sideways");
+}

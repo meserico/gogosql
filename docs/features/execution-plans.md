@@ -49,8 +49,9 @@ The plan opens in a Plan tab of the results area with several views.
   | Flame graph | top operations, width by time (or by cost when the plan was not run) |
   | Text | the engine's own plan text |
 
-- In the Table view rows are shaded by their share of time, and estimate errors are flagged at
-  10×, 100× and 1000×.
+- In the Table view each operator takes one row, its operation indented by its depth in the
+  tree with the engine's detail beside it (cut short with "…" when the column is narrow); rows
+  are shaded by their share of time, and estimate errors are flagged at 10×, 100× and 1000×.
 - The header shows planning and execution time when the engine reports them.
 - In the Diagram view "Highlight heaviest path" (on by default) outlines in red the root-to-leaf
   chain whose operators cost the most: own time when the plan was run, own cost otherwise.
