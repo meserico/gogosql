@@ -20,7 +20,7 @@ members = [
 exclude = ["crates/vendor"]
 
 [workspace.package]
-version = "0.9.6"
+version = "0.9.7"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
