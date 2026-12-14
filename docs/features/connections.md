@@ -330,7 +330,9 @@ Options applied to every new connection to the server.
     connection, so a copy that skips bad rows stops instead of skipping every row after it.
 - **Notes:** if the connection drops with a transaction open, GoGoSql says the server rolled it
   back and reopens the connection on the next command. A dropped connection found by "Load
-  more" is noticed there too. Reconnecting is done once at a time, and Disconnect wins over a
+  more" is noticed there too. Reconnecting is done once at a time; a command or a catalogue
+  read started while it is under way waits for it instead of failing ("The session must be open
+  before anything can run on it."), and Disconnect wins over a
   reconnect still under way: the new connection (and its tunnel) is closed, never left open.
 
 ## Import and export of connections

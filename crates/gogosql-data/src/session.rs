@@ -830,6 +830,12 @@ impl Session {
     /// monitors, MCP, tools) gets the same error and leaves the state for the user to see, so a
     /// background read that drops its error can never make the next run reconnect silently.
     fn reopen_if_lost(&self, cancel: &CancellationToken, report: LostReport) -> GgsResult<()> {
+        // An open under way (a database session's first use, the keep-alive's reopen) is waited
+        // for: a use arriving meanwhile would otherwise find no connection yet and fail with
+        // "the session must be open" (GGS-SES-0002).
+        if self.state() == SessionState::Connecting {
+            self.wait_for_open(cancel)?;
+        }
         if self.opens_on_use() {
             return self.open(cancel);
         }
@@ -853,6 +859,21 @@ impl Session {
         self.reconnected.store(true, Ordering::SeqCst);
         tracing::info!(session = %self.id, "the connection was lost and has been reopened");
         Ok(())
+    }
+
+    /// Waits until no open is under way (opening is single-flight: its lock is held for the
+    /// whole open), or `cancel` fires.
+    fn wait_for_open(&self, cancel: &CancellationToken) -> GgsResult<()> {
+        loop {
+            cancel.check()?;
+            if self
+                .opening
+                .try_lock_for(Duration::from_millis(50))
+                .is_some()
+            {
+                return Ok(());
+            }
+        }
     }
 
     /// Whether a transaction was lost with the connection and the user has not been told yet

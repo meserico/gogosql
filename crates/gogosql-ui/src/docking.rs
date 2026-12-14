@@ -208,6 +208,16 @@ pub fn document_mut(dock: &mut DockState<Tab>, id: DocumentId) -> Option<&mut Bo
     })
 }
 
+/// Takes a document out of the dock (to move it to another work session's dock): no close
+/// hook runs, the document lives on wherever it goes.
+pub fn take_document(dock: &mut DockState<Tab>, id: DocumentId) -> Option<Box<dyn Document>> {
+    let path = dock.find_tab_from(|t| matches!(t, Tab::Document(d) if d.id() == id))?;
+    match dock.remove_tab(path)? {
+        Tab::Document(d) => Some(d),
+        Tab::Tool(_) => None,
+    }
+}
+
 /// The leaf documents open into: one that already holds a document, else the largest leaf that
 /// holds no tool.
 fn document_leaf(dock: &DockState<Tab>) -> Option<(SurfaceIndex, NodeIndex)> {

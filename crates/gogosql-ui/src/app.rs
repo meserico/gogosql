@@ -1723,6 +1723,12 @@ impl GoGoSqlApp {
     }
 
     /// The documents bound to `path`.
+    pub fn test_documents_on(&self, connection: uuid::Uuid) -> usize {
+        docking::documents(&self.dock)
+            .filter(|d| d.session().is_some_and(|s| s.descriptor().id == connection))
+            .count()
+    }
+
     pub fn test_documents_for(&self, path: &std::path::Path) -> Vec<DocumentId> {
         docking::documents(&self.dock)
             .filter(|d| d.file_path() == Some(path))

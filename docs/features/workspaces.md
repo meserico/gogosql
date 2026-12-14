@@ -83,9 +83,11 @@ The start screen and the place where sessions are managed.
 - **How:**
   - The connection leaves its session's saved connections and joins the other's, with the same
     id, so its stored password goes with it untouched.
-  - When it is open (in any session) it is closed first; it is also dropped from the
-    connections its old session reopens. Tabs of the old session that used it stay, without a
-    connection.
+  - The tabs that work on it (SQL editors, data editors, designers and the others) go with it,
+    as they are: unsaved text, results and pending edits included, whether each session is in
+    front, open in the background or only saved.
+  - An open connection stays open and moves too: the tabs go on running on it in the other
+    session. The session it leaves no longer reopens it; the other one does.
   - It keeps its folder: the folder shows in the other session too.
   - A scheduled task on the connection follows it: it runs from the session that holds the
     connection now.

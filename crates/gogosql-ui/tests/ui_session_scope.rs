@@ -236,3 +236,37 @@ fn closing_every_tab_brings_the_welcome_page_back() {
             .is_some_and(|l| l.starts_with("Open a script."))
     }));
 }
+
+#[test]
+fn a_moved_connection_takes_its_tabs_and_stays_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut h, alpha) = app(dir.path());
+    let first = session(h.state_mut());
+    h.state_mut()
+        .test_dispatch(AppCommand::Connect(alpha.clone()));
+    until(&mut h, |app| !app.test_state().sessions().is_empty());
+    h.state_mut()
+        .test_dispatch(AppCommand::NewQuery(Default::default()));
+    until(&mut h, |app| app.test_documents_on(alpha.id) >= 1);
+    let tabs = h.state_mut().test_documents_on(alpha.id);
+
+    // A second session in front; the first, with its tab, is parked.
+    new_session(&mut h, "Altra", None);
+    let second = session(h.state_mut());
+    assert_eq!(h.state_mut().test_documents_on(alpha.id), 0);
+    h.state_mut().test_dispatch(wb(W::MoveConnectionToSession {
+        id: alpha.id,
+        to: second,
+    }));
+    // The tabs come along, still bound to the open connection, which this session now shows.
+    until(&mut h, |app| app.test_documents_on(alpha.id) == tabs);
+    until(&mut h, |app| app.test_state().sessions().len() == 1);
+    until(&mut h, |app| names(app) == ["alpha"]);
+
+    // The first session no longer has them.
+    h.state_mut().test_dispatch(wb(W::SwitchWorkSession(first)));
+    until(&mut h, |app| session(app) == first);
+    h.run_steps(4);
+    assert_eq!(h.state_mut().test_documents_on(alpha.id), 0);
+    assert!(h.state_mut().test_state().sessions().is_empty());
+}

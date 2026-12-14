@@ -850,6 +850,150 @@ fn build_dock(app: &mut GoGoSqlApp, record: &WorkSessionRecord) -> Built {
 }
 
 /// Asks whether to reopen the saved session's connections (or follows the remembered answer).
+/// A document on its way from one work session to another: live (its state as it is, its
+/// connection included) or as a snapshot (a session not loaded in this run).
+enum Moving {
+    Live(Box<dyn Document>, Option<Awaiting>),
+    Saved(Box<DocumentSnapshot>),
+}
+
+/// Whether a document works on saved connection `connection` (bound to it, or waiting for it).
+fn works_on(doc: &dyn Document, connection: uuid::Uuid) -> bool {
+    doc.session()
+        .is_some_and(|s| s.descriptor().id == connection)
+        || doc
+            .snapshot()
+            .and_then(|s| s.connection_id())
+            .is_some_and(|c| c == connection)
+}
+
+/// Moves the tabs that work on `connection` from work session `from` to `to`, whether each
+/// session is in front, parked or only saved: live documents keep their state (unsaved text,
+/// results, their open connection), saved ones their snapshot.
+pub(super) fn move_documents(
+    app: &mut GoGoSqlApp,
+    connection: uuid::Uuid,
+    from: uuid::Uuid,
+    to: uuid::Uuid,
+) {
+    let mut moving = Vec::new();
+    // Out of `from`.
+    let live = if from == app.work.active && app.work.loaded {
+        Some((
+            &mut app.dock,
+            &mut app.work.deferred,
+            &mut app.work.awaiting,
+            &mut app.active_document,
+        ))
+    } else {
+        app.work.parked.get_mut(&from).map(|p| {
+            (
+                &mut p.dock,
+                &mut p.deferred,
+                &mut p.awaiting,
+                &mut p.active_document,
+            )
+        })
+    };
+    match live {
+        Some((dock, deferred, awaiting, front)) => {
+            let ids: Vec<DocumentId> = docking::documents(dock)
+                .filter(|d| works_on(*d, connection))
+                .map(|d| d.id())
+                .collect();
+            for id in ids {
+                if let Some(doc) = docking::take_document(dock, id) {
+                    let waits = awaiting.iter().position(|(d, _, _)| *d == id);
+                    moving.push(Moving::Live(doc, waits.map(|i| awaiting.remove(i))));
+                    if *front == Some(id) {
+                        *front = None;
+                    }
+                }
+            }
+            let (kept, moved): (Vec<_>, Vec<_>) = std::mem::take(deferred)
+                .into_iter()
+                .partition(|s| s.connection_id() != Some(connection));
+            *deferred = kept;
+            moving.extend(moved.into_iter().map(|s| Moving::Saved(Box::new(s))));
+        }
+        None => {
+            if let Some(record) = app.work.sessions.sessions.iter_mut().find(|r| r.id == from) {
+                let documents = std::mem::take(&mut record.documents);
+                for value in documents {
+                    match serde_json::from_value::<DocumentSnapshot>(value.clone()) {
+                        Ok(s) if s.connection_id() == Some(connection) => {
+                            moving.push(Moving::Saved(Box::new(s)))
+                        }
+                        _ => record.documents.push(value),
+                    }
+                }
+                record.active_document = None;
+            }
+        }
+    }
+    if moving.is_empty() {
+        return;
+    }
+    // Into `to`.
+    if to == app.work.active && app.work.loaded {
+        for m in moving {
+            match m {
+                Moving::Live(doc, waits) => {
+                    app.work.awaiting.extend(waits);
+                    app.open(doc);
+                }
+                Moving::Saved(snapshot) => reopen(app, *snapshot),
+            }
+        }
+    } else if app.work.parked.contains_key(&to) {
+        // Saved documents are rebuilt first (that needs the whole app), then handed over.
+        let mut docs = Vec::new();
+        let mut waiting = Vec::new();
+        let mut deferred = Vec::new();
+        for m in moving {
+            match m {
+                Moving::Live(doc, waits) => {
+                    waiting.extend(waits);
+                    docs.push(doc);
+                }
+                Moving::Saved(snapshot) => match snapshot
+                    .connection_id()
+                    .and_then(|c| open_session_for(app, c, snapshot.database()))
+                    .and_then(|session| document_for(app, &snapshot, session))
+                {
+                    Some(doc) => docs.push(doc),
+                    None => deferred.push(*snapshot),
+                },
+            }
+        }
+        if let Some(parked) = app.work.parked.get_mut(&to) {
+            for doc in docs {
+                docking::open_document(&mut parked.dock, doc);
+            }
+            parked.awaiting.extend(waiting);
+            parked.deferred.extend(deferred);
+        }
+    } else {
+        let mut values = Vec::new();
+        for m in moving {
+            let snapshot = match m {
+                Moving::Live(mut doc, _) => {
+                    let snapshot = doc.snapshot();
+                    doc.on_close(&mut app.state);
+                    snapshot
+                }
+                Moving::Saved(snapshot) => Some(*snapshot),
+            };
+            if let Some(v) = snapshot.and_then(|s| serde_json::to_value(s).ok()) {
+                values.push(v);
+            }
+        }
+        if let Some(record) = app.work.sessions.sessions.iter_mut().find(|r| r.id == to) {
+            record.documents.extend(values);
+        }
+    }
+}
+
 /// A work session always shows a tab: when the last document closes, the welcome page opens
 /// in its place. (Walking the dock's tabs costs nothing next to drawing them.)
 fn keep_a_tab(app: &mut GoGoSqlApp) {

@@ -87,7 +87,8 @@ after it.
   - Find on the server searches the listed databases too, and names the database of each hit.
 - **Notes:** a listed database is read through a connection of its own to that database, opened
   the first time it is used and closed with the connection, so the database of your editors'
-  session never changes behind them. A database that no longer exists or can no longer be
+  session never changes behind them. Whatever else reads the database while that connection is
+  still opening (the tree, row counts, the Properties panel) waits for it instead of failing. A database that no longer exists or can no longer be
   opened shows the server's own message, with its code, and Retry (which tries to
   open it again) when expanded, and the rest of the tree works as before.
   Favourites saved before the database level existed move under the connection's own database.

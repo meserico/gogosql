@@ -1897,6 +1897,28 @@ fn a_server_search_covers_the_added_databases() {
 }
 
 #[test]
+fn a_use_during_the_first_open_of_a_database_waits_for_it() {
+    let (provider, s) = listing(&["sales"]);
+    let sales = s.database_session("sales").expect("a database session");
+    // The connection to the database takes a while, as a remote server's does.
+    *provider.server.during_connect.lock() = Some(Box::new(|| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }));
+    let first = {
+        let sales = sales.clone();
+        thread::spawn(move || sales.roots().map(|r| r.len()))
+    };
+    // A second read arrives while the first one is still connecting.
+    while sales.state() != SessionState::Connecting {
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let second = sales.roots();
+    *provider.server.during_connect.lock() = None;
+    assert!(second.is_ok(), "{second:?}");
+    assert!(first.join().unwrap().is_ok());
+}
+
+#[test]
 fn the_server_databases_are_every_one_the_login_can_open() {
     let (_, s) = listing(&["sales"]);
     let all = s

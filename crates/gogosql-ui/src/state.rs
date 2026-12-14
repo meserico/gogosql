@@ -269,6 +269,15 @@ impl AppState {
         self.spawn(task, move |_, cancel| manager.connect(&descriptor, cancel))
     }
 
+    /// Work session `owner` owns connection `descriptor_id` from now on, open or not: a
+    /// connection moved to another session goes on running there.
+    pub fn give_connection(&mut self, descriptor_id: uuid::Uuid, owner: uuid::Uuid) {
+        if self.connection_owners.insert(descriptor_id, owner) != Some(owner) {
+            self.work_session_rev += 1;
+            self.sessions_version += 1;
+        }
+    }
+
     /// The work session in front owns connection `descriptor_id` from now on.
     fn claim_connection(&mut self, descriptor_id: uuid::Uuid) {
         let owner = self.work_session;

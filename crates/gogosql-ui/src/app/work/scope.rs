@@ -222,9 +222,10 @@ fn session_of(app: &GoGoSqlApp, id: uuid::Uuid) -> Option<uuid::Uuid> {
         .map(|(session, _)| *session)
 }
 
-/// Moves saved connection `id` into work session `to` (from whichever session holds it):
-/// closed first when open (in any session), dropped from the reconnect list of the session it
-/// leaves, and moved in the background with its id, so its password follows it untouched.
+/// Moves saved connection `id` into work session `to` (from whichever session holds it), with
+/// the tabs that work on it: an open connection goes on running there, it leaves the reconnect
+/// list of the session it leaves for the other's, and it is moved in the background with its
+/// id, so its password follows it untouched.
 pub(super) fn move_connection(app: &mut GoGoSqlApp, id: uuid::Uuid, to: uuid::Uuid) {
     let Some(from) = session_of(app, id) else {
         return;
@@ -232,22 +233,37 @@ pub(super) fn move_connection(app: &mut GoGoSqlApp, id: uuid::Uuid, to: uuid::Uu
     if from == to || !app.work.sessions.sessions.iter().any(|s| s.id == to) {
         return;
     }
-    let open: Vec<uuid::Uuid> = app
+    let open = app
         .state
         .all_sessions()
         .iter()
-        .filter(|s| s.descriptor().id == id)
-        .map(|s| s.id())
-        .collect();
-    for session in open {
-        app.disconnect(session);
+        .any(|s| s.descriptor().id == id);
+    app.state.give_connection(id, to);
+    super::move_documents(app, id, from, to);
+    for record in app.work.sessions.sessions.iter_mut() {
+        if record.id == from {
+            record.connection_ids.retain(|c| *c != id);
+        } else if record.id == to && open && !record.connection_ids.contains(&id) {
+            record.connection_ids.push(id);
+        }
     }
-    if let Some(record) = app.work.sessions.sessions.iter_mut().find(|s| s.id == from) {
-        record.connection_ids.retain(|c| *c != id);
+    if app
+        .work
+        .opened
+        .get_mut(&from)
+        .is_some_and(|o| o.remove(&id))
+    {
+        app.work.opened.entry(to).or_default().insert(id);
     }
-    if let Some(opened) = app.work.opened.get_mut(&from) {
-        opened.remove(&id);
+    // The explorer shows a connection of the session in front only.
+    if app
+        .state
+        .explorer_session
+        .is_some_and(|s| !app.state.sessions().iter().any(|o| o.id() == s))
+    {
+        app.state.explorer_session = None;
     }
+    super::save(app);
     let source = app.state.stores.connection_store_at(file_of(app, from));
     let target = app.state.stores.connection_store_at(file_of(app, to));
     let task = BackgroundTaskDescriptor::new("WorkSession_MovingConnection")
