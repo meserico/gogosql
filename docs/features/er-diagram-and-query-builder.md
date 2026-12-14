@@ -124,8 +124,10 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
 - **Where:** Properties panel > References tab of a table.
 - **How:** shows the foreign keys that leave the table and those that point at it from other
   tables of the same schema (a key counts only when its table and schema are this table's).
-  At most the first 500 tables of the schema are searched; a larger schema says "Only the first
-  500 tables of the schema were searched for incoming keys."
+  On SQL Server, PostgreSQL, MySQL, MariaDB and Oracle the keys pointing at the table are read
+  with one query of the catalogue, whatever the size of the schema; on the other engines every
+  table of the schema is read, in the background, and switching object stops the reading. The
+  same reading serves the result grid's "Rows referencing this one…".
 
 ## Query builder
 

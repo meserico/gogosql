@@ -1109,6 +1109,41 @@ pub struct ForeignKeyRow {
     pub match_kind: gogosql_abstractions::ForeignKeyMatch,
 }
 
+/// A foreign key of another table that points at a table: the table that holds it and the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferencingKey {
+    pub schema: Option<String>,
+    pub table: String,
+    pub key: ForeignKeyDefinition,
+}
+
+/// Turns the flat rows of the keys pointing at a table — the referencing table's schema and
+/// name, then one row per column pair — into one [`ReferencingKey`] per key. The rows must
+/// arrive ordered by table, key and column position.
+pub fn group_referencing_keys(
+    rows: impl IntoIterator<Item = (Option<String>, String, ForeignKeyRow)>,
+) -> Vec<ReferencingKey> {
+    let mut tables: Vec<(Option<String>, String, Vec<ForeignKeyRow>)> = Vec::new();
+    for (schema, table, row) in rows {
+        match tables.last_mut() {
+            Some((s, t, list)) if *s == schema && *t == table => list.push(row),
+            _ => tables.push((schema, table, vec![row])),
+        }
+    }
+    tables
+        .into_iter()
+        .flat_map(|(schema, table, rows)| {
+            group_foreign_keys(rows)
+                .into_iter()
+                .map(move |key| ReferencingKey {
+                    schema: schema.clone(),
+                    table: table.clone(),
+                    key,
+                })
+        })
+        .collect()
+}
+
 /// Turns the flat rows a catalogue reports a foreign key as — one per column pair — into one
 /// definition per key. The rows must arrive ordered by key and by column position.
 pub fn group_foreign_keys(
@@ -1228,6 +1263,44 @@ fn takes_length(type_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn referencing_rows_group_into_one_key_per_table_and_name() {
+        let row = |name: &str, column: &str, referenced: &str| ForeignKeyRow {
+            name: name.into(),
+            column: column.into(),
+            referenced_table: "customer".into(),
+            referenced_column: referenced.into(),
+            ..Default::default()
+        };
+        let keys = group_referencing_keys([
+            (Some("s".into()), "orders".into(), row("fk_a", "cust", "id")),
+            (
+                Some("s".into()),
+                "orders".into(),
+                row("fk_a", "region", "region"),
+            ),
+            (
+                Some("s".into()),
+                "orders".into(),
+                row("fk_b", "payer", "id"),
+            ),
+            (Some("s".into()), "visits".into(), row("fk_a", "cust", "id")),
+        ]);
+        let shape: Vec<(&str, &str, usize)> = keys
+            .iter()
+            .map(|k| (k.table.as_str(), k.key.name.as_str(), k.key.columns.len()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("orders", "fk_a", 2),
+                ("orders", "fk_b", 1),
+                ("visits", "fk_a", 1)
+            ]
+        );
+        assert_eq!(keys[0].key.referenced_columns, ["id", "region"]);
+    }
     use crate::driver::{CommandOptions, DriverColumn, DriverResult};
     use crate::testing::TestDialect;
     use gogosql_abstractions::{CancellationToken, GgsResult, ServerInfo, ValueKind};

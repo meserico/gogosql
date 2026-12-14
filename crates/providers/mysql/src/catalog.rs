@@ -242,6 +242,49 @@ pub(crate) fn own_database_roots(
 }
 
 impl CatalogReader for MySqlCatalog {
+    fn referencing_keys(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        schema: &str,
+        table: &str,
+    ) -> GgsResult<Option<Vec<gogosql_data::information_schema::ReferencingKey>>> {
+        let sql = format!(
+            "SELECT table_schema, table_name, constraint_name, column_name, referenced_column_name\n\
+             FROM information_schema.key_column_usage\n\
+             WHERE referenced_table_schema = {} AND referenced_table_name = {}\n\
+             ORDER BY table_schema, table_name, constraint_name, ordinal_position",
+            self.hooks.parameter_name(dialect, 0),
+            self.hooks.parameter_name(dialect, 1)
+        );
+        let rows = gogosql_data::information_schema::query_rows(
+            &self.hooks,
+            conn,
+            dialect,
+            &sql,
+            &[Value::Text(schema.into()), Value::Text(table.into())],
+        )?;
+        let text = |r: &[Value], i: usize| {
+            gogosql_data::information_schema::text(r, i).unwrap_or_default()
+        };
+        Ok(Some(
+            gogosql_data::information_schema::group_referencing_keys(rows.iter().map(|r| {
+                (
+                    Some(text(r, 0)),
+                    text(r, 1),
+                    gogosql_data::information_schema::ForeignKeyRow {
+                        name: text(r, 2),
+                        column: text(r, 3),
+                        referenced_schema: Some(schema.to_string()),
+                        referenced_table: table.to_string(),
+                        referenced_column: text(r, 4),
+                        ..Default::default()
+                    },
+                )
+            })),
+        ))
+    }
+
     /// Every collation, of every character set (the name says which).
     fn collations(
         &self,

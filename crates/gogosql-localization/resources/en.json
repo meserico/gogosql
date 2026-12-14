@@ -2988,7 +2988,6 @@
   "Error_PluginNamed": "Plugin \"{0}\": {1}",
   "Cart_CompareReadFailed": "{0}: could not be read ({1})",
   "Cart_DataTablesOnly": "Only tables carry data: a view's rows come from its query.",
-  "Props_ReferencesTruncated": "Only the first {0} tables of the schema were searched for incoming keys.",
   "Messages_MoreLines": "… {0} more lines",
   "Prompt_NameRequired": "Type a name.",
   "Connections_NoFolder": "(no folder)",
@@ -3051,5 +3050,16 @@
   "Explorer_TreeDatabasesHint": "The databases of the server that are online and that your login can open. Tick the ones to list under the connection, untick those to hide; the connection's own database is always listed. The choice is saved with the connection; nothing changes on the server.",
   "Explorer_ShowAllDatabases": "Show all databases",
   "Explorer_ShowAllDatabasesHint": "Lists every database your login can open under the connection, the connection's own first and in bold, including those created later.",
-  "Explorer_ConnectionDatabase": "{0} (the connection's database)"
+  "Explorer_ConnectionDatabase": "{0} (the connection's database)",
+  "Welcome_WhatYouCanDo": "What you can do",
+  "Welcome_OpenScript": "Open a script",
+  "Welcome_OpenScriptHint": "Open a SQL file from disk in a new editor.",
+  "Welcome_FindAnything": "Open anything",
+  "Welcome_FindAnythingHint": "Tabs, commands, connections, saved queries and objects, by part of their name.",
+  "Welcome_HistoryHint": "Every statement you ran, to search and open again in an editor.",
+  "Welcome_SessionsHint": "One per project or customer, each with its own tabs, connections and layout.",
+  "Welcome_ImportConnections": "Import connections",
+  "Welcome_ImportConnectionsHint": "Add the connections exported from another machine, encrypted or not.",
+  "Welcome_Preferences": "Preferences",
+  "Welcome_PreferencesHint": "Theme, language, editor, keyboard shortcuts and safety rules."
 }

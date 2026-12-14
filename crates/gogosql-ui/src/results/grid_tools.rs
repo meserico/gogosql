@@ -3771,8 +3771,11 @@ fn describe(
     Ok(map)
 }
 
-/// The tables (of the same schema) with a foreign key to `table`.
-fn referencing_tables(
+/// The tables (of the same schema) with a foreign key to `table`: the grid's "Rows referencing
+/// this one" and the Properties panel's References tab. One catalogue query finds the keys where
+/// the engine has it ([`Session::referencing_keys_cancellable`]), and only the schema's table list
+/// is read to give each its node; elsewhere every table's definition is read.
+pub(crate) fn referencing_tables(
     session: &Session,
     schema: Option<&str>,
     table: &str,
@@ -3780,6 +3783,23 @@ fn referencing_tables(
 ) -> GgsResult<Vec<(MetadataNode, ForeignKeyDefinition)>> {
     let tables = all_tables(session, schema, cancel)?;
     let names: Vec<&str> = tables.iter().map(|n| n.name.as_str()).collect();
+    let mut probe = MetadataNode::new(String::new(), table, MetadataNodeKind::Table);
+    probe.schema_name = schema.map(str::to_string);
+    if let Some(keys) = session.referencing_keys_cancellable(&probe, cancel)? {
+        return Ok(keys
+            .into_iter()
+            .filter_map(|found| {
+                let node = tables.iter().find(|n| {
+                    names_match(&found.table, &n.name, &names)
+                        && match (found.schema.as_deref(), schema) {
+                            (Some(a), Some(b)) => names_match(a, b, &[]),
+                            _ => true,
+                        }
+                })?;
+                Some((node.clone(), found.key))
+            })
+            .collect());
+    }
     let mut out = Vec::new();
     // Every table is searched: the walk runs in the background and stops when cancelled (the
     // window closed, the grid closed or got new rows).

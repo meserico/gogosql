@@ -584,6 +584,46 @@ impl CatalogReader for SqlServerCatalog {
         )
     }
 
+    fn referencing_keys(
+        &self,
+        conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+        schema: &str,
+        table: &str,
+    ) -> GgsResult<Option<Vec<gogosql_data::information_schema::ReferencingKey>>> {
+        let (_, rows) = conn.query(
+            "SELECT ps.name, pt.name, fk.name, pc.name, rc.name, \
+             fk.delete_referential_action, fk.update_referential_action \
+             FROM sys.foreign_keys fk \
+             JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id \
+             JOIN sys.tables pt ON pt.object_id = fk.parent_object_id \
+             JOIN sys.schemas ps ON ps.schema_id = pt.schema_id \
+             JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id \
+             JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id \
+             WHERE fk.referenced_object_id = OBJECT_ID(QUOTENAME(@p0) + '.' + QUOTENAME(@p1)) \
+             ORDER BY ps.name, pt.name, fk.name, fkc.constraint_column_id",
+            &[("@p0".into(), s(schema)), ("@p1".into(), s(table))],
+        )?;
+        Ok(Some(
+            gogosql_data::information_schema::group_referencing_keys(rows.iter().map(|r| {
+                (
+                    Some(col(r, 0)),
+                    col(r, 1),
+                    ForeignKeyRow {
+                        name: col(r, 2),
+                        column: col(r, 3),
+                        referenced_schema: Some(schema.to_string()),
+                        referenced_table: table.to_string(),
+                        referenced_column: col(r, 4),
+                        on_delete: action(int(r.get(5))),
+                        on_update: action(int(r.get(6))),
+                        ..Default::default()
+                    },
+                )
+            })),
+        ))
+    }
+
     fn accessible_databases(
         &self,
         conn: &mut dyn DriverConnection,

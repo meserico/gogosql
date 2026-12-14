@@ -2988,7 +2988,6 @@
   "Error_PluginNamed": "Plugin \"{0}\": {1}",
   "Cart_CompareReadFailed": "{0}: lettura non riuscita ({1})",
   "Cart_DataTablesOnly": "Solo le tabelle hanno dati: le righe di una vista vengono dalla sua query.",
-  "Props_ReferencesTruncated": "Le chiavi in ingresso sono state cercate solo nelle prime {0} tabelle dello schema.",
   "Messages_MoreLines": "… altre {0} righe",
   "Prompt_NameRequired": "Digita un nome.",
   "Connections_NoFolder": "(nessuna cartella)",
@@ -3051,5 +3050,16 @@
   "Explorer_TreeDatabasesHint": "I database del server in linea che il tuo login può aprire. Spunta quelli da elencare sotto la connessione, togli la spunta a quelli da nascondere; il database della connessione è sempre elencato. La scelta viene salvata con la connessione; sul server non cambia nulla.",
   "Explorer_ShowAllDatabases": "Mostra tutti i database",
   "Explorer_ShowAllDatabasesHint": "Elenca sotto la connessione tutti i database che il tuo login può aprire, quello della connessione per primo e in grassetto, compresi quelli creati in seguito.",
-  "Explorer_ConnectionDatabase": "{0} (database della connessione)"
+  "Explorer_ConnectionDatabase": "{0} (database della connessione)",
+  "Welcome_WhatYouCanDo": "Cosa puoi fare",
+  "Welcome_OpenScript": "Apri uno script",
+  "Welcome_OpenScriptHint": "Apri un file SQL dal disco in un nuovo editor.",
+  "Welcome_FindAnything": "Apri qualsiasi cosa",
+  "Welcome_FindAnythingHint": "Schede, comandi, connessioni, query salvate e oggetti, cercandoli per nome.",
+  "Welcome_HistoryHint": "Ogni istruzione eseguita, da cercare e riaprire in un editor.",
+  "Welcome_SessionsHint": "Una per progetto o cliente, ognuna con le sue schede, connessioni e disposizione.",
+  "Welcome_ImportConnections": "Importa connessioni",
+  "Welcome_ImportConnectionsHint": "Aggiungi le connessioni esportate da un altro computer, cifrate o no.",
+  "Welcome_Preferences": "Preferenze",
+  "Welcome_PreferencesHint": "Tema, lingua, editor, scorciatoie da tastiera e regole di sicurezza."
 }

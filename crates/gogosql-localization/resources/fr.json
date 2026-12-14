@@ -2988,7 +2988,6 @@
   "Error_PluginNamed": "Plugin « {0} » : {1}",
   "Cart_CompareReadFailed": "{0} : lecture impossible ({1})",
   "Cart_DataTablesOnly": "Seules les tables portent des données : les lignes d'une vue viennent de sa requête.",
-  "Props_ReferencesTruncated": "Seules les {0} premières tables du schéma ont été examinées pour les clés entrantes.",
   "Messages_MoreLines": "… {0} lignes de plus",
   "Prompt_NameRequired": "Saisissez un nom.",
   "Connections_NoFolder": "(aucun dossier)",
@@ -3051,5 +3050,16 @@
   "Explorer_TreeDatabasesHint": "Les bases de données du serveur en ligne que votre connexion peut ouvrir. Cochez celles à afficher sous la connexion, décochez celles à masquer ; la base de données de la connexion est toujours affichée. Le choix est enregistré avec la connexion ; rien ne change sur le serveur.",
   "Explorer_ShowAllDatabases": "Afficher toutes les bases de données",
   "Explorer_ShowAllDatabasesHint": "Affiche sous la connexion toutes les bases de données que votre connexion peut ouvrir, celle de la connexion en premier et en gras, y compris celles créées plus tard.",
-  "Explorer_ConnectionDatabase": "{0} (base de données de la connexion)"
+  "Explorer_ConnectionDatabase": "{0} (base de données de la connexion)",
+  "Welcome_WhatYouCanDo": "Ce que vous pouvez faire",
+  "Welcome_OpenScript": "Ouvrir un script",
+  "Welcome_OpenScriptHint": "Ouvrez un fichier SQL du disque dans un nouvel éditeur.",
+  "Welcome_FindAnything": "Tout ouvrir",
+  "Welcome_FindAnythingHint": "Onglets, commandes, connexions, requêtes enregistrées et objets, par une partie de leur nom.",
+  "Welcome_HistoryHint": "Chaque instruction exécutée, à rechercher et rouvrir dans un éditeur.",
+  "Welcome_SessionsHint": "Une par projet ou client, chacune avec ses onglets, connexions et disposition.",
+  "Welcome_ImportConnections": "Importer des connexions",
+  "Welcome_ImportConnectionsHint": "Ajoutez les connexions exportées depuis une autre machine, chiffrées ou non.",
+  "Welcome_Preferences": "Préférences",
+  "Welcome_PreferencesHint": "Thème, langue, éditeur, raccourcis clavier et règles de sécurité."
 }

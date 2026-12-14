@@ -1111,3 +1111,20 @@ fn table_designer_column_collation() {
         "utf8mb4_unicode_ci",
     );
 }
+
+/// The keys pointing at a table, read with one catalogue query (the Properties panel's
+/// References tab and the grid's "Rows referencing this one…").
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn metadata_referencing_keys() {
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS it.refc");
+    table(&s, "refp");
+    exec_raw(
+        &s,
+        "CREATE TABLE it.refc (id int PRIMARY KEY, refp_id int, \
+         CONSTRAINT refc_fk FOREIGN KEY (refp_id) REFERENCES it.refp(id))",
+    );
+    s.invalidate(None);
+    referencing_keys_scenario(&s, &node(&s, "refp"), "refc");
+}

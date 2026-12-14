@@ -330,7 +330,8 @@ columns that identify a row.
     the entry is disabled: "The foreign key of this row is NULL: it points at no record."
   - "Open the referenced row's table" opens the data editor already filtered to it.
   - "Rows referencing this one…" lists the tables that point at the row and opens them filtered.
-    Every table of the schema is searched, in the background; closing the window, closing the
+    The tables are found with one catalogue query on SQL Server, PostgreSQL, MySQL, MariaDB and
+    Oracle; elsewhere every table of the schema is searched, in the background; closing the window, closing the
     grid or reading new rows stops the search, also in the middle of a catalogue read. A
     foreign key names a table by its exact name; another case matches only when no table has
     that exact name (`Orders` and `orders` are never mixed). A table whose key uses a column the result does

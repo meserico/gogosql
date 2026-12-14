@@ -1356,3 +1356,19 @@ fn table_designer_column_collation() {
     table(&s, "collated");
     designer_column_collation(&s, &node(&s, "collated"), "C", "POSIX");
 }
+
+/// The keys pointing at a table, read with one catalogue query (the Properties panel's
+/// References tab and the grid's "Rows referencing this one…").
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn metadata_referencing_keys() {
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS it.refc");
+    table(&s, "refp");
+    exec_raw(
+        &s,
+        "CREATE TABLE it.refc (id int PRIMARY KEY, refp_id int REFERENCES it.refp(id))",
+    );
+    s.invalidate(None);
+    referencing_keys_scenario(&s, &node(&s, "refp"), "refc");
+}

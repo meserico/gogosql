@@ -1165,3 +1165,19 @@ fn connect_killed_session_is_a_lost_connection() {
         .expect_err("the killed session must fail");
     assert!(error.is_connection_lost(), "{error:?}");
 }
+
+/// The keys pointing at a table, read with one catalogue query (the Properties panel's
+/// References tab and the grid's "Rows referencing this one…").
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn metadata_referencing_keys() {
+    let s = session();
+    try_raw(&s, "DROP TABLE refc CASCADE CONSTRAINTS PURGE");
+    table(&s, "refp");
+    exec_raw(
+        &s,
+        "CREATE TABLE refc (id NUMBER PRIMARY KEY, refp_id NUMBER REFERENCES refp(id))",
+    );
+    s.invalidate(None);
+    referencing_keys_scenario(&s, &node(&s, "refp"), "refc");
+}

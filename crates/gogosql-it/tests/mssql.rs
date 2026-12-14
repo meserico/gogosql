@@ -1708,3 +1708,19 @@ fn table_designer_column_collation() {
         "Latin1_General_CS_AS",
     );
 }
+
+/// The keys pointing at a table, read with one catalogue query (the Properties panel's
+/// References tab and the grid's "Rows referencing this one…").
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn metadata_referencing_keys() {
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS dbo.refc");
+    table(&s, "refp");
+    exec_raw(
+        &s,
+        "CREATE TABLE dbo.refc (id int PRIMARY KEY, refp_id int CONSTRAINT refc_fk REFERENCES dbo.refp(id))",
+    );
+    s.invalidate(None);
+    referencing_keys_scenario(&s, &node(&s, "refp"), "refc");
+}

@@ -205,8 +205,21 @@ pub trait CatalogReader: Send + Sync {
     ) -> GgsResult<Vec<String>> {
         Ok(Vec::new())
     }
-    /// The databases of the server the login can open, sorted by name, for "Add database…";
-    /// `None` where the engine does not list databases in the explorer (the default).
+    /// The foreign keys of other tables that point at table `table` of schema `schema`, read
+    /// with one query of the catalogue, ordered by table, key and column position. `None` where
+    /// the engine has no such query (the default): the caller then reads every table's
+    /// definition instead.
+    fn referencing_keys(
+        &self,
+        _conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+        _schema: &str,
+        _table: &str,
+    ) -> GgsResult<Option<Vec<crate::information_schema::ReferencingKey>>> {
+        Ok(None)
+    }
+    /// The databases of the server the login can open, sorted by name, for "Databases in the
+    /// tree…"; `None` where the engine does not list databases in the explorer (the default).
     fn accessible_databases(
         &self,
         _conn: &mut dyn DriverConnection,

@@ -1,5 +1,7 @@
 //! The welcome page: the brand, the one emphasized action (connecting,
-//! which everything else depends on), and the shortcuts worth knowing on the first day.
+//! which everything else depends on), what else can be done from here, the shortcuts worth
+//! knowing on the first day and the saved connections. A work session with no other tab
+//! always shows it.
 
 use super::{Document, DocumentId};
 use crate::commands::AppCommand;
@@ -9,7 +11,108 @@ use crate::icons;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::widgets::{self, AccentButton};
+use crate::workspace::{WorkbenchCommand as W, wb};
 use egui::{Align, CornerRadius, Layout, RichText, Stroke, Vec2};
+use egui_phosphor::regular as ph;
+
+/// One thing the welcome page offers: its icon, title and explanation keys, and its command.
+struct Action {
+    icon: &'static str,
+    title: &'static str,
+    hint: &'static str,
+    command: fn() -> AppCommand,
+}
+
+/// What can be done from the welcome page besides connecting and writing a query.
+const ACTIONS: [Action; 6] = [
+    Action {
+        icon: icons::OPEN,
+        title: "Welcome_OpenScript",
+        hint: "Welcome_OpenScriptHint",
+        command: || AppCommand::OpenFile,
+    },
+    Action {
+        icon: icons::SEARCH,
+        title: "Welcome_FindAnything",
+        hint: "Welcome_FindAnythingHint",
+        command: || wb(W::OpenAnything),
+    },
+    Action {
+        icon: ph::CLOCK_COUNTER_CLOCKWISE,
+        title: "Menu_View_QueryHistory",
+        hint: "Welcome_HistoryHint",
+        command: || AppCommand::ShowTool(crate::docking::ToolKind::QueryHistory),
+    },
+    Action {
+        icon: ph::SQUARES_FOUR,
+        title: "Sessions_PageTitle",
+        hint: "Welcome_SessionsHint",
+        command: || wb(W::ShowWorkSessions),
+    },
+    Action {
+        icon: ph::DOWNLOAD_SIMPLE,
+        title: "Welcome_ImportConnections",
+        hint: "Welcome_ImportConnectionsHint",
+        command: || wb(W::ImportConnections),
+    },
+    Action {
+        icon: icons::SETTINGS,
+        title: "Welcome_Preferences",
+        hint: "Welcome_PreferencesHint",
+        command: || AppCommand::ShowPreferences,
+    },
+];
+
+/// Draws the actions as cards, two to a row; the one clicked sends its command.
+fn actions(ui: &mut egui::Ui, state: &mut AppState, p: &Palette, width: f32) {
+    let gap = 10.0;
+    let card_width = (width - gap) / 2.0;
+    egui::Grid::new("welcome_actions")
+        .num_columns(2)
+        .spacing([gap, gap])
+        .show(ui, |ui| {
+            for (i, action) in ACTIONS.iter().enumerate() {
+                let title = t(action.title);
+                let r = egui::Frame::new()
+                    .fill(p.surface_raised)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(card_width - 28.0);
+                        ui.horizontal_top(|ui| {
+                            ui.label(RichText::new(action.icon).size(18.0).color(p.accent));
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(title)
+                                        .family(theme::semibold_family())
+                                        .color(p.ink),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(t(action.hint)).size(12.0).color(p.ink_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        });
+                    })
+                    .response
+                    .interact(egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                // Named with its explanation: what the card says, and never the same name as
+                // the panel or command it opens.
+                let name = format!("{title}. {}", t(action.hint));
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+                if r.clicked() {
+                    state.send((action.command)());
+                }
+                if i % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+}
 
 pub struct WelcomeDocument {
     id: DocumentId,
@@ -48,7 +151,7 @@ impl Document for WelcomeDocument {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let width = ui.available_width().min(640.0);
-                let content_height = 520.0;
+                let content_height = 820.0;
                 let top = ((ui.available_height() - content_height) * 0.5).max(32.0);
                 ui.add_space(top);
                 ui.vertical_centered(|ui| {
@@ -101,7 +204,16 @@ impl Document for WelcomeDocument {
                         },
                     );
 
-                    ui.add_space(32.0);
+                    ui.add_space(28.0);
+                    ui.label(
+                        RichText::new(t("Welcome_WhatYouCanDo"))
+                            .family(theme::semibold_family())
+                            .color(p.ink_muted),
+                    );
+                    ui.add_space(8.0);
+                    actions(ui, state, p, width.min(560.0));
+
+                    ui.add_space(28.0);
                     // The shortcuts worth knowing on the first day.
                     egui::Frame::new()
                         .fill(p.surface_raised)

@@ -850,6 +850,18 @@ fn build_dock(app: &mut GoGoSqlApp, record: &WorkSessionRecord) -> Built {
 }
 
 /// Asks whether to reopen the saved session's connections (or follows the remembered answer).
+/// A work session always shows a tab: when the last document closes, the welcome page opens
+/// in its place. (Walking the dock's tabs costs nothing next to drawing them.)
+fn keep_a_tab(app: &mut GoGoSqlApp) {
+    if !app.work.loaded || app.work.page.is_some() || docking::documents(&app.dock).next().is_some()
+    {
+        return;
+    }
+    let welcome = crate::documents::welcome::WelcomeDocument::new(app.ids.next_id());
+    app.active_document = Some(welcome.id());
+    docking::open_document(&mut app.dock, Box::new(welcome));
+}
+
 /// Asks about reconnecting the session in front once its saved connections are read.
 fn offer_reconnect(app: &mut GoGoSqlApp) {
     let Some(id) = app.work.reconnect_for else {
@@ -1458,6 +1470,7 @@ pub fn frame(app: &mut GoGoSqlApp, ctx: &egui::Context) {
     }
     scope::poll(app);
     offer_reconnect(app);
+    keep_a_tab(app);
     attach_sessions(app);
     refresh_view(app, ctx);
     unbounded_warning(app);

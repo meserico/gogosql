@@ -5,7 +5,7 @@
 
 use egui::accesskit::Role;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use gogosql_abstractions::{ConnectionDescriptor, ProviderId};
 use gogosql_ui::app::GoGoSqlApp;
 use gogosql_ui::commands::AppCommand;
@@ -217,4 +217,22 @@ fn deleting_a_session_forgets_its_connections() {
         ["alpha"],
         "the default session keeps its own"
     );
+}
+
+#[test]
+fn closing_every_tab_brings_the_welcome_page_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut h, _) = app(dir.path());
+    h.state_mut()
+        .test_dispatch(AppCommand::NewQuery(Default::default()));
+    h.run_steps(4);
+    h.state_mut().test_dispatch(AppCommand::CloseAllDocuments);
+    h.run_steps(6);
+    // A session always shows a tab: the welcome page, with what can be done from it.
+    assert!(h.query_by_label("What you can do").is_some());
+    assert!(h.query_all_by_role(Role::Button).any(|b| {
+        b.accesskit_node()
+            .label()
+            .is_some_and(|l| l.starts_with("Open a script."))
+    }));
 }

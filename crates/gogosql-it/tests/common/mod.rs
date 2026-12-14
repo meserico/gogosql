@@ -1695,3 +1695,30 @@ pub fn scenario_paged_result_is_editable(session: &Session, table: &str) {
     let edited = rows(session, &format!("SELECT name FROM {table} WHERE id = 101"));
     assert_eq!(edited[0][0].as_deref(), Some("edited"));
 }
+
+/// The keys pointing at `parent` come from one catalogue query, with the referencing table and
+/// its columns paired with the parent's: `child` (column `refp_id`) points at `parent`'s `id`.
+pub fn referencing_keys_scenario(session: &Session, parent: &MetadataNode, child: &str) {
+    let keys = session
+        .referencing_keys_cancellable(parent, &gogosql_abstractions::CancellationToken::none())
+        .expect("referencing keys")
+        .expect("the engine reads them with one query");
+    let found = keys
+        .iter()
+        .find(|k| k.table.eq_ignore_ascii_case(child))
+        .unwrap_or_else(|| panic!("no key of {child}: {keys:?}"));
+    assert!(
+        found.key.columns.len() == 1 && found.key.columns[0].eq_ignore_ascii_case("refp_id"),
+        "{found:?}"
+    );
+    assert!(
+        found.key.referenced_columns[0].eq_ignore_ascii_case("id"),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .key
+            .referenced_table
+            .eq_ignore_ascii_case(&parent.name)
+    );
+}

@@ -83,6 +83,47 @@ pub const ACCESSIBLE_DATABASES_QUERY: &str = "SELECT datname FROM pg_catalog.pg_
      AND has_database_privilege(datname, 'CONNECT') ORDER BY datname";
 
 impl CatalogReader for PostgreSqlCatalog {
+    fn referencing_keys(
+        &self,
+        conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+        schema: &str,
+        table: &str,
+    ) -> GgsResult<Option<Vec<gogosql_data::information_schema::ReferencingKey>>> {
+        // conkey and confkey are walked together, as for the table's own keys.
+        let rows = query(
+            conn,
+            "SELECT n.nspname, c.relname, con.conname, att.attname, ratt.attname \
+             FROM pg_catalog.pg_constraint con \
+             JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid \
+             JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace \
+             CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS k(attnum, rattnum, ord) \
+             JOIN pg_catalog.pg_attribute att ON att.attrelid = c.oid AND att.attnum = k.attnum \
+             JOIN pg_catalog.pg_attribute ratt ON ratt.attrelid = rc.oid AND ratt.attnum = k.rattnum \
+             WHERE con.contype = 'f' AND rn.nspname = @p0 AND rc.relname = @p1 \
+             ORDER BY n.nspname, c.relname, con.conname, k.ord",
+            &[schema, table],
+        )?;
+        Ok(Some(
+            gogosql_data::information_schema::group_referencing_keys(rows.iter().map(|r| {
+                (
+                    Some(r.text(0)),
+                    r.text(1),
+                    gogosql_data::information_schema::ForeignKeyRow {
+                        name: r.text(2),
+                        column: r.text(3),
+                        referenced_schema: Some(schema.to_string()),
+                        referenced_table: table.to_string(),
+                        referenced_column: r.text(4),
+                        ..Default::default()
+                    },
+                )
+            })),
+        ))
+    }
+
     fn accessible_databases(
         &self,
         conn: &mut dyn DriverConnection,

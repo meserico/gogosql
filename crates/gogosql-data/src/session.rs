@@ -2621,6 +2621,27 @@ impl Session {
         })
     }
 
+    /// The foreign keys of other tables that point at table `node`, read with one catalogue
+    /// query (on the node's own database); `None` where the engine has no such query or the
+    /// node names no schema. Blocking: call it from a background task.
+    pub fn referencing_keys_cancellable(
+        &self,
+        node: &MetadataNode,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Option<Vec<crate::information_schema::ReferencingKey>>> {
+        if let Some(owner) = self.owner_of(node) {
+            return owner.referencing_keys_cancellable(node, cancel);
+        }
+        let Some(schema) = node.schema_name.clone() else {
+            return Ok(None);
+        };
+        let catalog = self.provider.catalog();
+        let dialect = self.dialect();
+        self.with_reader_cancellable(cancel, |conn| {
+            catalog.referencing_keys(conn, dialect.as_ref(), &schema, &node.name)
+        })
+    }
+
     /// The collations a column can be given, read from the catalogue once and kept for the
     /// session's life (a server's collations do not change under a connection); empty where
     /// the engine lists none. Blocking: call it from a background task.

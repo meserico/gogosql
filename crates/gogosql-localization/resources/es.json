@@ -2988,7 +2988,6 @@
   "Error_PluginNamed": "Plugin \"{0}\": {1}",
   "Cart_CompareReadFailed": "{0}: no se pudo leer ({1})",
   "Cart_DataTablesOnly": "Solo las tablas llevan datos: las filas de una vista vienen de su consulta.",
-  "Props_ReferencesTruncated": "Solo se buscaron claves entrantes en las primeras {0} tablas del esquema.",
   "Messages_MoreLines": "… {0} líneas más",
   "Prompt_NameRequired": "Escribe un nombre.",
   "Connections_NoFolder": "(sin carpeta)",
@@ -3051,5 +3050,16 @@
   "Explorer_TreeDatabasesHint": "Las bases de datos del servidor en línea que tu inicio de sesión puede abrir. Marca las que quieres listar bajo la conexión y desmarca las que quieres ocultar; la base de datos propia de la conexión siempre aparece. La elección se guarda con la conexión; en el servidor no cambia nada.",
   "Explorer_ShowAllDatabases": "Mostrar todas las bases de datos",
   "Explorer_ShowAllDatabasesHint": "Lista bajo la conexión todas las bases de datos que tu inicio de sesión puede abrir, la propia de la conexión primero y en negrita, incluidas las creadas después.",
-  "Explorer_ConnectionDatabase": "{0} (base de datos de la conexión)"
+  "Explorer_ConnectionDatabase": "{0} (base de datos de la conexión)",
+  "Welcome_WhatYouCanDo": "Qué puedes hacer",
+  "Welcome_OpenScript": "Abrir un script",
+  "Welcome_OpenScriptHint": "Abre un archivo SQL del disco en un nuevo editor.",
+  "Welcome_FindAnything": "Abrir cualquier cosa",
+  "Welcome_FindAnythingHint": "Pestañas, comandos, conexiones, consultas guardadas y objetos, por parte de su nombre.",
+  "Welcome_HistoryHint": "Cada instrucción ejecutada, para buscarla y abrirla de nuevo en un editor.",
+  "Welcome_SessionsHint": "Una por proyecto o cliente, cada una con sus pestañas, conexiones y disposición.",
+  "Welcome_ImportConnections": "Importar conexiones",
+  "Welcome_ImportConnectionsHint": "Añade las conexiones exportadas desde otro equipo, cifradas o no.",
+  "Welcome_Preferences": "Preferencias",
+  "Welcome_PreferencesHint": "Tema, idioma, editor, atajos de teclado y reglas de seguridad."
 }

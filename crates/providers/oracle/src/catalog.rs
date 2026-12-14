@@ -615,6 +615,42 @@ fn with_user_owners<T>(template: &str, mut run: impl FnMut(&str) -> GgsResult<T>
 }
 
 impl CatalogReader for OracleCatalog {
+    fn referencing_keys(
+        &self,
+        conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+        owner: &str,
+        table: &str,
+    ) -> GgsResult<Option<Vec<gogosql_data::information_schema::ReferencingKey>>> {
+        let (_, rows) = conn.query(
+            "SELECT c.owner, c.table_name, c.constraint_name, cc.column_name, rcc.column_name \
+             FROM all_constraints rc \
+             JOIN all_constraints c ON c.r_owner = rc.owner AND c.r_constraint_name = rc.constraint_name \
+             JOIN all_cons_columns cc ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name \
+             JOIN all_cons_columns rcc ON rcc.owner = rc.owner AND rcc.constraint_name = rc.constraint_name \
+             AND rcc.position = cc.position \
+             WHERE rc.owner = :p0 AND rc.table_name = :p1 AND c.constraint_type = 'R' \
+             ORDER BY c.owner, c.table_name, c.constraint_name, cc.position",
+            &[p("p0", owner), p("p1", table)],
+        )?;
+        Ok(Some(
+            gogosql_data::information_schema::group_referencing_keys(rows.iter().map(|r| {
+                (
+                    Some(col(r, 0)),
+                    col(r, 1),
+                    gogosql_data::information_schema::ForeignKeyRow {
+                        name: col(r, 2),
+                        column: col(r, 3),
+                        referenced_schema: Some(owner.to_string()),
+                        referenced_table: table.to_string(),
+                        referenced_column: col(r, 4),
+                        ..Default::default()
+                    },
+                )
+            })),
+        ))
+    }
+
     /// The collations a column can take (12.2+).
     fn collations(
         &self,

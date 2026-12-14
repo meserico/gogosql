@@ -41,6 +41,17 @@ The start screen and the place where sessions are managed.
   reads the sessions from memory: nothing is read from disk while it is shown. Opening a
   document while the page is shown (for example from a menu) opens the last session first.
 
+## Welcome tab
+- **Where:** a work session with no other tab: at the first start, in a new session, and as soon
+  as the last tab of a session is closed. Help > Welcome… shows the explorer layouts instead.
+- **How:** the logo, **New connection…** (the one emphasized action) and **New query**; **What
+  you can do**: cards that each say what they do and open it with a click: **Open a script**
+  (File > Open), **Open anything** (Ctrl+P), **Query history**, **Work sessions**, **Import
+  connections** and **Preferences**; the shortcuts worth knowing on the first day; and up to six
+  saved connections of the session, one click to open each.
+- **Notes:** closing the welcome tab while it is the only one opens it again: a session always
+  shows a tab.
+
 ## Session selector in the title bar
 
 - **Where:** the pill right of the menus: the session's colour dot, its name and a chevron.

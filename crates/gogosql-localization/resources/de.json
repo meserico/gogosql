@@ -2988,7 +2988,6 @@
   "Error_PluginNamed": "Plugin „{0}“: {1}",
   "Cart_CompareReadFailed": "{0}: konnte nicht gelesen werden ({1})",
   "Cart_DataTablesOnly": "Nur Tabellen enthalten Daten: Die Zeilen einer Sicht stammen aus ihrer Abfrage.",
-  "Props_ReferencesTruncated": "Nur die ersten {0} Tabellen des Schemas wurden nach eingehenden Schlüsseln durchsucht.",
   "Messages_MoreLines": "… {0} weitere Zeilen",
   "Prompt_NameRequired": "Geben Sie einen Namen ein.",
   "Connections_NoFolder": "(kein Ordner)",
@@ -3051,5 +3050,16 @@
   "Explorer_TreeDatabasesHint": "Die Datenbanken des Servers, die online sind und die Ihre Anmeldung öffnen kann. Haken Sie die an, die unter der Verbindung erscheinen sollen, und entfernen Sie den Haken bei denen, die verborgen werden sollen; die eigene Datenbank der Verbindung erscheint immer. Die Auswahl wird mit der Verbindung gespeichert; auf dem Server ändert sich nichts.",
   "Explorer_ShowAllDatabases": "Alle Datenbanken anzeigen",
   "Explorer_ShowAllDatabasesHint": "Zeigt unter der Verbindung alle Datenbanken, die Ihre Anmeldung öffnen kann, die eigene der Verbindung zuerst und fett, auch später angelegte.",
-  "Explorer_ConnectionDatabase": "{0} (Datenbank der Verbindung)"
+  "Explorer_ConnectionDatabase": "{0} (Datenbank der Verbindung)",
+  "Welcome_WhatYouCanDo": "Was Sie tun können",
+  "Welcome_OpenScript": "Skript öffnen",
+  "Welcome_OpenScriptHint": "Öffnet eine SQL-Datei von der Festplatte in einem neuen Editor.",
+  "Welcome_FindAnything": "Alles öffnen",
+  "Welcome_FindAnythingHint": "Tabs, Befehle, Verbindungen, gespeicherte Abfragen und Objekte, nach einem Teil ihres Namens.",
+  "Welcome_HistoryHint": "Jede ausgeführte Anweisung, zum Suchen und erneuten Öffnen in einem Editor.",
+  "Welcome_SessionsHint": "Eine pro Projekt oder Kunde, jede mit eigenen Tabs, Verbindungen und Anordnung.",
+  "Welcome_ImportConnections": "Verbindungen importieren",
+  "Welcome_ImportConnectionsHint": "Fügt die auf einem anderen Rechner exportierten Verbindungen hinzu, verschlüsselt oder nicht.",
+  "Welcome_Preferences": "Einstellungen",
+  "Welcome_PreferencesHint": "Design, Sprache, Editor, Tastenkürzel und Sicherheitsregeln."
 }
