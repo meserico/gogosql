@@ -23,6 +23,12 @@ is unpacked keeping its library symlinks, and the SQL Server TLS key lives in an
 temporary folder removed when the run ends. The scripts colour their output only on a terminal
 and never when `NO_COLOR` is set.
 
+Each engine is published on its usual host port (PostgreSQL 55432, SQL Server 51433 and 51434
+for TLS, MySQL 53306, MariaDB 53307, Oracle 51521, PostgreSQL 9.6 55496). When that port cannot be
+used on this machine (something listens there, or Windows reserves it in an excluded port range),
+the script takes the first usable one after it, says so, and passes it to the tests through their
+`GOGOSQL_IT_*_PORT` variable; a value already set in that variable is kept.
+
 Each engine runs its own test file of `crates/gogosql-it/tests/` plus its tests in the shared
 files: `prerequisites.rs` (the setup checks and one-click fixes of the administration views,
 area `connect`) runs `prerequisite_postgresql_*` on the PostgreSQL container and

@@ -41,6 +41,13 @@ pub(super) struct Scope {
     loading: Option<Pending<Vec<(uuid::Uuid, Listing)>>>,
     copies: Vec<Pending<Copied>>,
     deletions: Vec<Pending<usize>>,
+    moves: Vec<Pending<Moved>>,
+}
+
+/// What moving a connection from one session into another produced: both sessions' lists.
+struct Moved {
+    from: (uuid::Uuid, Listing),
+    to: (uuid::Uuid, Listing),
 }
 
 /// The connections file of session `id`.
@@ -202,12 +209,77 @@ pub(super) fn forget(app: &mut GoGoSqlApp, id: uuid::Uuid) {
         .push(app.state.spawn(task, move |_, _| store.delete_all()));
 }
 
-/// The saved connections of session `id`: the live list for the one in front.
-pub(super) fn count(app: &GoGoSqlApp, id: uuid::Uuid) -> usize {
+/// The work session whose saved connections hold connection `id`.
+fn session_of(app: &GoGoSqlApp, id: uuid::Uuid) -> Option<uuid::Uuid> {
+    if app.state.saved_connections.iter().any(|d| d.id == id) {
+        return Some(app.state.work_session);
+    }
+    app.work
+        .scope
+        .listings
+        .iter()
+        .find(|(_, listing)| listing.iter().any(|(c, _)| *c == id))
+        .map(|(session, _)| *session)
+}
+
+/// Moves saved connection `id` into work session `to` (from whichever session holds it):
+/// closed first when open (in any session), dropped from the reconnect list of the session it
+/// leaves, and moved in the background with its id, so its password follows it untouched.
+pub(super) fn move_connection(app: &mut GoGoSqlApp, id: uuid::Uuid, to: uuid::Uuid) {
+    let Some(from) = session_of(app, id) else {
+        return;
+    };
+    if from == to || !app.work.sessions.sessions.iter().any(|s| s.id == to) {
+        return;
+    }
+    let open: Vec<uuid::Uuid> = app
+        .state
+        .all_sessions()
+        .iter()
+        .filter(|s| s.descriptor().id == id)
+        .map(|s| s.id())
+        .collect();
+    for session in open {
+        app.disconnect(session);
+    }
+    if let Some(record) = app.work.sessions.sessions.iter_mut().find(|s| s.id == from) {
+        record.connection_ids.retain(|c| *c != id);
+    }
+    if let Some(opened) = app.work.opened.get_mut(&from) {
+        opened.remove(&id);
+    }
+    let source = app.state.stores.connection_store_at(file_of(app, from));
+    let target = app.state.stores.connection_store_at(file_of(app, to));
+    let task = BackgroundTaskDescriptor::new("WorkSession_MovingConnection")
+        .category(BackgroundTaskCategory::General)
+        .not_cancellable();
+    app.work
+        .scope
+        .moves
+        .push(app.state.spawn(task, move |_, _| {
+            source.move_to(&target, id)?;
+            Ok(Moved {
+                from: (from, source.listing()?),
+                to: (to, target.listing()?),
+            })
+        }));
+}
+
+/// The ids and shown names of session `id`'s saved connections: the live list for the one in
+/// front.
+pub(super) fn saved_names(app: &GoGoSqlApp, id: uuid::Uuid) -> Vec<(uuid::Uuid, String)> {
     if id == app.state.work_session {
-        app.state.saved_connections.len()
+        app.state
+            .saved_connections
+            .iter()
+            .map(|d| (d.id, crate::workspace::connection_name(d)))
+            .collect()
     } else {
-        app.work.scope.listings.get(&id).map_or(0, Vec::len)
+        app.work.scope.listings.get(&id).map_or_else(Vec::new, |l| {
+            l.iter()
+                .map(|(c, name)| (*c, crate::workspace::stored_connection_name(name, c)))
+                .collect()
+        })
     }
 }
 
@@ -262,6 +334,33 @@ pub(super) fn poll(app: &mut GoGoSqlApp) {
         }
         // A session's file changed: the scheduler reads its index of owners again.
         app.state.session_files_rev += 1;
+    }
+    let mut moved = Vec::new();
+    app.work.scope.moves.retain(|p| match p.poll() {
+        Some(outcome) => {
+            moved.push(outcome);
+            false
+        }
+        None => true,
+    });
+    for outcome in moved {
+        changed = true;
+        match outcome {
+            Ok(Moved { from, to }) => {
+                for (session, listing) in [from, to] {
+                    if session == app.state.work_session {
+                        app.saved_connections.push(&app.state, Change::Reload);
+                    } else {
+                        app.work.scope.listings.insert(session, listing);
+                    }
+                }
+                // The scheduler reads its index of owners again: a task follows its connection.
+                app.state.session_files_rev += 1;
+            }
+            Err(error) => {
+                app.state.report(&error, "WorkSession_MoveFailed");
+            }
+        }
     }
     let mut failures = Vec::new();
     app.work.scope.deletions.retain(|p| match p.poll() {

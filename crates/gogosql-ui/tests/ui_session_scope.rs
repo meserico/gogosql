@@ -68,6 +68,12 @@ fn app(dir: &std::path::Path) -> (Harness<'static, GoGoSqlApp>, ConnectionDescri
     h.state_mut()
         .test_dispatch(AppCommand::SaveConnection(Box::new(alpha.clone())));
     until(&mut h, |app| names(app) == ["alpha"]);
+    // The card of the session counts and names its saved connections, open or not.
+    h.run_steps(2);
+    let view = gogosql_ui::workspace::sessions_view::get(&h.ctx);
+    let card = view.active().expect("the session in front");
+    assert!(card.counts.starts_with("1 connection"), "{}", card.counts);
+    assert_eq!(card.connections_line, "alpha");
     (h, alpha)
 }
 
@@ -107,8 +113,11 @@ fn a_new_session_starts_empty_and_switching_back_brings_the_connections() {
             .user
             .is_empty()
     );
+    // Only the Sessions panel lists it, under the default session: the explorer does not.
     assert!(
-        h.query_all_by_label("alpha").next().is_none(),
+        h.query_all_by_role_and_label(Role::TreeItem, "alpha")
+            .count()
+            <= 1,
         "the explorer does not show the default session's connection"
     );
     // A connection saved here belongs to this session only.

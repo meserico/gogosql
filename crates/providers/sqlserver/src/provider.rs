@@ -488,9 +488,13 @@ impl DatabaseProvider for SqlServerProvider {
     }
 
     /// The database the connection opens: the explorer lists it first, then the databases
-    /// added with "Add database…".
+    /// chosen with "Databases in the tree…" (or every one, with "Show all databases").
     fn default_database(&self, descriptor: &ConnectionDescriptor) -> Option<String> {
         Some(descriptor.parameter(DATABASE_PARAMETER, "master"))
+    }
+
+    fn can_show_all_databases(&self) -> bool {
+        true
     }
 
     /// The same login opening database `name`: the explorer's database sessions connect with

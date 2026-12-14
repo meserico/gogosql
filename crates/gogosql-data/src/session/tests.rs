@@ -1897,13 +1897,13 @@ fn a_server_search_covers_the_added_databases() {
 }
 
 #[test]
-fn add_database_offers_only_what_is_not_listed() {
+fn the_server_databases_are_every_one_the_login_can_open() {
     let (_, s) = listing(&["sales"]);
-    let offered = s
-        .addable_databases(&CancellationToken::none())
+    let all = s
+        .server_databases(&CancellationToken::none())
         .unwrap()
         .unwrap();
-    assert_eq!(offered, ["hr"]);
+    assert_eq!(all, ["hr", "main", "sales"]);
     let (_, plain) = {
         let provider = FakeProvider::new();
         let s = Arc::new(Session::new(provider.clone(), descriptor(false)));
@@ -1911,12 +1911,45 @@ fn add_database_offers_only_what_is_not_listed() {
         (provider, s)
     };
     assert_eq!(
-        plain.addable_databases(&CancellationToken::none()).unwrap(),
+        plain.server_databases(&CancellationToken::none()).unwrap(),
         None
     );
     assert!(!plain.lists_databases());
     // Without the database level the explorer shows the catalogue's roots as before.
     assert_eq!(plain.explorer_roots().unwrap()[0].id, "schema:main");
+}
+
+#[test]
+fn show_all_databases_lists_every_database_after_the_own_one() {
+    let (_, s) = listing(&["sales"]);
+    assert!(!s.shows_all_databases());
+    s.set_show_all_databases(true);
+    let names: Vec<String> = s
+        .explorer_roots()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.kind == MetadataNodeKind::Database)
+        .map(|n| n.name)
+        .collect();
+    assert_eq!(names, ["main", "hr", "sales"]);
+    // Off again: the own database and the added ones, as before.
+    s.set_show_all_databases(false);
+    let names: Vec<String> = s
+        .explorer_roots()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.kind == MetadataNodeKind::Database)
+        .map(|n| n.name)
+        .collect();
+    assert_eq!(names, ["main", "sales"]);
+    // The option saved with the connection turns it on when the connection opens.
+    let provider = FakeProvider::new();
+    provider.lists_databases.store(true, Ordering::SeqCst);
+    let mut d = descriptor(false);
+    gogosql_abstractions::connection_options::set_show_all_databases(&mut d, true);
+    let opened = Arc::new(Session::new(provider, d));
+    opened.open(&CancellationToken::none()).unwrap();
+    assert!(opened.shows_all_databases());
 }
 
 #[test]

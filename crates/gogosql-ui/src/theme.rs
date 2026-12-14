@@ -526,6 +526,17 @@ pub const SPACE_4: f32 = 16.0;
 pub const SPACE_6: f32 = 24.0;
 pub const SPACE_8: f32 = 32.0;
 
+/// One level of every tree (object explorer nodes, connections, folders): a child is drawn this
+/// much further right than its parent, whatever kind of row either is.
+pub const TREE_INDENT: f32 = SPACE_4;
+
+/// Where the caret of a tree row at `depth` starts, for a row whose left edge is `left`. Every
+/// tree row goes through here, so a database under a connection in a folder is always one step
+/// right of its connection.
+pub fn tree_x(left: f32, depth: usize) -> f32 {
+    left + SPACE_2 + depth as f32 * TREE_INDENT
+}
+
 // Sizes.
 /// Buttons, fields and combo boxes.
 pub const CONTROL_HEIGHT: f32 = 28.0;

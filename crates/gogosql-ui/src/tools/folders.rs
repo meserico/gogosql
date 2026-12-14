@@ -291,7 +291,7 @@ pub fn folder_row(ui: &mut Ui, node: &FolderNode, depth: usize, open: bool) -> e
             );
         }
         let y = rect.center().y;
-        let x = rect.left() + 8.0 + depth as f32 * 16.0;
+        let x = crate::theme::tree_x(rect.left(), depth);
         painter.text(
             egui::pos2(x + 6.0, y),
             egui::Align2::CENTER_CENTER,

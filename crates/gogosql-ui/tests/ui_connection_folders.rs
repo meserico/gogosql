@@ -82,12 +82,13 @@ fn app(
     h
 }
 
-/// The tree item of a folder row.
+/// The explorer's tree item of a folder or connection row: the last one of that name, since the
+/// Sessions panel above the explorer lists the session's saved connections too.
 fn folder_item<'a>(
     h: &'a Harness<'_, GoGoSqlApp>,
     name: &'a str,
 ) -> Option<egui_kittest::Node<'a>> {
-    h.query_all_by_role_and_label(Role::TreeItem, name).next()
+    h.query_all_by_role_and_label(Role::TreeItem, name).last()
 }
 
 fn folder_of(h: &mut Harness<'static, GoGoSqlApp>, id: uuid::Uuid) -> Vec<String> {
@@ -126,8 +127,7 @@ fn type_name(h: &mut Harness<'static, GoGoSqlApp>, name: &str) {
 
 /// Opens a connection row's actions menu and its "Move to folder" submenu.
 fn open_move_menu(h: &mut Harness<'static, GoGoSqlApp>, connection: &str) {
-    h.query_all_by_role_and_label(Role::TreeItem, connection)
-        .next()
+    folder_item(h, connection)
         .unwrap_or_else(|| panic!("no {connection}"))
         .click_secondary();
     h.run_steps(3);
@@ -261,10 +261,9 @@ fn drags_move_connections_and_folders_but_never_into_their_own_descendants() {
     let loose = connections[0].id;
     let mut h = app(dir.path(), &connections);
     let center = |h: &Harness<'_, GoGoSqlApp>, name: &str| {
-        h.query_all_by_label(name)
-            .chain(h.query_all_by_label_contains(name))
+        folder_item(h, name)
+            .or_else(|| h.query_all_by_label_contains(name).next())
             .map(|n| n.rect().center())
-            .next()
             .unwrap_or_else(|| panic!("no {name}"))
     };
     // A connection onto a nested folder.

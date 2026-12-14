@@ -73,6 +73,10 @@ pub const FOLDER: &str = "Ui.Folder";
 /// the one it connects to, as a JSON array of names (see [`explorer_databases`]). Only engines
 /// whose provider names a default database use it (SQL Server).
 pub const EXPLORER_DATABASES: &str = "Ui.ExplorerDatabases";
+/// `true` when the object explorer lists every database of the server the login can open under
+/// the connection, not only its own and those added (see [`show_all_databases`]). Off when
+/// absent. Only engines whose provider can list the server's databases use it.
+pub const SHOW_ALL_DATABASES: &str = "Ui.ShowAllDatabases";
 
 // ---- safety overrides (empty = the environment's default) -----------------------------------
 pub const SAFETY_CONFIRM: &str = "Safety.Confirm";
@@ -470,6 +474,26 @@ pub fn set_explorer_databases(descriptor: &mut ConnectionDescriptor, names: &[St
         descriptor
             .parameters
             .insert(EXPLORER_DATABASES.to_string(), text);
+    }
+}
+
+/// Whether the explorer lists every database of the server under the connection (off unless set).
+pub fn show_all_databases(descriptor: &ConnectionDescriptor) -> bool {
+    descriptor
+        .parameters
+        .get(SHOW_ALL_DATABASES)
+        .and_then(|v| parse_bool(v))
+        .unwrap_or(false)
+}
+
+/// Turns [`show_all_databases`] on or off; off removes the parameter.
+pub fn set_show_all_databases(descriptor: &mut ConnectionDescriptor, on: bool) {
+    if on {
+        descriptor
+            .parameters
+            .insert(SHOW_ALL_DATABASES.to_string(), "true".to_string());
+    } else {
+        descriptor.parameters.remove(SHOW_ALL_DATABASES);
     }
 }
 

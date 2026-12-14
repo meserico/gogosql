@@ -18,7 +18,8 @@ The start screen and the place where sessions are managed.
   (Ctrl+P). It covers the main area; **Back to the current session** (or Esc) returns to the tabs.
 - **How:**
   - One card per session: its colour, its name (**Current** on the one in front), the number of
-    connections and tabs, the names of its connections (masked in privacy mode) and when it was
+    its saved connections and tabs, the names of its saved connections (masked in privacy mode;
+    a connection moved to another session counts there at once) and when it was
     last used ("Used today", "Used yesterday", "Used 3 days ago", or the date).
   - A click on a card, or Enter on it with the keyboard, opens the session.
   - The card's menu (the **Session actions** button or a right click): **Open**, **Rename**,
@@ -53,12 +54,32 @@ The start screen and the place where sessions are managed.
   column, above Object explorer and Connections.
 - **How:**
   - A tree with each session (colour, name, a tick on the current one); unfolding one shows the
-    number of connections and tabs, its connections and its tabs.
+    number of connections and tabs, its saved connections and its tabs.
   - Double-click a session to switch to it, or a tab to switch to its session and bring the tab
     to the front.
-  - Right click a session: **Open**, **Rename…**, **Duplicate**, **Change colour**, **Delete…**
-    (asked on the session's card).
-  - The **New session…** and **All sessions…** buttons at the top.
+  - Right click a session: **Open**, **New connection…**, **Rename…**, **Duplicate**, **Change
+    colour**, **Delete…** (asked on the session's card). **New connection…** on another session
+    switches to it first, so the connection is saved there.
+  - Drag a connection onto another session to move it there; right click a connection for
+    **Move to session**.
+  - The **New session…**, **New connection…** (saved in the session in front) and **All
+    sessions…** buttons at the top.
+
+## Moving a connection to another session
+- **Where:** **Move to session** in a saved connection's context menu (Object explorer,
+  Connections panel, Sessions panel); dragging a connection onto a session in the Sessions
+  panel.
+- **How:**
+  - The connection leaves its session's saved connections and joins the other's, with the same
+    id, so its stored password goes with it untouched.
+  - When it is open (in any session) it is closed first; it is also dropped from the
+    connections its old session reopens. Tabs of the old session that used it stay, without a
+    connection.
+  - It keeps its folder: the folder shows in the other session too.
+  - A scheduled task on the connection follows it: it runs from the session that holds the
+    connection now.
+  - The move runs in the background ("Moving a connection"); a failure is reported ("The
+    connection could not be moved") and leaves the connection where it was.
 
 ## Session colour
 
@@ -90,7 +111,9 @@ The start screen and the place where sessions are managed.
   a folder lands in the session in front.
 - **Switching** swaps the saved connections, folders and explorer layout. The connections the
   session you leave has open stay open (parked) but are not shown in the new one; they are
-  there again when you switch back.
+  there again when you switch back. Every connection belongs to the session in front when it
+  was opened, whether from the explorer, the Connections panel or the connection editor's
+  **Connect**, so it never shows in another session.
 - **Parked connections in the status bar:** while other sessions keep connections open, the
   status bar shows an icon and their count ("2 connections open in other sessions", its
   accessible name); the tooltip lists them as "session → connection names", and a click opens
@@ -159,7 +182,8 @@ The start screen and the place where sessions are managed.
 
 - **Where:** Preferences > Work sessions: **When a session opens** (Ask, Reconnect all,
   Don't connect).
-- **How:** when the session you open used connections that are not open, GoGoSql asks:
+- **How:** when the session you open used connections that are not open, GoGoSql asks (once
+  that session's saved connections are read, so the question lists its own connections):
   **Reconnect all**, **Reconnect selected** (tick the ones you want) or **Don't connect**.
   **Remember my answer** stores the choice in the preference above; a remembered answer is all
   or none, so **Reconnect selected** is disabled while the box is ticked.

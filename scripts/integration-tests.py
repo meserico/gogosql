@@ -52,6 +52,7 @@ import os
 import platform
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -113,7 +114,7 @@ def volume(host: Path, target: str, options: str) -> str:
 
 def mssql_tls() -> bool:
     """A self-signed certificate and key for `localhost`, and the mssql.conf forcing encryption
-    with them, in a temporary folder (removed at exit). Exports GOGOSQL_IT_MSSQL_TLS_CERT/_PORT."""
+    with them, in a temporary folder (removed at exit). Exports GOGOSQL_IT_MSSQL_TLS_CERT."""
     global tls_dir
     # One folder per run, made once (SQL Server may start twice: per engine, then for a
     # cross-engine test) and removed by `cleanup`. mkdtemp creates it owner-only; it is opened up
@@ -154,8 +155,45 @@ def mssql_tls() -> bool:
     except OSError:
         return False
     os.environ["GOGOSQL_IT_MSSQL_TLS_CERT"] = str(tls_dir / "server.pem")
-    os.environ["GOGOSQL_IT_MSSQL_TLS_PORT"] = "51434"
     return True
+
+
+# Each engine's host port: the variable the tests read it from, and its usual value.
+HOST_PORTS = {
+    "postgres": ("GOGOSQL_IT_PG_PORT", 55432),
+    "postgres96": ("GOGOSQL_IT_PG96_PORT", 55496),
+    "mssql": ("GOGOSQL_IT_MSSQL_PORT", 51433),
+    "mssql-tls": ("GOGOSQL_IT_MSSQL_TLS_PORT", 51434),
+    "mysql": ("GOGOSQL_IT_MYSQL_PORT", 53306),
+    "mariadb": ("GOGOSQL_IT_MARIADB_PORT", 53307),
+    "oracle": ("GOGOSQL_IT_ORACLE_PORT", 51521),
+}
+
+
+def bindable(port: int) -> bool:
+    """Whether a server could listen on 127.0.0.1:`port`: nothing holds it, and the system does
+    not reserve it (Windows keeps whole ranges for Hyper-V, where a published port silently
+    never answers)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def host_port(key: str) -> int:
+    """The host port of `key` (see HOST_PORTS): the value already in its variable, else its usual
+    port, or the first bindable one after it, which is then exported for the tests."""
+    variable, port = HOST_PORTS[key]
+    if os.environ.get(variable):
+        return int(os.environ[variable])
+    if not bindable(port):
+        moved = next(p for p in range(port + 1, port + 1000) if bindable(p))
+        log(f"port {port} cannot be used here: {key} is published on {moved}")
+        port = moved
+    os.environ[variable] = str(port)
+    return port
 
 
 def start(engine: str) -> bool:
@@ -166,10 +204,10 @@ def start(engine: str) -> bool:
         if not run([ENGINE, "build", "-q", "-t", image,
                     "-f", "scripts/it/postgres-pldebugger.Containerfile", "scripts/it"]):
             return False
-        return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", "55432:5432",
+        return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", f"{host_port('postgres')}:5432",
                     "-e", f"POSTGRES_PASSWORD={PASSWORD}", image])
     if engine == "postgres96":
-        return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", "55496:5432",
+        return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", f"{host_port('postgres96')}:5432",
                     "-e", f"POSTGRES_PASSWORD={PASSWORD}", "docker.io/library/postgres:9.6"])
     if engine == "odbc":
         if not IS_LINUX:
@@ -187,23 +225,23 @@ def start(engine: str) -> bool:
         if not mssql_tls():
             return False
         assert tls_dir is not None
-        return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", "51433:1433",
-                    "-p", "51434:1433",
+        return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", f"{host_port('mssql')}:1433",
+                    "-p", f"{host_port('mssql-tls')}:1433",
                     "-v", volume(tls_dir / "mssql.conf", "/var/opt/mssql/mssql.conf", "ro"),
                     "-v", volume(tls_dir, "/var/opt/mssql/tls", "ro"), "-e", "ACCEPT_EULA=Y",
                     "-e", f"MSSQL_SA_PASSWORD={MSSQL_PASSWORD}",
                     "-e", "MSSQL_AGENT_ENABLED=true",
                     "-e", "MSSQL_MEMORY_LIMIT_MB=2048", MSSQL_IMAGE])
     if engine == "mysql":
-        return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", "53306:3306",
+        return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", f"{host_port('mysql')}:3306",
                     "-e", f"MYSQL_ROOT_PASSWORD={PASSWORD}", "-e", "MYSQL_DATABASE=it",
                     "docker.io/library/mysql:8"])
     if engine == "mariadb":
-        return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", "53307:3306",
+        return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", f"{host_port('mariadb')}:3306",
                     "-e", f"MARIADB_ROOT_PASSWORD={PASSWORD}", "-e", "MARIADB_DATABASE=it",
                     "docker.io/library/mariadb:11"])
     if engine == "oracle":
-        return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", "51521:1521",
+        return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", f"{host_port('oracle')}:1521",
                     "-e", f"ORACLE_PASSWORD={PASSWORD}", "-e", "APP_USER=it",
                     "-e", f"APP_USER_PASSWORD={PASSWORD}", "docker.io/gvenzl/oracle-free:slim"])
     log(f"unknown engine {engine}")
@@ -618,9 +656,9 @@ def main(argv: List[str]) -> int:
     if dry:
         return 0
     os.environ["GOGOSQL_IT_MSSQL_PASSWORD"] = MSSQL_PASSWORD
-    # The prerequisite tests reuse the engine containers.
-    os.environ["GOGOSQL_IT_PREREQ_PG_PORT"] = "55432"
-    os.environ["GOGOSQL_IT_PREREQ_ORACLE_PORT"] = "51521"
+    # The prerequisite tests reuse the engine containers, on the same host ports.
+    os.environ["GOGOSQL_IT_PREREQ_PG_PORT"] = str(host_port("postgres"))
+    os.environ["GOGOSQL_IT_PREREQ_ORACLE_PORT"] = str(host_port("oracle"))
     result: Dict[str, str] = {}
     try:
         # Build the tests first, while no container uses memory.

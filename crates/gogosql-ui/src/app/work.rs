@@ -104,6 +104,9 @@ pub struct WorkState {
     shown_since: f64,
     /// Each session's own saved connections: the lists of the others, copies and deletions.
     scope: scope::Scope,
+    /// The work session whose connections are offered for reconnecting once its saved list is
+    /// read (the question looks them up there, never in the list of the session left).
+    reconnect_for: Option<uuid::Uuid>,
 }
 
 /// The inputs of the published sessions view: it is rebuilt only when one of them moves.
@@ -155,6 +158,7 @@ impl Default for WorkState {
             shown: None,
             shown_since: 0.0,
             scope: scope::Scope::default(),
+            reconnect_for: None,
         }
     }
 }
@@ -227,7 +231,7 @@ pub fn startup(app: &mut GoGoSqlApp) {
         app.work.awaiting = awaiting;
         app.work.attach_mark = None;
         app.active_document = front;
-        ask_reconnect(app, &record);
+        app.work.reconnect_for = Some(record.id);
     }
     app.work.last_saved = fingerprint(&mut app.work.sessions);
     publish(app);
@@ -344,25 +348,11 @@ fn build_view(app: &GoGoSqlApp, today: chrono::NaiveDate) -> sessions_view::Sess
         } else {
             app.work.parked.get(&record.id).map(|p| &p.dock)
         };
-        let mut connection_ids: Vec<uuid::Uuid> = record.connection_ids.clone();
-        let mut names: Vec<(uuid::Uuid, String)> = Vec::new();
         let mut tabs = Vec::new();
         match live {
             Some(dock) => {
                 for d in docking::documents(dock).filter(|d| !d.is_welcome()) {
                     tabs.push(TabSummary::new(TabRef::Live(d.id()), d.icon(), d.title()));
-                    if let Some(s) = d.session() {
-                        let descriptor = s.descriptor();
-                        if !names.iter().any(|(id, _)| *id == descriptor.id) {
-                            names.push((
-                                descriptor.id,
-                                crate::workspace::connection_name(descriptor),
-                            ));
-                        }
-                    }
-                }
-                if let Some(opened) = app.work.opened.get(&record.id) {
-                    connection_ids.extend(opened.iter().copied());
                 }
             }
             None => {
@@ -374,9 +364,6 @@ fn build_view(app: &GoGoSqlApp, today: chrono::NaiveDate) -> sessions_view::Sess
                     if matches!(snapshot, DocumentSnapshot::Welcome) {
                         continue;
                     }
-                    if let Some(c) = snapshot.connection_id() {
-                        connection_ids.push(c);
-                    }
                     tabs.push(TabSummary::new(
                         TabRef::Stored(index),
                         egui_phosphor::regular::FILE_TEXT,
@@ -385,25 +372,9 @@ fn build_view(app: &GoGoSqlApp, today: chrono::NaiveDate) -> sessions_view::Sess
                 }
             }
         }
-        for id in connection_ids {
-            if names.iter().any(|(n, _)| *n == id) {
-                continue;
-            }
-            if record.id == app.state.work_session {
-                if let Some(d) = app.state.saved_connections.iter().find(|d| d.id == id) {
-                    names.push((id, crate::workspace::connection_name(d)));
-                }
-            } else if let Some((_, name)) = app
-                .work
-                .scope
-                .listings
-                .get(&record.id)
-                .and_then(|l| l.iter().find(|(c, _)| *c == id))
-            {
-                names.push((id, crate::workspace::stored_connection_name(name, &id)));
-            }
-        }
-        let connections: Vec<String> = names.into_iter().map(|(_, n)| n).collect();
+        // A session's connections are its saved ones: counted and named on its card and in the
+        // panel from the same list.
+        let saved = scope::saved_names(app, record.id);
         let last_used = if active {
             LastUsed::Today
         } else {
@@ -423,16 +394,19 @@ fn build_view(app: &GoGoSqlApp, today: chrono::NaiveDate) -> sessions_view::Sess
             color: sessions_view::session_color(record.color, record.custom_color, position),
             active,
             last: record.id == app.work.active,
-            counts: sessions_view::counts(connections.len(), tabs.len()),
-            connections_line: if connections.is_empty() {
+            counts: sessions_view::counts(saved.len(), tabs.len()),
+            connections_line: if saved.is_empty() {
                 t("Sessions_NoConnections").to_string()
             } else {
-                connections.join(", ")
+                saved
+                    .iter()
+                    .map(|(_, name)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             },
-            connections,
             tabs,
             last_used: last_used.text(),
-            saved_connections: scope::count(app, record.id),
+            saved,
         });
     }
     let parked = app
@@ -489,7 +463,7 @@ fn open_session(app: &mut GoGoSqlApp, id: uuid::Uuid) {
         app.work.sessions.active = Some(id);
         app.work.loaded = true;
         scope::enter(app, id);
-        ask_reconnect(app, &record);
+        app.work.reconnect_for = Some(id);
         save(app);
     }
     app.work.page = None;
@@ -876,6 +850,34 @@ fn build_dock(app: &mut GoGoSqlApp, record: &WorkSessionRecord) -> Built {
 }
 
 /// Asks whether to reopen the saved session's connections (or follows the remembered answer).
+/// Asks about reconnecting the session in front once its saved connections are read.
+fn offer_reconnect(app: &mut GoGoSqlApp) {
+    let Some(id) = app.work.reconnect_for else {
+        return;
+    };
+    if id != app.work.active {
+        app.work.reconnect_for = None;
+        return;
+    }
+    if !app
+        .saved_connections
+        .is_loaded(&app.state.stores.connections_file())
+    {
+        return;
+    }
+    app.work.reconnect_for = None;
+    if let Some(record) = app
+        .work
+        .sessions
+        .sessions
+        .iter()
+        .find(|s| s.id == id)
+        .cloned()
+    {
+        ask_reconnect(app, &record);
+    }
+}
+
 fn ask_reconnect(app: &mut GoGoSqlApp, record: &WorkSessionRecord) {
     let mut wanted: Vec<uuid::Uuid> = record.connection_ids.clone();
     for value in &record.documents {
@@ -1455,6 +1457,7 @@ pub fn frame(app: &mut GoGoSqlApp, ctx: &egui::Context) {
         }
     }
     scope::poll(app);
+    offer_reconnect(app);
     attach_sessions(app);
     refresh_view(app, ctx);
     unbounded_warning(app);
@@ -1831,6 +1834,11 @@ fn switch_to(app: &mut GoGoSqlApp, id: uuid::Uuid) {
             active_document: app.active_document,
         },
     );
+    // The session goes in front first: its tabs are built, and its reconnect question asked,
+    // against its own saved connections.
+    app.work.active = id;
+    app.work.sessions.active = Some(id);
+    scope::enter(app, id);
     match app.work.parked.remove(&id) {
         Some(parked) => {
             app.dock = parked.dock;
@@ -1854,12 +1862,9 @@ fn switch_to(app: &mut GoGoSqlApp, id: uuid::Uuid) {
             app.work.awaiting = awaiting;
             app.work.attach_mark = None;
             app.active_document = front;
-            ask_reconnect(app, &record);
+            app.work.reconnect_for = Some(id);
         }
     }
-    app.work.active = id;
-    app.work.sessions.active = Some(id);
-    scope::enter(app, id);
     publish(app);
     save(app);
     let name = app
@@ -2093,6 +2098,7 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
             let folder = opts::split_folder(&opts::join_folder(&folder));
             update_connection(app, id, |d| opts::set_connection_folder(d, &folder));
         }
+        W::MoveConnectionToSession { id, to } => scope::move_connection(app, id, to),
         W::RenameConnection { id, name } => {
             if !name.trim().is_empty() {
                 update_connection(app, id, |d| d.display_name = name.trim().to_string());
@@ -2466,10 +2472,12 @@ fn update_connection(
 /// Changes the databases a connection's explorer lists beside its own: saved with the connection
 /// (when it is saved) and applied at once to its open sessions, whose trees read their first
 /// level again.
+/// Changes the databases a connection's explorer tree lists and its "Show all databases": in
+/// the saved connection and in every open session of it, whose tree reads its roots again.
 pub fn change_explorer_databases(
     app: &mut GoGoSqlApp,
     connection: uuid::Uuid,
-    change: impl FnOnce(&mut Vec<String>),
+    change: impl FnOnce(&mut Vec<String>, &mut bool),
 ) {
     let open: Vec<Arc<Session>> = app
         .state
@@ -2483,19 +2491,23 @@ pub fn change_explorer_databases(
         .saved_connections
         .iter()
         .find(|d| d.id == connection)
-        .map(opts::explorer_databases);
-    let Some(mut list) = saved
-        .clone()
-        .or_else(|| open.first().map(|s| s.explorer_databases()))
-    else {
+        .map(|d| (opts::explorer_databases(d), opts::show_all_databases(d)));
+    let Some((mut list, mut all)) = saved.clone().or_else(|| {
+        open.first()
+            .map(|s| (s.explorer_databases(), s.shows_all_databases()))
+    }) else {
         return;
     };
-    change(&mut list);
+    change(&mut list, &mut all);
     if saved.is_some() {
-        update_connection(app, connection, |d| opts::set_explorer_databases(d, &list));
+        update_connection(app, connection, |d| {
+            opts::set_explorer_databases(d, &list);
+            opts::set_show_all_databases(d, all);
+        });
     }
     for session in open {
         session.set_explorer_databases(&list);
+        session.set_show_all_databases(all);
         app.tools.explorer.reload_roots(session.id());
     }
 }

@@ -495,8 +495,14 @@ impl Stores {
     /// each time or read from a command ([`kept_descriptor`]). The interface never calls it on
     /// its own thread (see `app::saved_connections`).
     pub fn connection_saver(&self) -> ConnectionSaver {
+        self.connection_saver_at(self.connections_file())
+    }
+
+    /// The same handle over the connections file `file` (the session a change was made in,
+    /// which may no longer be in front when the change runs).
+    pub fn connection_saver_at(&self, file: std::path::PathBuf) -> ConnectionSaver {
         ConnectionSaver {
-            store: self.current_connections(),
+            store: self.connection_store_at(file),
             registry: self.registry.clone(),
         }
     }

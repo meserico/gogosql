@@ -104,8 +104,7 @@ impl MetadataNode {
         node.attributes
             .insert(DATABASE_ATTRIBUTE.to_string(), name.to_string());
         if is_default {
-            node.attributes
-                .insert(DEFAULT_DATABASE_ATTRIBUTE.to_string(), "true".to_string());
+            node.mark_connection_database();
         }
         node
     }
@@ -117,8 +116,21 @@ impl MetadataNode {
 
     /// Whether this is the node of the database the connection itself opens.
     pub fn is_default_database(&self) -> bool {
-        self.kind == MetadataNodeKind::Database
-            && self.attributes.contains_key(DEFAULT_DATABASE_ATTRIBUTE)
+        self.kind == MetadataNodeKind::Database && self.is_connection_database()
+    }
+
+    /// Whether this node is the database the connection opens: its database node, or its
+    /// schema node where databases are schemas (MySQL). The explorer draws it in bold and opens
+    /// it from the start.
+    pub fn is_connection_database(&self) -> bool {
+        self.attributes.contains_key(DEFAULT_DATABASE_ATTRIBUTE)
+    }
+
+    /// Marks this node as the database the connection opens (see
+    /// [`Self::is_connection_database`]).
+    pub fn mark_connection_database(&mut self) {
+        self.attributes
+            .insert(DEFAULT_DATABASE_ATTRIBUTE.to_string(), "true".to_string());
     }
 
     /// The name to write the object by where any database of the server may be the current one

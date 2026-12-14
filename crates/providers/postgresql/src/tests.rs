@@ -617,3 +617,18 @@ fn only_a_positionless_syntax_error_means_several_commands() {
     assert!(!crate::driver::is_multiple_commands_parts("42601", true));
     assert!(!crate::driver::is_multiple_commands_parts("42P01", false));
 }
+
+#[test]
+fn the_database_level_comes_with_show_all_databases_only() {
+    let provider = PostgreSqlProvider::new();
+    let mut d = descriptor(&provider);
+    d.parameters
+        .insert(DATABASE_PARAMETER.to_string(), "shop".to_string());
+    // Off: the tree stays the schemas of the connection's database.
+    assert_eq!(provider.default_database(&d), None);
+    gogosql_abstractions::connection_options::set_show_all_databases(&mut d, true);
+    assert_eq!(provider.default_database(&d).as_deref(), Some("shop"));
+    let other = provider.database_descriptor(&d, "hr").unwrap();
+    assert_eq!(other.parameter(DATABASE_PARAMETER, ""), "hr");
+    assert!(provider.can_show_all_databases());
+}

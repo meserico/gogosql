@@ -118,6 +118,33 @@ impl ConnectionStore {
         Ok((map, refused))
     }
 
+    /// Moves connection `id` into `target` (another work session's file) as it is: same id, so
+    /// its passwords, kept in the secret store by connection, follow without being touched. It
+    /// is written into `target` before it leaves this file, so a failure never loses it; a
+    /// connection `target` already holds is only removed here. `false` when this file does not
+    /// hold it.
+    pub fn move_to(&self, target: &ConnectionStore, id: uuid::Uuid) -> GgsResult<bool> {
+        let Some(entry) = ({
+            let _gate = self.gate.lock();
+            self.read_file()?.into_iter().find(|e| e.id == id)
+        }) else {
+            return Ok(false);
+        };
+        {
+            let _gate = target.gate.lock();
+            let mut stored = target.read_file()?;
+            if !stored.iter().any(|e| e.id == id) {
+                stored.push(entry);
+                target.write_file(&stored)?;
+            }
+        }
+        let _gate = self.gate.lock();
+        let mut stored = self.read_file()?;
+        stored.retain(|e| e.id != id);
+        self.write_file(&stored)?;
+        Ok(true)
+    }
+
     /// Forgets every connection with its secrets and removes the file (a deleted work
     /// session); returns how many there were.
     pub fn delete_all(&self) -> GgsResult<usize> {
@@ -804,6 +831,23 @@ mod tests {
             source.listing().unwrap(),
             vec![(d.id, "staging".to_string())]
         );
+    }
+
+    #[test]
+    fn a_moved_connection_keeps_its_id_and_password() {
+        let f = fixture();
+        let source = store(&f, f.secrets.clone());
+        let d = descriptor();
+        source.save(&d).unwrap();
+        let target = source.with_file(session_dir(&f.paths, uuid::Uuid::new_v4()).join(FILE_NAME));
+        assert!(source.move_to(&target, d.id).unwrap());
+        assert!(source.listing().unwrap().is_empty());
+        let moved = target.load().unwrap();
+        assert_eq!(moved[0].id, d.id);
+        assert_eq!(moved[0].parameters.get("Password").unwrap(), "hunter2");
+        // Moving it again (or one the file does not hold) changes nothing.
+        assert!(!source.move_to(&target, d.id).unwrap());
+        assert_eq!(target.listing().unwrap().len(), 1);
     }
 
     #[test]

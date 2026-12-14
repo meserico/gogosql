@@ -50,16 +50,17 @@ pub struct SessionSummary {
     /// selects its card.
     pub last: bool,
     pub tabs: Vec<TabSummary>,
-    /// Connection names, masked in privacy mode.
-    pub connections: Vec<String>,
-    /// The connection names on one line ("No connections" when none).
+    /// The saved connections' names on one line, masked in privacy mode ("No connections" when
+    /// none).
     pub connections_line: String,
     /// "2 connections · 3 tabs".
     pub counts: String,
     /// "Today", "Yesterday", "3 days ago"…
     pub last_used: String,
-    /// How many saved connections the session owns (the delete confirmation states it).
-    pub saved_connections: usize,
+    /// The session's saved connections (id and name as shown, masked in privacy mode), in the
+    /// order they are saved: the card counts them, the delete confirmation states how many, and
+    /// the Sessions panel lists them and moves them between sessions.
+    pub saved: Vec<(uuid::Uuid, String)>,
 }
 
 /// The open connections of a session not in front (the status bar's indicator).

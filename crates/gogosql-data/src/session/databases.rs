@@ -73,6 +73,37 @@ impl Session {
         self.databases.read().clone()
     }
 
+    /// Whether the explorer lists every database of the server the login can open under this
+    /// connection ("Show all databases"), instead of its own and the added ones.
+    pub fn shows_all_databases(&self) -> bool {
+        self.show_all_databases.load(Ordering::SeqCst)
+    }
+
+    /// Turns "Show all databases" on or off for this open connection; the tree reads its roots
+    /// again. The added databases are kept for when it is turned off.
+    pub fn set_show_all_databases(&self, on: bool) {
+        if !self.lists_databases() {
+            return;
+        }
+        if self.show_all_databases.swap(on, Ordering::SeqCst) != on {
+            self.metadata_cache.lock().remove(EXPLORER_KEY);
+        }
+    }
+
+    /// The databases the tree lists beside the connection's own: every one the login can open
+    /// when "Show all databases" is on, else the added ones. Blocking (it may read the server).
+    fn tree_databases(&self, cancel: &CancellationToken) -> GgsResult<Vec<String>> {
+        if !self.shows_all_databases() {
+            return Ok(self.explorer_databases());
+        }
+        Ok(self
+            .server_databases(cancel)?
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|name| !self.is_own(name))
+            .collect())
+    }
+
     /// Replaces the databases listed under this connection (the default one and repeats are
     /// left out). The sessions of databases no longer listed are closed unless something still
     /// works on them (an editor positioned there).
@@ -118,7 +149,9 @@ impl Session {
         cancel: &CancellationToken,
     ) -> GgsResult<Vec<MetadataNode>> {
         let Some(own) = self.default_database().map(str::to_string) else {
-            return self.roots_cancellable(cancel);
+            return Ok(self
+                .provider
+                .explorer_roots(self.roots_cancellable(cancel)?, &self.descriptor));
         };
         if let Some(cached) = self.metadata_cache.lock().get(EXPLORER_KEY) {
             return Ok(cached.clone());
@@ -129,7 +162,7 @@ impl Session {
             dialect.quote_identifier(&own),
             true,
         )];
-        for name in self.explorer_databases() {
+        for name in self.tree_databases(cancel)? {
             roots.push(MetadataNode::database(
                 &name,
                 dialect.quote_identifier(&name),
@@ -290,7 +323,7 @@ impl Session {
         if !self.lists_databases() {
             return Ok(());
         }
-        for name in self.explorer_databases() {
+        for name in self.tree_databases(cancel)? {
             if out.len() >= limit {
                 break;
             }
@@ -349,28 +382,17 @@ impl Session {
         Some(session)
     }
 
-    /// The databases of the server the login can open that are not listed yet (neither the
-    /// connection's own nor one already added), for "Add database…". `None` where the engine
-    /// does not list databases. Blocking: run it from a background task.
-    pub fn addable_databases(&self, cancel: &CancellationToken) -> GgsResult<Option<Vec<String>>> {
+    /// Every database of the server the login can open, sorted by name, the connection's own
+    /// included, for the "Databases in the tree" dialog and "Show all databases". `None` where
+    /// the engine does not list databases. Blocking: run it from a background task.
+    pub fn server_databases(&self, cancel: &CancellationToken) -> GgsResult<Option<Vec<String>>> {
         if !self.lists_databases() {
             return Ok(None);
         }
         let catalog = self.provider.catalog();
         let dialect = self.dialect();
-        let Some(all) = self.with_reader_cancellable(cancel, |conn| {
+        self.with_reader_cancellable(cancel, |conn| {
             catalog.accessible_databases(conn, dialect.as_ref())
-        })?
-        else {
-            return Ok(None);
-        };
-        let listed = self.explorer_databases();
-        Ok(Some(
-            all.into_iter()
-                .filter(|name| {
-                    !self.is_own(name) && !listed.iter().any(|l| l.eq_ignore_ascii_case(name))
-                })
-                .collect(),
-        ))
+        })
     }
 }

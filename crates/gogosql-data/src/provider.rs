@@ -52,6 +52,25 @@ pub trait DatabaseProvider: Send + Sync {
         None
     }
 
+    /// Whether the connection editor offers "Show all databases": the engine can list every
+    /// database of the server under one connection (see
+    /// [`gogosql_abstractions::connection_options::show_all_databases`]). `false` by default.
+    fn can_show_all_databases(&self) -> bool {
+        false
+    }
+
+    /// **Template Method** (GoF) hook: the catalogue's roots as the object explorer shows them
+    /// for `descriptor`, on engines without the database level of [`Self::default_database`].
+    /// The other callers of the roots (schema pickers, compare, transfer) keep them all. The
+    /// default shows them as they are.
+    fn explorer_roots(
+        &self,
+        roots: Vec<MetadataNode>,
+        _descriptor: &ConnectionDescriptor,
+    ) -> Vec<MetadataNode> {
+        roots
+    }
+
     /// `descriptor` changed to open database `name` of the same server, for the session the
     /// explorer reads and works on that database through, so the user's own session never
     /// switches database. `None` where the engine does not list databases (the default).

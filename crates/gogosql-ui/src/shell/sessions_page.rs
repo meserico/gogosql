@@ -18,6 +18,8 @@ use egui::{Align, CornerRadius, Layout, RichText, Sense, Stroke, Ui, UiBuilder, 
 use egui_phosphor::regular as ph;
 
 const CARD: Vec2 = Vec2::new(280.0, 150.0);
+/// The space between a card's border and what it holds.
+const CARD_PADDING: f32 = 14.0;
 
 #[derive(Default)]
 pub struct SessionsPage {
@@ -257,7 +259,7 @@ impl SessionsPage {
             ui.label(
                 RichText::new(tf(
                     "WorkSession_DeleteConfirm",
-                    &[&s.tabs.len(), &s.saved_connections],
+                    &[&s.tabs.len(), &s.saved.len()],
                 ))
                 .color(p.danger),
             );
@@ -343,16 +345,10 @@ impl SessionsPage {
 
     /// The "New session" card: a button, or once opened the name and colour of the new one.
     fn new_card(&mut self, ui: &mut Ui, state: &mut AppState, view: &SessionsView, p: &Palette) {
-        // The open card is taller: it holds the "Copy connections from" choice too.
-        let size = if self.creating.is_some() {
-            CARD + Vec2::new(0.0, 34.0)
-        } else {
-            CARD
-        };
-        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let radius = CornerRadius::same(theme::RADIUS_MD);
         let focus = std::mem::take(&mut self.focus_field);
         let Some((name, color, copy_from)) = self.creating.as_mut() else {
+            let (rect, _) = ui.allocate_exact_size(CARD, Sense::hover());
             let r = ui.interact(rect, ui.scope_id().with("new_session_card"), Sense::click());
             let label = t("Sessions_New");
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
@@ -399,17 +395,17 @@ impl SessionsPage {
             }
             return;
         };
-        let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, radius, p.surface_raised);
-        painter.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0, p.accent),
-            egui::StrokeKind::Inside,
-        );
-        let mut inner = ui.new_child(
+        // The open card is as tall as what it holds (never shorter than a closed card): its
+        // content is laid out first, then the card is drawn behind it.
+        let outer = ui;
+        let top = outer.cursor().min;
+        let background = outer.painter().add(egui::Shape::Noop);
+        let mut inner = outer.new_child(
             UiBuilder::new()
-                .max_rect(rect.shrink(14.0))
+                .max_rect(egui::Rect::from_min_size(
+                    top + Vec2::splat(CARD_PADDING),
+                    Vec2::new(CARD.x - 2.0 * CARD_PADDING, f32::INFINITY),
+                ))
                 .layout(Layout::top_down(Align::Min)),
         );
         let ui = &mut inner;
@@ -503,18 +499,19 @@ impl SessionsPage {
                 .map(|s| s.name.clone())
                 .unwrap_or_default(),
         };
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(t("WorkSession_CopyFrom")).size(12.5));
-            widgets::combo(
-                ui,
-                "new_session_copy_from",
-                t("WorkSession_CopyFrom"),
-                copy_from,
-                &choices,
-                ui.available_width(),
-                session_name,
-            );
-        });
+        // The label above its box: side by side they are wider than the card.
+        ui.label(RichText::new(t("WorkSession_CopyFrom")).size(12.5));
+        let width = ui.available_width();
+        widgets::combo(
+            ui,
+            "new_session_copy_from",
+            t("WorkSession_CopyFrom"),
+            copy_from,
+            &choices,
+            width,
+            session_name,
+        );
+        ui.add_space(4.0);
         let mut create = enter;
         let mut cancel = false;
         ui.horizontal(|ui| {
@@ -525,6 +522,21 @@ impl SessionsPage {
                 cancel = true;
             }
         });
+        let height = (ui.min_rect().height() + 2.0 * CARD_PADDING).max(CARD.y);
+        let rect = egui::Rect::from_min_size(top, Vec2::new(CARD.x, height));
+        outer.allocate_rect(rect, Sense::hover());
+        outer.painter().set(
+            background,
+            egui::Shape::Vec(vec![
+                egui::Shape::rect_filled(rect, radius, p.surface_raised),
+                egui::Shape::rect_stroke(
+                    rect,
+                    radius,
+                    Stroke::new(1.0, p.accent),
+                    egui::StrokeKind::Inside,
+                ),
+            ]),
+        );
         if create {
             state.send(wb(W::NewWorkSession {
                 name: std::mem::take(name),

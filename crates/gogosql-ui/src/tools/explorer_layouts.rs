@@ -379,7 +379,7 @@ fn connection_row(
                 env,
             );
         }
-        let mut x = rect.left() + 8.0 + depth as f32 * 16.0;
+        let mut x = crate::theme::tree_x(rect.left(), depth);
         let y = rect.center().y;
         painter.text(
             egui::pos2(x + 6.0, y),
@@ -393,15 +393,7 @@ fn connection_row(
             p.ink_muted,
         );
         x += 16.0;
-        painter.circle_filled(
-            egui::pos2(x + 6.0, y),
-            4.5,
-            if open {
-                p.success
-            } else {
-                env.gamma_multiply(0.6)
-            },
-        );
+        widgets::connection_dot(painter, egui::pos2(x + 6.0, y), 4.5, open);
         x += 16.0;
         let color = p.ink;
         let (note, note_color) = if tool.pending_select == Some(id) && !open {
@@ -507,11 +499,10 @@ fn connection_lines(
                 if connection_row(tool, ui, state, &entry, depth, accordion)
                     && let Some(s) = entry.session
                 {
+                    // The objects are always one level right of their connection.
+                    tool.tree_ui(ui, state, s, depth + 1);
                     if accordion {
-                        tool.tree_ui(ui, state, s, depth);
                         ui.add_space(4.0);
-                    } else {
-                        tool.tree_ui(ui, state, s, depth + 1);
                     }
                 }
                 if accordion {
@@ -703,13 +694,8 @@ impl LayoutStrategy for Selector {
                             .session
                             .as_ref()
                             .is_some_and(|s| Some(s.id()) == state.explorer_session);
-                        let dot = if entry.session.is_some() {
-                            p.success
-                        } else {
-                            p.environment(entry.descriptor.environment)
-                        };
                         let text = RichText::new(format!(
-                            "{indent}●  {}",
+                            "{indent}    {}",
                             crate::workspace::connection_name(entry.descriptor)
                         ))
                         .color(if entry.session.is_some() {
@@ -719,8 +705,12 @@ impl LayoutStrategy for Selector {
                         });
                         let r = ui.selectable_label(selected, text);
                         let dot_x = r.rect.left() + 8.0 + depth as f32 * 4.0 * 3.5;
-                        ui.painter()
-                            .circle_filled(egui::pos2(dot_x, r.rect.center().y), 4.0, dot);
+                        widgets::connection_dot(
+                            ui.painter(),
+                            egui::pos2(dot_x, r.rect.center().y),
+                            4.0,
+                            entry.session.is_some(),
+                        );
                         if r.clicked() {
                             match &entry.session {
                                 Some(s) => state.explorer_session = Some(s.id()),

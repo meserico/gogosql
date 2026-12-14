@@ -263,13 +263,26 @@ fn metadata_explorer_databases() {
         .collect();
     assert_eq!(names, ["it", "it_other", "gogosql_no_such_db"]);
     assert!(roots[0].is_default_database());
-    // "Add database…" offers the others the login can open, not the listed ones.
-    let addable = s
-        .addable_databases(&gogosql_abstractions::CancellationToken::none())
+    // The databases dialog offers every one the login can open; the missing one is not there.
+    let all = s
+        .server_databases(&gogosql_abstractions::CancellationToken::none())
         .unwrap()
         .unwrap();
-    assert!(addable.iter().any(|d| d == "master"), "{addable:?}");
-    assert!(!addable.iter().any(|d| d == "it" || d == "it_other"));
+    assert!(all.iter().any(|d| d == "master"), "{all:?}");
+    assert!(all.iter().any(|d| d == "it_other"), "{all:?}");
+    assert!(!all.iter().any(|d| d == "gogosql_no_such_db"));
+    // "Show all databases" lists them all after the connection's own.
+    s.set_show_all_databases(true);
+    let shown: Vec<String> = s
+        .explorer_roots()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.kind == MetadataNodeKind::Database)
+        .map(|n| n.name)
+        .collect();
+    assert_eq!(shown[0], "it");
+    assert!(shown.iter().any(|d| d == "master"), "{shown:?}");
+    s.set_show_all_databases(false);
     // Walk the added database down to its table.
     let schemas = s.children(&roots[1]).unwrap();
     let dbo = schemas.iter().find(|n| n.name == "dbo").expect("dbo");

@@ -792,6 +792,18 @@ pub fn radio_value<T: PartialEq + Copy>(
     false
 }
 
+/// The status dot of a connection: filled green while it is open, an empty grey ring while it
+/// is not. The environment never colours it (it has its band and its badge), so a development
+/// connection, green itself, never looks open when it is not.
+pub fn connection_dot(painter: &egui::Painter, center: egui::Pos2, radius: f32, open: bool) {
+    let p = crate::theme::Palette::of(painter.ctx());
+    if open {
+        painter.circle_filled(center, radius, p.success);
+    } else {
+        painter.circle_stroke(center, radius - 0.75, egui::Stroke::new(1.5, p.ink_faint));
+    }
+}
+
 /// Announces a row of a tree (explorer, sessions panel…) as a tree item with its label, so screen
 /// readers and the UI tests tell tree rows from buttons. Built lazily, like [`name_combo`].
 pub fn tree_item(response: &egui::Response, label: &str) {

@@ -71,6 +71,12 @@ pub enum WorkbenchCommand {
         id: uuid::Uuid,
         folder: Vec<String>,
     },
+    /// Moves a saved connection into another work session (`to`), with its password; it is
+    /// closed first when open.
+    MoveConnectionToSession {
+        id: uuid::Uuid,
+        to: uuid::Uuid,
+    },
     RenameConnection {
         id: uuid::Uuid,
         name: String,
@@ -191,6 +197,7 @@ impl WorkbenchCommand {
             Self::ImportConnections => "ImportConnections",
             Self::CopyConnectionUrl(_) => "CopyConnectionUrl",
             Self::MoveConnection { .. } => "MoveConnection",
+            Self::MoveConnectionToSession { .. } => "MoveConnectionToSession",
             Self::RenameConnection { .. } => "RenameConnection",
             Self::CreateFolder(_) => "CreateFolder",
             Self::MoveFolder { .. } => "MoveFolder",

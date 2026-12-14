@@ -77,7 +77,21 @@ fn folder(parent: &MetadataNode, suffix: &str, key: &str) -> MetadataNode {
     node
 }
 
+/// The databases the login can connect to: not templates, open to connections, with CONNECT.
+pub const ACCESSIBLE_DATABASES_QUERY: &str = "SELECT datname FROM pg_catalog.pg_database \
+     WHERE datallowconn AND NOT datistemplate \
+     AND has_database_privilege(datname, 'CONNECT') ORDER BY datname";
+
 impl CatalogReader for PostgreSqlCatalog {
+    fn accessible_databases(
+        &self,
+        conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+    ) -> GgsResult<Option<Vec<String>>> {
+        conn.query_strings(ACCESSIBLE_DATABASES_QUERY, &[])
+            .map(Some)
+    }
+
     /// The collations usable in this database's encoding (-1: any encoding).
     fn collations(
         &self,

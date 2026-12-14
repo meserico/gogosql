@@ -294,29 +294,39 @@ fn add_database_is_offered_only_where_the_engine_lists_databases() {
             session,
         );
         h.run_steps(3);
-        assert_eq!(h.query_by_label_contains("Add database").is_some(), offered);
+        assert_eq!(
+            h.query_by_label_contains("Databases in the tree").is_some(),
+            offered
+        );
     }
 }
 
 struct Dialog {
     app: Option<AppState>,
-    dialog: gogosql_ui::overlays::add_databases::AddDatabases,
+    dialog: gogosql_ui::overlays::tree_databases::TreeDatabases,
     dir: PathBuf,
     sent: Vec<AppCommand>,
 }
 
-#[test]
-fn the_dialog_offers_what_is_not_listed_and_sends_the_ticked_databases() {
-    let dir = tempfile::tempdir().unwrap();
-    let session = Arc::new(Session::new(
-        listing(dir.path()),
-        descriptor(ENGINE, &["sales"]),
-    ));
+/// Waits until the dialog has read the server's databases.
+fn wait_for_list(h: &mut Harness<'static, Dialog>) {
+    for _ in 0..300 {
+        h.step();
+        if h.query_by_label("hr").is_some() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the databases were not read");
+}
+
+fn dialog_harness(dir: &std::path::Path) -> Harness<'static, Dialog> {
+    let session = Arc::new(Session::new(listing(dir), descriptor(ENGINE, &["sales"])));
     session.open(&CancellationToken::none()).unwrap();
     let screen = Dialog {
         app: None,
-        dialog: gogosql_ui::overlays::add_databases::AddDatabases::new(session),
-        dir: dir.path().to_path_buf(),
+        dialog: gogosql_ui::overlays::tree_databases::TreeDatabases::new(session),
+        dir: dir.to_path_buf(),
         sent: Vec::new(),
     };
     let mut h = Harness::builder().with_size([500.0, 600.0]).build_ui_state(
@@ -335,17 +345,34 @@ fn the_dialog_offers_what_is_not_listed_and_sends_the_ticked_databases() {
         },
         screen,
     );
-    for _ in 0..300 {
-        h.step();
-        if h.query_by_label("hr").is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    // The own database and the one already listed are not offered.
+    wait_for_list(&mut h);
+    h
+}
+
+/// The databases and "Show all databases" the dialog sent with OK.
+fn sent(h: &Harness<'static, Dialog>) -> Option<(Vec<String>, bool)> {
+    h.state().sent.iter().find_map(|c| match c {
+        AppCommand::SetExplorerDatabases {
+            connection: _,
+            databases,
+            show_all,
+        } => Some((databases.clone(), *show_all)),
+        _ => None,
+    })
+}
+
+#[test]
+fn the_dialog_lists_every_database_and_hides_an_unticked_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = dialog_harness(dir.path());
+    // Every database is offered: the connection's own (always listed), the listed one and the
+    // others.
+    assert!(
+        h.query_by_label("main (the connection's database)")
+            .is_some()
+    );
+    assert!(h.query_by_label("sales").is_some());
     assert!(h.query_by_label("hr").is_some());
-    assert!(h.query_by_label("main").is_none());
-    assert!(h.query_by_label("sales").is_none());
     // The search narrows the list.
     h.get_by_label("Search databases").type_text("zz");
     h.run_steps(2);
@@ -354,34 +381,21 @@ fn the_dialog_offers_what_is_not_listed_and_sends_the_ticked_databases() {
         h.query_by_label("No database matches the search.")
             .is_some()
     );
-    h.state_mut().dialog = {
-        // A fresh dialog, with an empty search.
-        let session = Arc::new(Session::new(
-            listing(dir.path()),
-            descriptor(ENGINE, &["sales"]),
-        ));
-        session.open(&CancellationToken::none()).unwrap();
-        gogosql_ui::overlays::add_databases::AddDatabases::new(session)
-    };
-    for _ in 0..300 {
-        h.step();
-        if h.query_by_label("hr").is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    // A fresh dialog: untick the listed one, tick another.
+    let mut h = dialog_harness(dir.path());
+    h.get_by_label("sales").click();
     h.get_by_label("hr").click();
     h.run_steps(2);
-    h.get_by_label("Add 1 database").click();
+    h.get_by_label("OK").click();
     h.run_steps(2);
-    let added = h.state().sent.iter().find_map(|c| match c {
-        AppCommand::AddExplorerDatabases {
-            connection: _,
-            databases,
-        } => Some(databases.clone()),
-        _ => None,
-    });
-    assert_eq!(added, Some(vec!["hr".to_string()]));
+    assert_eq!(sent(&h), Some((vec!["hr".to_string()], false)));
+    // "Show all databases" keeps the ticks for later and lists everything.
+    let mut h = dialog_harness(dir.path());
+    h.get_by_label("Show all databases").click();
+    h.run_steps(2);
+    h.get_by_label("OK").click();
+    h.run_steps(2);
+    assert_eq!(sent(&h), Some((vec!["sales".to_string()], true)));
 }
 
 #[test]

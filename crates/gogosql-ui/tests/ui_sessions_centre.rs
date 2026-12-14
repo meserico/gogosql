@@ -12,6 +12,7 @@ mod common;
 
 const ALPHA: uuid::Uuid = uuid::Uuid::from_u128(1);
 const BETA: uuid::Uuid = uuid::Uuid::from_u128(2);
+const SHOP: uuid::Uuid = uuid::Uuid::from_u128(7);
 
 /// Two saved sessions: "Alpha" (the last one used, with a query tab) and "Beta" (empty).
 fn seed(dir: &Path) {
@@ -196,11 +197,10 @@ fn the_sessions_panel_lists_every_session() {
         active,
         last: active,
         tabs,
-        connections: vec!["Shop".into()],
         connections_line: "Shop".into(),
         counts: String::new(),
         last_used: String::new(),
-        saved_connections: 1,
+        saved: vec![(SHOP, "Shop".into())],
     };
     let view = SessionsView {
         sessions: vec![
@@ -219,6 +219,7 @@ fn the_sessions_panel_lists_every_session() {
         state: Option<gogosql_ui::state::AppState>,
         tools: gogosql_ui::tools::Tools,
         dir: tempfile::TempDir,
+        sent: Vec<gogosql_ui::commands::AppCommand>,
     }
     let mut h = Harness::builder().with_size([400.0, 500.0]).build_ui_state(
         move |ui, s: &mut Screen| {
@@ -234,22 +235,39 @@ fn the_sessions_panel_lists_every_session() {
             });
             s.tools
                 .ui(gogosql_ui::docking::ToolKind::Sessions, ui, state);
-            let _ = state.take_commands();
+            let sent = state.take_commands();
+            s.sent.extend(sent);
         },
         Screen {
             state: None,
             tools: Default::default(),
             dir: tempfile::tempdir().unwrap(),
+            sent: Vec::new(),
         },
     );
     h.run_steps(4);
     // Rows of a tree, announced as such.
     h.get_by_role_and_label(Role::TreeItem, "Alpha");
     h.get_by_role_and_label(Role::TreeItem, "Beta");
-    // The session in front is unfolded: its connection and tab show.
-    h.get_by_label("Shop");
+    // The session in front is unfolded: its saved connection and tab show.
+    h.get_by_role_and_label(Role::TreeItem, "Shop");
     h.get_by_role_and_label(Role::TreeItem, "orders.sql");
     h.check_accessibility();
+    // "Move to session" on the connection offers the other session.
+    h.get_by_role_and_label(Role::TreeItem, "Shop")
+        .click_secondary();
+    h.run_steps(3);
+    h.get_by_label(gogosql_ui::i18n::t("Connection_MoveToSession"))
+        .hover();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Beta").click();
+    h.run_steps(3);
+    assert!(h.state().sent.iter().any(|c| matches!(
+        c,
+        gogosql_ui::commands::AppCommand::Workbench(
+            gogosql_ui::workspace::WorkbenchCommand::MoveConnectionToSession { id, to }
+        ) if *id == SHOP && *to == BETA
+    )));
 }
 
 #[test]

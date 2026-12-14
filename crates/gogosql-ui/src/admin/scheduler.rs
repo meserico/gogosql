@@ -524,7 +524,7 @@ fn refresh_index(state: &AppState, s: &mut Scheduler) {
         if let Ok(index) = done {
             s.index = Some((for_key, Arc::new(index)));
             s.version += 1;
-            if migrate_owners(s) {
+            if sync_owners(s) {
                 save(state, s);
             }
         }
@@ -564,16 +564,18 @@ fn owner_index(stores: &[(uuid::Uuid, Arc<gogosql_persistence::ConnectionStore>)
     index
 }
 
-/// Gives every task without a session the one that owns its connection; `true` when one
-/// changed.
-fn migrate_owners(s: &mut Scheduler) -> bool {
+/// Gives every task the session that owns its connection now: a task saved before sessions
+/// owned connections gets one, and a task whose connection was moved to another session
+/// follows it. `true` when one changed.
+fn sync_owners(s: &mut Scheduler) -> bool {
     let Some((_, index)) = &s.index else {
         return false;
     };
     let mut changed = false;
-    for task in s.tasks.iter_mut().filter(|t| t.session.is_none()) {
+    for task in s.tasks.iter_mut() {
         if let Some((session, _)) =
             connection_of(&task.action, &s.saved).and_then(|id| index.get(&id))
+            && task.session != Some(*session)
         {
             task.session = Some(*session);
             changed = true;
@@ -599,12 +601,15 @@ fn resolve(state: &AppState, s: &Scheduler, task: &ScheduledTask) -> GgsResult<S
     if let Some(d) = state.saved_connections.iter().find(|d| d.id == id) {
         return Ok(Source::Ready(d.clone()));
     }
-    let owner = match (task.session, &s.index) {
-        (Some(owner), _) => owner,
-        (None, Some((_, index))) => index
+    // The index knows where the connection is now (it may have moved since the task was
+    // saved); the task's own record is the fallback while the index is being read.
+    let owner = match (&s.index, task.session) {
+        (Some((_, index)), recorded) => index
             .get(&id)
             .map(|(o, _)| *o)
+            .or(recorded)
             .ok_or_else(connection_gone)?,
+        (None, Some(owner)) => owner,
         (None, None) => return Ok(Source::Wait),
     };
     if owner == state.work_session {
@@ -1591,6 +1596,30 @@ mod tests {
             Recurrence::Once,
             Utc::now(),
         )
+    }
+
+    #[test]
+    fn a_task_follows_its_connection_to_another_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let owned = descriptor(ConnectionEnvironment::Development);
+        let (mut app, b) = two_sessions(dir.path(), &owned);
+        let mut s = Scheduler {
+            loaded: true,
+            tasks: vec![script_task(owned.id, "SELECT 1")],
+            ..Default::default()
+        };
+        settle_index(&app, &mut s);
+        assert_eq!(s.tasks[0].session, Some(b));
+        // The connection moves into A, the session in front.
+        let (a, file_a) = app.session_files[0].clone();
+        let file_b = app.session_files[1].1.clone();
+        app.stores
+            .connection_store_at(file_b)
+            .move_to(&app.stores.connection_store_at(file_a), owned.id)
+            .unwrap();
+        app.session_files_rev += 1;
+        settle_index(&app, &mut s);
+        assert_eq!(s.tasks[0].session, Some(a));
     }
 
     #[test]

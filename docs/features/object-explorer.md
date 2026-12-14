@@ -7,7 +7,8 @@ the server shows its SQL first and asks before it runs.
 
 Commands that belong to one engine only are not in the main menus: the context menu of a
 connection or database offers them only when its engine supports them, and acts on that
-connection — LISTEN / NOTIFY on PostgreSQL, Query Store and Add database… on SQL Server.
+connection — LISTEN / NOTIFY on PostgreSQL, Query Store and Databases in the tree… on SQL
+Server.
 
 ![Object explorer with the Properties panel](../screenshots/08-explorer-properties.png)
 
@@ -23,13 +24,18 @@ The tree loads each level on demand and keeps what it read until you refresh it.
   - Drag a node onto a SQL editor to drop its name there.
   - Drag a file from the desktop onto a table or schema to open the import wizard for it.
   - Context menu > Copy name copies the qualified name.
-  - Rows are 22 px, indented 12 px per level, with no stripes or borders: hover and selection
+  - Rows are 22 px, indented 16 px per level, with no stripes or borders: hover and selection
     tint the row, and the selected row shows a 2 px cyan bar on its left while the tree has the
     keyboard. Icons are coloured by kind: databases blue, tables cyan, views violet, functions,
     procedures and triggers magenta, keys and indexes amber, folders, schemas and columns muted.
     Row counts and column types sit on the right in small monospace.
   - The connection picker and the New connection… and Query on several servers… buttons sit above
     the tree.
+  - Every tree indents by the same step, whatever the row: a connection's objects are one level
+    right of the connection, also when it sits in a folder.
+  - The dot before a connection is filled green while it is open and an empty grey ring while
+    it is not; the environment is shown by the band on the row's left and its badge, never by
+    the dot.
 - **Notes:** on SQL Server the Users and Roles folders beside the schemas list the database's
   users and roles with their type, and a table's foreign keys name the referenced table with
   its schema. Only the rows in view are drawn, so a schema of thousands of tables scrolls as
@@ -38,22 +44,33 @@ The tree loads each level on demand and keeps what it read until you refresh it.
 
 ## Databases of a SQL Server connection
 A SQL Server connection opens one database (the **Database** field of the connection, `master`
-when empty). The tree shows it as the first database node, open from the start, with its
-schemas, Users and Roles below; further databases of the same server can be listed after it.
+when empty). The tree shows it as the first database node, in bold and open from the start,
+with its schemas, Users and Roles below; further databases of the same server can be listed
+after it.
 
 - **Where:** context menu on the connection (Connections panel, the layouts that list
-  connections) or on its first database node > **Add database…**; context menu on an added
-  database > **Remove from tree**. Also in the command palette for a SQL Server connection.
+  connections) or on its first database node > **Databases in the tree…**; context menu on a
+  listed database > **Remove from tree**. Also in the command palette for a SQL Server
+  connection. **Show all databases** is also a check box in the connection editor's General
+  tab.
 - **How:**
-  - **Add database…** opens "Add databases to the tree": the databases of the server that are
-    online and that the login can open (`sys.databases`, `HAS_DBACCESS`), minus the
-    connection's own and those already listed, read in the background. **Search databases**
-    narrows the list; tick any number and press **Add n databases**.
+  - **Databases in the tree…** opens "Databases in the tree": every database of the server that
+    is online and that the login can open (`sys.databases`, `HAS_DBACCESS`), read in the
+    background. The connection's own database is first, ticked and greyed ("main (the
+    connection's database)"): it is always listed. The databases listed now are ticked: tick
+    one to list it, untick one to hide it again. **Search databases** narrows the list; **OK**
+    saves the choice, **Cancel** leaves it as it was.
+  - **Show all databases** (at the top of the dialog, and in the connection editor; off for a
+    new connection) lists every database the login can open under the connection, the
+    connection's own first and in bold, the others by name, including those created later
+    (refresh the tree to see them). While it is on, the ticks in the dialog are greyed and kept
+    for when it is turned off again.
   - **Remove from tree** only hides the database: nothing changes on the server. The
-    connection's own database cannot be removed.
-  - The list is saved with the connection, so it comes back after a restart; it is kept when
-    the connection is edited, duplicated, exported and imported.
-  - Everything started from a node of an added database works on that database: New query
+    connection's own database cannot be removed, and no database while **Show all databases**
+    is on.
+  - The list and **Show all databases** are saved with the connection, so they come back after
+    a restart; they are kept when the connection is edited, duplicated, exported and imported.
+  - Everything started from a node of a listed database works on that database: New query
     opens an editor positioned on it, and data, Script as, the table designer, view, routine
     and trigger editors, Properties, ER diagram, Generate scripts, export and import, row
     counts and the cart all use it. Copy name and dropping the node on an editor write the
@@ -61,14 +78,14 @@ schemas, Users and Roles below; further databases of the same server can be list
   - The SQL editor's connection list shows the databases opened this way under their
     connection, as "Connection (database)"; a restored work session, a reopened closed tab
     and a query opened from the history go back to their database.
-  - **Drop database…** on an added database runs through the connection. The explorer's own
+  - **Drop database…** on a listed database runs through the connection. The explorer's own
     connection to that database closes first (unless a command or a transaction is running on
     it, which the drop then reports as "in use") and stays closed until the drop has run or the
     dialog is closed, so nothing in the tree opens it again meanwhile. On the connection's own
     database the entry is disabled ("The connection uses this database: drop it from a
     connection to another database.").
-  - Find on the server searches the added databases too, and names the database of each hit.
-- **Notes:** an added database is read through a connection of its own to that database, opened
+  - Find on the server searches the listed databases too, and names the database of each hit.
+- **Notes:** a listed database is read through a connection of its own to that database, opened
   the first time it is used and closed with the connection, so the database of your editors'
   session never changes behind them. A database that no longer exists or can no longer be
   opened shows the server's own message, with its code, and Retry (which tries to

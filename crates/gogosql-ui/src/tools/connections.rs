@@ -260,7 +260,7 @@ impl ConnectionsTool {
                                     Item::Row { row, depth } => {
                                         let (i, session) = &view.rows[row];
                                         ui.horizontal(|ui| {
-                                            ui.add_space(depth as f32 * 16.0);
+                                            ui.add_space(depth as f32 * crate::theme::TREE_INDENT);
                                             ui.vertical(|ui| {
                                                 self.row(
                                                     ui,
@@ -310,17 +310,8 @@ impl ConnectionsTool {
         let name = crate::workspace::connection_name(descriptor);
         let response = widgets::list_row_sensing(ui, selected, 44.0, sense, &name, |ui| {
             let env = p.environment(descriptor.environment);
-            // A status dot: green when open, the environment colour otherwise.
             let (dot, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), egui::Sense::hover());
-            ui.painter().circle_filled(
-                dot.center(),
-                5.0,
-                if open {
-                    p.success
-                } else {
-                    env.gamma_multiply(0.5)
-                },
-            );
+            widgets::connection_dot(ui.painter(), dot.center(), 5.0, open);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.horizontal(|ui| {
@@ -472,6 +463,8 @@ pub fn connection_menu(
         ui.menu_button(t("Connection_MoveToFolder"), |ui| {
             crate::tools::folders::move_to_folder_menu(ui, state, descriptor);
         });
+        let from = state.work_session;
+        crate::tools::sessions::move_to_session_menu(ui, state, descriptor.id, from);
         ui.separator();
         if ui
             .button(format!("{}  {}", icons::EDIT, t("Connection_Edit")))

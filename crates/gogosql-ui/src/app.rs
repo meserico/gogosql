@@ -100,8 +100,12 @@ impl GoGoSqlApp {
         theme::install(&ctx);
         let placement = stores.load_window_placement();
         let mut state = AppState::new(ctx, paths, stores);
+        let mut saved_connections = saved_connections::SavedConnections::default();
         match state.stores.load_connections() {
-            Ok(saved) => state.set_saved_connections(saved),
+            Ok(saved) => {
+                state.set_saved_connections(saved);
+                saved_connections.mark_loaded(state.stores.connections_file());
+            }
             Err(error) => {
                 state.report(&error, "Connection_SavedLoadFailed");
             }
@@ -139,7 +143,7 @@ impl GoGoSqlApp {
             placement,
             work: work::WorkState::default(),
             closing: closing::Closing::default(),
-            saved_connections: saved_connections::SavedConnections::default(),
+            saved_connections,
             connections_panel: (None, None),
             peek: None,
             #[cfg(feature = "demo")]
@@ -441,17 +445,9 @@ impl GoGoSqlApp {
         if !self.state.connects_in_flight.insert(descriptor.id) {
             return;
         }
-        self.state.claim_connection(descriptor.id);
         let id = descriptor.id;
-        let manager = self.state.connections.clone();
-        let task = BackgroundTaskDescriptor::new("Connection_Opening")
-            .category(BackgroundTaskCategory::Connection)
-            .args(&[&crate::workspace::connection_name(&descriptor)]);
-        self.connecting.push((
-            id,
-            self.state
-                .spawn(task, move |_, cancel| manager.connect(&descriptor, cancel)),
-        ));
+        let pending = self.state.open_connection(descriptor);
+        self.connecting.push((id, pending));
     }
 
     fn connected(&mut self, session: Arc<Session>, open_editor: bool) {
@@ -814,10 +810,14 @@ impl GoGoSqlApp {
             AppCommand::InvalidateExplorer { session_id } => {
                 self.tools.explorer.invalidate(&self.state, session_id)
             }
-            AppCommand::AddExplorerDatabases {
+            AppCommand::SetExplorerDatabases {
                 connection,
                 databases,
-            } => work::change_explorer_databases(self, connection, |list| list.extend(databases)),
+                show_all,
+            } => work::change_explorer_databases(self, connection, |list, all| {
+                *list = databases;
+                *all = show_all;
+            }),
             AppCommand::DropListedDatabase { session, node } => {
                 if let Some(connection) = self.state.connections.connection_of(session.id()) {
                     // The explorer's own connection to the database would keep it in use: it
@@ -841,7 +841,7 @@ impl GoGoSqlApp {
             AppCommand::RemoveExplorerDatabase {
                 connection,
                 database,
-            } => work::change_explorer_databases(self, connection, |list| {
+            } => work::change_explorer_databases(self, connection, |list, _| {
                 list.retain(|d| !d.eq_ignore_ascii_case(&database))
             }),
             AppCommand::ShowProperties { session, node } => {

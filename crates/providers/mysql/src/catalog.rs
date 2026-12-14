@@ -217,6 +217,30 @@ pub struct MySqlCatalog {
     hooks: MySqlHooks,
 }
 
+/// The root schemas the object explorer lists for a connection: only its own database when it
+/// names one and "Show all databases" is off, else all of them; its own marked either way, so
+/// the tree draws it in bold and opens it.
+pub(crate) fn own_database_roots(
+    mut roots: Vec<MetadataNode>,
+    descriptor: &ConnectionDescriptor,
+) -> Vec<MetadataNode> {
+    let own = descriptor.parameter(crate::DATABASE_PARAMETER, "");
+    let own = own.trim();
+    if own.is_empty() {
+        return roots;
+    }
+    if !gogosql_abstractions::connection_options::show_all_databases(descriptor) {
+        roots.retain(|n| n.name.eq_ignore_ascii_case(own));
+    }
+    for node in roots
+        .iter_mut()
+        .filter(|n| n.name.eq_ignore_ascii_case(own))
+    {
+        node.mark_connection_database();
+    }
+    roots
+}
+
 impl CatalogReader for MySqlCatalog {
     /// Every collation, of every character set (the name says which).
     fn collations(
@@ -556,6 +580,41 @@ mod tests {
             .iter()
             .map(|v| v.map_or(Value::Null, |s| Value::Text(s.to_string())))
             .collect()
+    }
+
+    #[test]
+    fn a_connection_lists_its_own_database_unless_all_are_shown() {
+        let schemas = || {
+            ["app", "logs", "shop"]
+                .map(|n| MetadataNode::new(format!("schema:{n}"), n, MetadataNodeKind::Schema))
+                .to_vec()
+        };
+        let mut d = ConnectionDescriptor {
+            id: uuid::Uuid::nil(),
+            display_name: "x".into(),
+            provider_id: gogosql_abstractions::ProviderId::new("mysql"),
+            parameters: Default::default(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        // No database named: every one, none marked.
+        let all = own_database_roots(schemas(), &d);
+        assert_eq!(all.len(), 3);
+        assert!(!all.iter().any(MetadataNode::is_connection_database));
+        // A database named: that one only, marked.
+        d.parameters.insert("Database".into(), "SHOP".into());
+        let own = own_database_roots(schemas(), &d);
+        assert_eq!(own.len(), 1);
+        assert!(own[0].is_connection_database());
+        // "Show all databases": every one, the own marked.
+        gogosql_abstractions::connection_options::set_show_all_databases(&mut d, true);
+        let shown = own_database_roots(schemas(), &d);
+        let marked: Vec<&str> = shown
+            .iter()
+            .filter(|n| n.is_connection_database())
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!((shown.len(), marked), (3, vec!["shop"]));
     }
 
     #[test]

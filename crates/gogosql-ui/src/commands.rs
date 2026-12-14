@@ -169,9 +169,13 @@ pub enum AppCommand {
     },
     /// Adds databases to the explorer tree of a saved connection (engines that list several
     /// databases of a server: SQL Server). Saved with the connection.
-    AddExplorerDatabases {
+    /// Sets the databases a connection's explorer tree lists beside its own (in order), and
+    /// whether it lists every database of the server instead ("Show all databases"). Saved
+    /// with the connection; the server is not touched.
+    SetExplorerDatabases {
         connection: uuid::Uuid,
         databases: Vec<String>,
+        show_all: bool,
     },
     /// Drops a database added to a connection's explorer tree, through the connection (the
     /// explorer's session positioned on it lets go first, when idle). `session` is that
@@ -356,7 +360,7 @@ impl AppCommand {
             Self::ReloadSavedConnections => "ReloadSavedConnections",
             Self::RefreshExplorer => "RefreshExplorer",
             Self::InvalidateExplorer { .. } => "InvalidateExplorer",
-            Self::AddExplorerDatabases { .. } => "AddExplorerDatabases",
+            Self::SetExplorerDatabases { .. } => "SetExplorerDatabases",
             Self::RemoveExplorerDatabase { .. } => "RemoveExplorerDatabase",
             Self::DropListedDatabase { .. } => "DropListedDatabase",
             Self::ShowProperties { .. } => "ShowProperties",

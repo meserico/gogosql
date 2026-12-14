@@ -228,6 +228,20 @@ impl DatabaseProvider for MySqlProvider {
         ProviderId::new(PROVIDER_KEY)
     }
 
+    /// The databases are the tree's root schemas: without "Show all databases" a connection
+    /// that names a database lists that one only (see [`Self::explorer_roots`]).
+    fn can_show_all_databases(&self) -> bool {
+        true
+    }
+
+    fn explorer_roots(
+        &self,
+        roots: Vec<gogosql_abstractions::MetadataNode>,
+        descriptor: &ConnectionDescriptor,
+    ) -> Vec<gogosql_abstractions::MetadataNode> {
+        catalog::own_database_roots(roots, descriptor)
+    }
+
     fn display_name_key(&self) -> &'static str {
         "Provider_MySql"
     }

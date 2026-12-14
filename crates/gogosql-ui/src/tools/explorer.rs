@@ -640,7 +640,7 @@ impl ExplorerTool {
                     if key == ROOT {
                         // The database the connection opens is shown open from the start.
                         if !std::mem::replace(&mut tree.default_opened, true) {
-                            for node in nodes.iter().filter(|n| n.is_default_database()) {
+                            for node in nodes.iter().filter(|n| n.is_connection_database()) {
                                 tree.expanded.insert(node.id.clone());
                             }
                             tree.expanded_rev += 1;
@@ -1665,7 +1665,7 @@ fn draw_rows(
                 ui.allocate_ui(Vec2::new(width, ROW_HEIGHT), |ui| {
                     ui.set_height(ROW_HEIGHT);
                     ui.horizontal_centered(|ui| {
-                        ui.add_space(32.0 + *depth as f32 * 16.0);
+                        ui.add_space(crate::theme::tree_x(0.0, *depth) + crate::theme::SPACE_4);
                         ui.label(RichText::new(text).size(12.0).color(p.danger));
                         if *retry && ui.small_button(t("Common_Retry")).clicked() {
                             tree.errors.remove(id);
@@ -1678,7 +1678,7 @@ fn draw_rows(
                 ui.allocate_ui(Vec2::new(width, ROW_HEIGHT), |ui| {
                     ui.set_height(ROW_HEIGHT);
                     ui.horizontal_centered(|ui| {
-                        ui.add_space(32.0 + *depth as f32 * 16.0);
+                        ui.add_space(crate::theme::tree_x(0.0, *depth) + crate::theme::SPACE_4);
                         ui.label(RichText::new(text).size(12.0).color(p.ink_muted));
                     });
                 });
@@ -1799,7 +1799,7 @@ fn row_ui(
                 p.accent,
             );
         }
-        let mut x = rect.left() + crate::theme::SPACE_1 + depth as f32 * crate::theme::SPACE_3;
+        let mut x = crate::theme::tree_x(rect.left(), depth);
         let y = rect.center().y;
         if node.has_children {
             let caret = if expanded {
@@ -1833,9 +1833,15 @@ fn row_ui(
                 _ => {
                     // The placeholder colour takes the painter's colour, so a theme change
                     // needs no new layout.
+                    // The database the connection opens stands out among the others.
+                    let font = if node.is_connection_database() {
+                        crate::theme::font::heading()
+                    } else {
+                        crate::theme::font::body()
+                    };
                     let g = ui.painter().layout_no_wrap(
                         caption.to_string(),
-                        crate::theme::font::body(),
+                        font,
                         egui::Color32::PLACEHOLDER,
                     );
                     *slot = Some((ppp, g.clone()));
@@ -1976,7 +1982,7 @@ fn row_ui(
     let caret_hit = response.clicked()
         && response
             .interact_pointer_pos()
-            .is_none_or(|pos| pos.x < rect.left() + 24.0 + depth as f32 * 16.0);
+            .is_none_or(|pos| pos.x < crate::theme::tree_x(rect.left(), depth) + 16.0);
     let toggle_multi = response.clicked() && ui.input(|i| i.modifiers.command);
     if toggle_multi && node.kind != MetadataNodeKind::Folder {
         // The node selected before the first Ctrl-click joins the selection too.
@@ -2306,9 +2312,11 @@ fn context_menu(
                 actions.push(cmd(command));
             }
             // An added database leaves the tree (only the tree: the server is not touched);
-            // the connection's own database cannot.
+            // the connection's own database cannot, nor any while "Show all databases" lists
+            // them all.
             if node.kind == MetadataNodeKind::Database
                 && !node.is_default_database()
+                && !session.shows_all_databases()
                 && let Some(database) = node.database_name()
                 && ui
                     .button(format!(

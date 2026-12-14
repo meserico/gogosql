@@ -174,6 +174,35 @@ impl DatabaseProvider for PostgreSqlProvider {
         self.dialect.clone()
     }
 
+    /// With "Show all databases" the explorer lists the server's databases under the
+    /// connection, the one it opens first; without it the tree stays the schemas of that
+    /// database, as it always was.
+    fn default_database(&self, descriptor: &ConnectionDescriptor) -> Option<String> {
+        gogosql_abstractions::connection_options::show_all_databases(descriptor)
+            .then(|| descriptor.parameter(DATABASE_PARAMETER, "postgres"))
+    }
+
+    fn can_show_all_databases(&self) -> bool {
+        true
+    }
+
+    /// The same login opening database `name`: every PostgreSQL database needs a connection
+    /// of its own, which the explorer's database sessions open with it.
+    fn database_descriptor(
+        &self,
+        descriptor: &ConnectionDescriptor,
+        name: &str,
+    ) -> Option<ConnectionDescriptor> {
+        let mut scoped = descriptor.clone();
+        scoped
+            .parameters
+            .insert(DATABASE_PARAMETER.to_string(), name.to_string());
+        scoped
+            .parameters
+            .remove(gogosql_abstractions::connection_options::EXPLORER_DATABASES);
+        Some(scoped)
+    }
+
     fn connection_parameters(&self) -> Vec<ConnectionParameter> {
         vec![
             ConnectionParameter::new(HOST_PARAMETER, "Connection_Host")

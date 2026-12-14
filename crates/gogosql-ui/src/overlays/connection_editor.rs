@@ -309,16 +309,11 @@ impl ConnectionEditor {
             state.send(AppCommand::Connect(descriptor));
             return true;
         }
-        let manager = state.connections.clone();
-        let task = BackgroundTaskDescriptor::new("Connection_Opening")
-            .category(BackgroundTaskCategory::Connection)
-            .args(&[&crate::workspace::connection_name(&descriptor)]);
         self.status = Status::Working(tf(
             "Connection_Opening",
             &[&crate::workspace::connection_name(&descriptor)],
         ));
-        self.connect =
-            Some(state.spawn(task, move |_, cancel| manager.connect(&descriptor, cancel)));
+        self.connect = Some(state.open_connection(descriptor));
         false
     }
 
@@ -629,6 +624,7 @@ impl ConnectionEditor {
                     }
                 }
             }
+            self.show_all_databases(ui, state);
             ui.checkbox(&mut self.remember, t("Connection_Remember"));
         });
         // The values may have changed this frame: the next frame compares the fingerprint.
@@ -636,6 +632,38 @@ impl ConnectionEditor {
             *slot = shown;
         }
         self.params = parameters;
+    }
+
+    /// "Show all databases", where the engine lists the server's databases under one
+    /// connection: off by default, so the explorer shows the connection's own database (and
+    /// those added from its menu) only.
+    fn show_all_databases(&mut self, ui: &mut Ui, state: &AppState) {
+        use gogosql_abstractions::connection_options as o;
+        let offered = self
+            .provider
+            .as_ref()
+            .and_then(|id| state.registry.find(id))
+            .is_some_and(|p| p.can_show_all_databases());
+        if !offered {
+            return;
+        }
+        let mut on = self
+            .values
+            .get(o::SHOW_ALL_DATABASES)
+            .and_then(|v| o::parse_bool(v))
+            .unwrap_or(false);
+        if ui
+            .checkbox(&mut on, t("Explorer_ShowAllDatabases"))
+            .on_hover_text(t("Explorer_ShowAllDatabasesHint"))
+            .changed()
+        {
+            if on {
+                self.values
+                    .insert(o::SHOW_ALL_DATABASES.to_string(), "true".to_string());
+            } else {
+                self.values.remove(o::SHOW_ALL_DATABASES);
+            }
+        }
     }
 
     /// The Safety & environment tab's own part: the environment and read-only.

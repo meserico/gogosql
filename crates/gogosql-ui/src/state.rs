@@ -253,9 +253,24 @@ impl AppState {
             .unwrap_or(self.work_session)
     }
 
-    /// A connection is being opened in the work session in front: it belongs to it from now
-    /// on, wherever the user goes before it lands.
-    pub fn claim_connection(&mut self, descriptor_id: uuid::Uuid) {
+    /// Opens a connection in the background for the work session in front, which owns it from
+    /// now on, wherever the user goes before it lands. Every connection the user opens (the
+    /// shell's Connect, the connection editor's) goes through here, so none is left without an
+    /// owner and shown in whichever session is in front.
+    pub fn open_connection(
+        &mut self,
+        descriptor: gogosql_abstractions::ConnectionDescriptor,
+    ) -> Pending<Arc<Session>> {
+        self.claim_connection(descriptor.id);
+        let manager = self.connections.clone();
+        let task = BackgroundTaskDescriptor::new("Connection_Opening")
+            .category(gogosql_abstractions::BackgroundTaskCategory::Connection)
+            .args(&[&crate::workspace::connection_name(&descriptor)]);
+        self.spawn(task, move |_, cancel| manager.connect(&descriptor, cancel))
+    }
+
+    /// The work session in front owns connection `descriptor_id` from now on.
+    fn claim_connection(&mut self, descriptor_id: uuid::Uuid) {
         let owner = self.work_session;
         if self.connection_owners.insert(descriptor_id, owner) != Some(owner) {
             self.work_session_rev += 1;

@@ -41,6 +41,8 @@ Saved connections can be grouped in folders and given their own colour.
   - A folder's context menu: **New query on this folder** (its connections, nested ones
     included), **New subfolder…**, **Rename…**, **Move to folder** (the hierarchy, and **Top
     level**; the folder itself and those below it are left out) and **Delete folder**.
+  - A connection's **Move to session** (when there is more than one work session) lists the
+    other sessions with their colour; see [Work sessions](workspaces.md#moving-a-connection-to-another-session).
   - A connection's **Move to folder** lists the folders as a tree, indented by level (the
     connection's own left out), **(no folder)** when it is in one, and **New folder…**, which
     asks the name of a new top-level folder and moves the connection there.
@@ -65,11 +67,26 @@ Saved connections can be grouped in folders and given their own colour.
     name on its document tabs, and at the left of its rows in the explorer and the Connections
     panel (not in high contrast). The name itself stays in the text colour.
 
-## Databases listed in the explorer (SQL Server)
-The further databases a SQL Server connection lists in the object explorer, added with
-**Add database…** (see [Object explorer](object-explorer.md#databases-of-a-sql-server-connection)),
+## Databases listed in the explorer
+The further databases a SQL Server connection lists in the object explorer, chosen with
+**Databases in the tree…** (see [Object explorer](object-explorer.md#databases-of-a-sql-server-connection)),
 are saved with the connection (as the `Ui.ExplorerDatabases` setting): editing the connection
 keeps them, and so do Duplicate, export and import.
+
+- **Show all databases**, a check box of the connection editor's General tab (SQL Server,
+  PostgreSQL, MySQL and MariaDB; off for a new connection), is saved as the
+  `Ui.ShowAllDatabases` setting:
+  - SQL Server: lists every database the login can open under the connection, its own first and
+    in bold; it can also be changed from the "Databases in the tree" dialog, and applies at once.
+  - PostgreSQL: on, the tree gets the database level of SQL Server (the connection's database
+    first, in bold and open, then every database the login can connect to:
+    `pg_database`, not templates, `CONNECT` granted), each read through its own connection, and
+    "Databases in the tree…" is offered; off, the tree shows the schemas of the connection's
+    database, as before. It applies the next time the connection opens.
+  - MySQL and MariaDB: a connection whose **Database** field names a database lists that one
+    only while the box is off; on, it lists every database, its own in bold and open. A
+    connection that names none lists every database either way. It applies the next time the
+    connection opens.
 
 ## Importing a connection string
 A connection string copied from an application's configuration fills the editor's fields.

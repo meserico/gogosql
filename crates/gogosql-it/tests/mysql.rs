@@ -77,6 +77,47 @@ fn connect_and_query() {
     run(&s, "DELIMITER //\nSELECT 1 //\nDELIMITER ;\nSELECT 2;");
 }
 
+/// The explorer lists the connection's own database only unless "Show all databases" is on;
+/// the catalogue's roots (schema pickers, compare, transfer) keep every database either way.
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn metadata_show_all_databases() {
+    let setup = session();
+    exec_raw(&setup, "CREATE DATABASE IF NOT EXISTS it_other");
+    let own_only: Vec<String> = setup
+        .explorer_roots()
+        .unwrap()
+        .into_iter()
+        .map(|n| n.name)
+        .collect();
+    assert_eq!(own_only, ["it"]);
+    assert!(setup.roots().unwrap().iter().any(|n| n.name == "it_other"));
+    setup.close();
+    let s = open(
+        provider(),
+        &[
+            ("Host", env("GOGOSQL_IT_MYSQL_HOST", "127.0.0.1")),
+            ("Port", env("GOGOSQL_IT_MYSQL_PORT", "53306")),
+            ("Database", "it".to_string()),
+            ("Username", env("GOGOSQL_IT_MYSQL_USER", "root")),
+            ("Password", env("GOGOSQL_IT_MYSQL_PASSWORD", "GoGoSql2026")),
+            (
+                gogosql_abstractions::connection_options::SHOW_ALL_DATABASES,
+                "true".to_string(),
+            ),
+        ],
+    );
+    let roots = s.explorer_roots().unwrap();
+    assert!(roots.iter().any(|n| n.name == "it_other"));
+    let marked: Vec<&str> = roots
+        .iter()
+        .filter(|n| n.is_connection_database())
+        .map(|n| n.name.as_str())
+        .collect();
+    assert_eq!(marked, ["it"]);
+    s.close();
+}
+
 #[test]
 #[ignore = "needs MySQL (scripts/integration-tests.py)"]
 fn metadata_tree() {

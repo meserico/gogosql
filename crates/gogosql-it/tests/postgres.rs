@@ -181,6 +181,55 @@ fn cursor_load_more() {
     exec_raw(&s, "DROP TABLE it.cursor_rows");
 }
 
+/// "Show all databases": the tree gets a database level, the connection's own first and open,
+/// then every database the login can connect to (templates left out), each read through a
+/// connection of its own; without it the tree stays the schemas of the connection's database.
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn metadata_show_all_databases() {
+    let setup = session();
+    let exists = setup
+        .with_connection(|c| {
+            c.query_strings(
+                "SELECT datname FROM pg_database WHERE datname = 'it_other'",
+                &[],
+            )
+        })
+        .unwrap();
+    if exists.is_empty() {
+        exec_raw(&setup, "CREATE DATABASE it_other");
+    }
+    let plain = setup.explorer_roots().unwrap();
+    assert!(plain.iter().all(|n| n.kind != MetadataNodeKind::Database));
+    setup.close();
+    let mut params = parameters();
+    params.push((
+        gogosql_abstractions::connection_options::SHOW_ALL_DATABASES,
+        "true".to_string(),
+    ));
+    let s = open(provider(), &params);
+    assert!(s.lists_databases() && s.shows_all_databases());
+    let roots = s.explorer_roots().unwrap();
+    let names: Vec<&str> = roots
+        .iter()
+        .filter(|n| n.kind == MetadataNodeKind::Database)
+        .map(|n| n.name.as_str())
+        .collect();
+    let own = env("GOGOSQL_IT_PG_DATABASE", "postgres");
+    assert_eq!(names[0], own);
+    assert!(roots[0].is_default_database());
+    assert!(names.contains(&"it_other"), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n.starts_with("template")),
+        "{names:?}"
+    );
+    // The other database's schemas, read through its own connection.
+    let other = roots.iter().find(|n| n.name == "it_other").unwrap();
+    let schemas = s.children(other).unwrap();
+    assert!(schemas.iter().any(|n| n.name == "public"), "{schemas:?}");
+    s.close();
+}
+
 #[test]
 #[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
 fn metadata_tree() {

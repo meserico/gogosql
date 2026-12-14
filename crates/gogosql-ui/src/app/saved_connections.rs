@@ -12,6 +12,7 @@ use crate::tasks::{Pending, take_finished};
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, ConnectionDescriptor, GgsError,
 };
+use std::path::{Path, PathBuf};
 
 /// One change to the saved connections.
 pub enum Change {
@@ -43,7 +44,7 @@ impl Change {
 struct Landed {
     /// The connections file the batch ran on: a list read for a session no longer in front
     /// is not shown.
-    file: std::path::PathBuf,
+    file: PathBuf,
     failures: Vec<(GgsError, &'static str)>,
     saved: Result<Vec<ConnectionDescriptor>, GgsError>,
 }
@@ -51,23 +52,43 @@ struct Landed {
 /// The changes waiting, and the one batch running.
 #[derive(Default)]
 pub struct SavedConnections {
-    queued: Vec<Change>,
+    /// Each change with the connections file of the work session it was made in: a change
+    /// queued before a switch still lands in its own session's file.
+    queued: Vec<(PathBuf, Change)>,
     running: Option<Pending<Landed>>,
+    /// The connections file whose list the interface shows, once it was read.
+    loaded: Option<PathBuf>,
 }
 
 impl SavedConnections {
-    /// Queues a change; it starts at once unless a batch is running, then right after it.
+    /// Queues a change for the session in front; it starts at once unless a batch is running,
+    /// then right after it.
     pub fn push(&mut self, state: &AppState, change: Change) {
-        self.queued.push(change);
+        self.queued.push((state.stores.connections_file(), change));
         self.start(state);
+    }
+
+    /// The list of `file` was read and is the one shown (the start-up read).
+    pub fn mark_loaded(&mut self, file: PathBuf) {
+        self.loaded = Some(file);
+    }
+
+    /// Whether the list shown is the one of `file`, read and with no change still queued for it.
+    pub fn is_loaded(&self, file: &Path) -> bool {
+        self.loaded.as_deref() == Some(file)
+            && self.running.is_none()
+            && !self.queued.iter().any(|(f, _)| f == file)
     }
 
     fn start(&mut self, state: &AppState) {
         if self.running.is_some() || self.queued.is_empty() {
             return;
         }
-        let changes = std::mem::take(&mut self.queued);
-        let saver = state.stores.connection_saver();
+        // One batch runs on one file: the changes queued for it in a row.
+        let file = self.queued[0].0.clone();
+        let same = self.queued.iter().take_while(|(f, _)| *f == file).count();
+        let changes: Vec<Change> = self.queued.drain(..same).map(|(_, c)| c).collect();
+        let saver = state.stores.connection_saver_at(file);
         let task = BackgroundTaskDescriptor::new("Connection_SavingList")
             .category(BackgroundTaskCategory::General)
             .not_cancellable();
@@ -93,7 +114,8 @@ impl SavedConnections {
             }
             match landed.saved {
                 Ok(saved) if landed.file == state.stores.connections_file() => {
-                    state.set_saved_connections(saved)
+                    state.set_saved_connections(saved);
+                    self.loaded = Some(landed.file);
                 }
                 Ok(_) => {}
                 Err(error) => {

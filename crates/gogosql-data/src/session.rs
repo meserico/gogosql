@@ -343,6 +343,8 @@ pub struct Session {
     own_database: Option<String>,
     /// The further databases the explorer lists under this connection.
     databases: RwLock<Vec<String>>,
+    /// The explorer lists every database of the server the login can open, not only `databases`.
+    show_all_databases: AtomicBool,
     /// The sessions positioned on other databases of the server, made on first use, by
     /// lower-cased name.
     database_sessions: Mutex<HashMap<String, Arc<Session>>>,
@@ -434,6 +436,9 @@ impl Session {
             }
             _ => Vec::new(),
         };
+        let show_all_databases = own_database.is_some()
+            && scope.is_none()
+            && gogosql_abstractions::connection_options::show_all_databases(&descriptor);
         let dialect = provider.dialect();
         let translators = TranslatorChain::for_engine(provider.exception_translators());
         Self {
@@ -469,6 +474,7 @@ impl Session {
             scope,
             own_database,
             databases: RwLock::new(databases),
+            show_all_databases: AtomicBool::new(show_all_databases),
             database_sessions: Mutex::new(HashMap::new()),
             retired: AtomicBool::new(false),
             held: AtomicU64::new(0),

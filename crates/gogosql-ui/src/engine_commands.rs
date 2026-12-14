@@ -51,7 +51,7 @@ impl EngineCommand {
         match self {
             Self::ListenNotify => "PgListen_Title",
             Self::QueryStore => "QueryStore_Title",
-            Self::AddDatabase => "Explorer_AddDatabase",
+            Self::AddDatabase => "Explorer_TreeDatabases",
             Self::Sqlcmd => "Editor_Sqlcmd",
             Self::ExplainAnalyze => "Plan_ExplainAnalyze",
         }
@@ -72,7 +72,7 @@ impl EngineCommand {
         match self {
             Self::ListenNotify => AppCommand::ListenNotify(session.clone()),
             Self::QueryStore => workbench::cmd(StudioCommand::OpenQueryStore(session.id())),
-            Self::AddDatabase => crate::overlays::add_databases::AddDatabases::command(session),
+            Self::AddDatabase => crate::overlays::tree_databases::TreeDatabases::command(session),
             Self::Sqlcmd => workbench::op(EditorOp::ToggleSqlcmd),
             Self::ExplainAnalyze => {
                 workbench::op(EditorOp::ExplainWith(workbench::prefs::analyze_options()))
