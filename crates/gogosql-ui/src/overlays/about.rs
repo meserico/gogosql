@@ -1,0 +1,71 @@
+//! The About dialog: the brand, the version, what it runs on, and the log folder.
+
+use super::{Overlay, OverlayResult};
+use crate::commands::AppCommand;
+use crate::i18n::t;
+use crate::icons;
+use crate::state::AppState;
+use crate::theme::{self, Palette};
+use crate::widgets::{self, AccentButton};
+use egui::{RichText, Ui};
+
+#[derive(Default)]
+pub struct About;
+
+impl Overlay for About {
+    fn width(&self) -> f32 {
+        420.0
+    }
+
+    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
+        let p = Palette::of(ui.ctx());
+        let mut result = OverlayResult::Keep;
+        ui.vertical_centered(|ui| {
+            crate::show_logo(ui, 80.0);
+            ui.add_space(10.0);
+            ui.label(RichText::new(t("App_Title")).font(theme::font::display()));
+            ui.label(RichText::new(t("About_Tagline")).color(p.ink_muted));
+        });
+        ui.add_space(14.0);
+        widgets::card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Grid::new("about_grid")
+                .num_columns(2)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new(t("About_Version")).color(p.ink_muted));
+                    ui.label(env!("CARGO_PKG_VERSION"));
+                    ui.end_row();
+                    ui.label(RichText::new(t("About_Runtime")).color(p.ink_muted));
+                    ui.label(concat!("Rust · egui ", env!("GOGOSQL_EGUI_VERSION")));
+                    ui.end_row();
+                    ui.label(RichText::new(t("About_System")).color(p.ink_muted));
+                    ui.label(format!(
+                        "{} {}",
+                        std::env::consts::OS,
+                        std::env::consts::ARCH
+                    ));
+                    ui.end_row();
+                });
+        });
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            if widgets::button(ui, Some(icons::OPEN), t("Menu_Help_OpenLogFolder")).clicked() {
+                state.send(AppCommand::OpenLogFolder);
+            }
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), crate::overlays::FOOTER_HEIGHT),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    if ui
+                        .add(AccentButton::new(t("Common_Close")).min_width(90.0))
+                        .clicked()
+                    {
+                        result = OverlayResult::Close;
+                    }
+                },
+            );
+        });
+        result
+    }
+}

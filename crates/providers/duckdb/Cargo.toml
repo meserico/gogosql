@@ -1,0 +1,20 @@
+[package]
+name = "gogosql-provider-duckdb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gogosql-abstractions.workspace = true
+gogosql-sql.workspace = true
+gogosql-data.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+parking_lot.workspace = true
+# Links the official prebuilt libduckdb, downloaded at build time, instead of compiling DuckDB
+# from source. DUCKDB_LIB_DIR with DUCKDB_DOWNLOAD_LIB=0 points the build at a copy already on disk.
+duckdb = { version = "1.20001", features = ["download-lib"] }
+
+[dev-dependencies]
+tempfile.workspace = true

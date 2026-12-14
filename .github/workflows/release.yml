@@ -1,0 +1,236 @@
+# Builds and publishes a GitHub release when a version tag (v1.2.3) is pushed.
+# It never runs on ordinary commits. Run it by hand (Actions > Release > Run workflow) to build
+# the packages without publishing a release.
+#
+# DuckDB is not compiled from source here: the official prebuilt libduckdb is downloaded and
+# shipped next to the executable, which takes most of the build time and memory away.
+# `gogosql-cmd.py ci-env` owns the version rules: it reads the version from Cargo.toml (and stops a
+# tag build whose tag names another version), picks the DuckDB release matching Cargo.lock and
+# verifies the archive's checksum.
+#
+# Actions are pinned to commit SHAs (the tag they were taken from is in the comment). Only the
+# release job may write to the repository.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Version and libduckdb
+        # Python on Windows writes Windows paths, the only form link.exe reads.
+        run: python gogosql-cmd.py ci-env windows-amd64
+      - name: Build
+        run: cargo build --release --locked -p gogosql-app
+      - name: Installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" | Select-Object -First 1
+          & $iscc.FullName "/DVersion=$env:VERSION" "/DDuckDbDll=$env:DUCKDB_LIB_DIR\duckdb.dll" installer\windows\gogosql.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows
+          path: artifacts/installer/*.exe
+
+  linux:
+    # One AppImage per architecture, each built natively. Ubuntu 22.04 has the oldest supported
+    # glibc, so the binary runs on more distributions.
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+            duckdb: linux-amd64
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            duckdb: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends unixodbc-dev libssl-dev libxkbcommon-dev libgtk-3-dev libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6 libxinerama1 libwayland-cursor0 libwayland-egl1 file patchelf desktop-file-utils appstream zsync
+      - name: Version and libduckdb
+        run: python3 gogosql-cmd.py ci-env ${{ matrix.duckdb }}
+      - name: Build
+        env:
+          # Find libduckdb.so in the AppImage's usr/lib.
+          RUSTFLAGS: "-C link-arg=-Wl,-rpath,$ORIGIN/../lib"
+        run: cargo build --release --locked -p gogosql-app
+      - name: AppImage
+        # Validates the desktop file and the AppStream metainfo (a failure stops the build), embeds
+        # the AppImage update information and writes the .zsync file AppImage update tools read.
+        run: python3 installer/linux/build-appimage.py "$VERSION" target/release/gogosql "$DUCKDB_LIB_DIR/libduckdb.so" artifacts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: |
+            artifacts/*.AppImage
+            artifacts/*.AppImage.zsync
+
+  macos:
+    # One dmg per architecture. Both are built on the Apple Silicon runner; the Intel one is
+    # cross-compiled and linked against DuckDB's Intel library.
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            duckdb: osx-arm64
+          - arch: x64
+            target: x86_64-apple-darwin
+            duckdb: osx-amd64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Version and libduckdb
+        run: python3 gogosql-cmd.py ci-env ${{ matrix.duckdb }}
+      - name: Build
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-rpath,@executable_path/../Frameworks"
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release --locked -p gogosql-app --target ${{ matrix.target }}
+          cp target/${{ matrix.target }}/release/gogosql gogosql
+      - name: App bundle
+        run: |
+          app="GoGoSql.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
+          cp gogosql "$app/Contents/MacOS/"
+          cp "$DUCKDB_LIB_DIR/libduckdb.dylib" "$app/Contents/Frameworks/"
+          # Bundle versions take numbers only: 1.2.0-rc.1 is written as 1.2.0.
+          sed "s/@VERSION@/${NUMERIC_VERSION}/g" installer/macos/Info.plist > "$app/Contents/Info.plist"
+          # The executable must load libduckdb through the bundle's Frameworks folder.
+          old=$(otool -L "$app/Contents/MacOS/gogosql" | awk '/libduckdb/ {print $1}')
+          if [ -n "$old" ] && [ "$old" != "@rpath/libduckdb.dylib" ]; then
+            install_name_tool -change "$old" @rpath/libduckdb.dylib "$app/Contents/MacOS/gogosql"
+          fi
+          install_name_tool -id @rpath/libduckdb.dylib "$app/Contents/Frameworks/libduckdb.dylib"
+          # The ready-made icon, every size up to 1024 px for Retina displays.
+          cp assets/icon/gogosql.icns "$app/Contents/Resources/gogosql.icns"
+          cp LICENSE "$app/Contents/Resources/LICENSE"
+      - name: Sign
+        env:
+          CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/build.keychain-db"
+          keychain_password=$(uuidgen)
+          # The secret may be pasted on one line or wrapped: drop line breaks and spaces first.
+          printf %s "$CERTIFICATE_P12" | tr -d ' \r\n' | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          # The signing identity and the team id come from the certificate itself
+          # ("Developer ID Application: Name (TEAMID)"), so neither needs a secret.
+          SIGNING_IDENTITY=$(security find-identity -v -p codesigning "$keychain" \
+            | sed -n 's/.*"\(Developer ID Application: .*\)"$/\1/p' | head -n 1)
+          if [ -z "$SIGNING_IDENTITY" ]; then
+            echo "::error::No 'Developer ID Application' certificate in APPLE_CERTIFICATE_P12"
+            exit 1
+          fi
+          TEAM_ID=$(printf %s "$SIGNING_IDENTITY" | sed -n 's/.*(\([A-Z0-9]\{10\}\))$/\1/p')
+          echo "SIGNING_IDENTITY=$SIGNING_IDENTITY" >> "$GITHUB_ENV"
+          echo "APPLE_TEAM_ID=$TEAM_ID" >> "$GITHUB_ENV"
+          echo "Signing as: $SIGNING_IDENTITY"
+          codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" \
+            GoGoSql.app/Contents/Frameworks/libduckdb.dylib
+          codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" \
+            --entitlements installer/macos/entitlements.plist GoGoSql.app
+          codesign --verify --strict --verbose=2 GoGoSql.app
+      - name: DMG
+        run: |
+          mkdir -p dmg artifacts
+          cp -R GoGoSql.app dmg/
+          ln -s /Applications dmg/Applications
+          dmg="artifacts/GoGoSql-${VERSION}-macos-${{ matrix.arch }}.dmg"
+          # hdiutil's own size guess for -srcfolder can fall short ("No space left on device"):
+          # give the image the folder's size plus a margin, and try again on a transient failure.
+          size_mb=$(( $(du -sm dmg | cut -f1) * 13 / 10 + 20 ))
+          for attempt in 1 2 3; do
+            if hdiutil create -volname GoGoSql -srcfolder dmg -ov -format UDZO -size "${size_mb}m" "$dmg"; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            echo "hdiutil failed (attempt $attempt); free space:"; df -h .
+            sleep 10
+          done
+          codesign --force --timestamp --sign "$SIGNING_IDENTITY" "$dmg"
+          echo "DMG=$dmg" >> "$GITHUB_ENV"
+      - name: Notarize
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_GOGOSQL_PASSWORD }}
+        run: |
+          xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" --wait --timeout 30m
+          xcrun stapler staple "$DMG"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: artifacts/*.dmg
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        # Every asset, the AppImages' .zsync files included.
+        run: cd dist && sha256sum * > SHA256SUMS
+      # The app's updater trusts a release only through this signature (public key in
+      # installer/app-update.pub, built into the app). gogosql-cmd.py writes the encrypted key to a
+      # private temporary file and gives minisign the password on stdin.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: source
+      - name: Sign the checksums
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          UPDATE_SIGNING_KEY_PASSWORD: ${{ secrets.UPDATE_SIGNING_KEY_PASSWORD }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q minisign
+          python3 source/gogosql-cmd.py sign-sums dist/SHA256SUMS
+      # A pre-release version (v1.2.0-rc.1: a `-` suffix, the rule ProjectVersion.numeric
+      # follows) is published as a pre-release and never becomes the Latest release.
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}

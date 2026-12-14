@@ -1,0 +1,19 @@
+[package]
+name = "gogosql-abstractions"
+description = "Contracts and immutable models shared by every GoGoSql layer."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gogosql-localization.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+bitflags.workspace = true
+
+# Only the Unix directory sync in `atomic_file` logs.
+[target.'cfg(unix)'.dependencies]
+tracing.workspace = true

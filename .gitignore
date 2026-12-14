@@ -1,0 +1,24 @@
+bin/
+obj/
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+.DS_Store
+artifacts/
+logs/
+TestResults/
+target/
+__pycache__/
+
+# Local secrets and settings: never committed.
+.env
+.env.*
+.claude/settings.local.json
+
+# tokenade — per-project cache / scaffold flag / dedup refs
+.tokenade/
+
+# tokenade — legacy per-project embedding model cache (now global)
+.fastembed_cache/
