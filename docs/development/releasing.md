@@ -104,16 +104,14 @@ at the end, as the user who started the update.
 
 ## Icons
 
-The icon has two hand-drawn masters in `assets/icon/`, both on a rounded navy tile with a thin
-lighter rim. `gogosql.svg`, for sizes above 32 px, is a glowing line-art hummingbird (orange to
-pink, purple and blue from head to tail) dipping its beak into a cyan database cylinder, with thin
-orbit arcs and nodes around it and "SQL" lettered as paths (no font needed). `gogosql-small.svg`,
-for 32 px and below, keeps the tile and draws a solid hummingbird and a solid three-disc cylinder,
-enlarged, without orbits or lettering. `python scripts/icons.py` renders every derived file from
+The icon is a hummingbird in three solid shapes (white body, cyan and pale cyan wings) on a
+rounded violet tile. It has two masters in `assets/icon/`: `gogosql.svg` for sizes above 32 px,
+and `gogosql-small.svg` for 32 px and below, the same bird larger, with a thicker beak, on a tile
+without margin. The macOS icon gets the margin around the tile that the Dock expects. `python scripts/icons.py` renders every derived file from
 them: `assets/icon/gogosql-1024.png` and `gogosql.icns` (macOS), `installer/linux/icons/*.png`
 (AppImage and desktop entry, 16 to 512 px), `crates/gogosql-ui/assets/gogosql-256.png`,
-`gogosql-64.png` and `gogosql.ico` (window icon, title bar, welcome page, About dialog, Windows
-installer). It uses the first of `rsvg-convert`, `magick` or `inkscape` found on the path,
+`gogosql-small-96.png` (title bar) and `gogosql.ico` (window icon, welcome page, About dialog,
+Windows installer). It uses the first of `rsvg-convert`, `magick` or `inkscape` found on the path,
 otherwise a Chromium-based browser in headless mode (`chromium`, `google-chrome`, `chrome` or
 `msedge` on the path, or the standard Windows and macOS install folders), plus Pillow. Never edit
 the derived files by hand: `scripts/test_icons.py` fails when they drift from one another or when a

@@ -68,7 +68,7 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, menu: &MenuContext) {
             .layout(Layout::left_to_right(Align::Center)),
     );
     content.add_space(10.0);
-    crate::show_logo(&mut content, 20.0);
+    crate::show_logo(&mut content, 24.0);
     content.add_space(4.0);
     menus(&mut content, state, menu);
 

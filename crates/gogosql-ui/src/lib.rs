@@ -33,32 +33,27 @@ pub mod workbench;
 pub mod workspace;
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/gogosql-256.png");
+/// The drawing for small sizes (a larger, thicker bird), and the largest size it is used at.
+const SMALL_ICON_PNG: &[u8] = include_bytes!("../assets/gogosql-small-96.png");
+const SMALL_ICON_MAX: f32 = 32.0;
 
-/// The application icon, decoded once for the whole run (the window icon and the title bar
-/// share it): unmultiplied RGBA, width, height.
-pub fn icon_rgba() -> Option<&'static (Vec<u8>, u32, u32)> {
-    static ICON: std::sync::OnceLock<Option<(Vec<u8>, u32, u32)>> = std::sync::OnceLock::new();
-    ICON.get_or_init(|| {
-        let image = image::load_from_memory(ICON_PNG).ok()?.to_rgba8();
-        let (w, h) = (image.width(), image.height());
-        Some((image.into_raw(), w, h))
-    })
-    .as_ref()
+/// An icon file as unmultiplied RGBA, width and height.
+fn decode_icon(png: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let image = image::load_from_memory(png).ok()?.to_rgba8();
+    let (w, h) = (image.width(), image.height());
+    Some((image.into_raw(), w, h))
 }
 
-/// The application icon as an egui image.
-pub fn icon_image() -> Option<egui::ColorImage> {
-    let (rgba, w, h) = icon_rgba()?;
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [*w as usize, *h as usize],
-        rgba,
-    ))
-}
-
-/// The application icon as a texture, uploaded once per context and shared by the title bar,
-/// the welcome page and the About dialog.
-pub fn icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let id = egui::Id::unique("gogosql-icon");
+/// The application icon to paint `size` points wide, as a texture uploaded once per context:
+/// the small drawing in the title bar, the large one on the welcome page and in the About
+/// dialog.
+pub fn icon_texture(ctx: &egui::Context, size: f32) -> Option<egui::TextureHandle> {
+    let (name, png) = if size <= SMALL_ICON_MAX {
+        ("gogosql-icon-small", SMALL_ICON_PNG)
+    } else {
+        ("gogosql-icon", ICON_PNG)
+    };
+    let id = egui::Id::unique(name);
     if let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
         return Some(texture);
     }
@@ -66,7 +61,9 @@ pub fn icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
         mipmap_mode: Some(egui::TextureFilter::Linear),
         ..egui::TextureOptions::LINEAR
     };
-    let texture = ctx.load_texture("gogosql-icon", icon_image()?, options);
+    let (rgba, w, h) = decode_icon(png)?;
+    let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+    let texture = ctx.load_texture(name, image, options);
     ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
     Some(texture)
 }
@@ -74,7 +71,7 @@ pub fn icon_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
 /// Allocates a `size` square and paints the application icon in it (the brand spots).
 pub fn show_logo(ui: &mut egui::Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
-    if let Some(texture) = icon_texture(ui.ctx()) {
+    if let Some(texture) = icon_texture(ui.ctx(), size) {
         egui::Image::new((texture.id(), rect.size())).paint_at(ui, rect);
     }
 }
@@ -116,11 +113,14 @@ pub fn run() -> eframe::Result<()> {
             viewport = viewport.with_maximized(true);
         }
     }
-    if let Some((rgba, width, height)) = icon_rgba() {
+    if cfg!(target_os = "macos") {
+        // An empty icon keeps the application bundle's, which has the margin the Dock expects.
+        viewport = viewport.with_icon(egui::IconData::default());
+    } else if let Some((rgba, width, height)) = decode_icon(ICON_PNG) {
         viewport = viewport.with_icon(egui::IconData {
-            rgba: rgba.clone(),
-            width: *width,
-            height: *height,
+            rgba,
+            width,
+            height,
         });
     }
 

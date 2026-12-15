@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Render every application icon from the two masters in assets/icon/.
 
-gogosql.svg is drawn for sizes above SMALL_MAX; gogosql-small.svg, simplified to solid shapes
-without orbits or lettering, for SMALL_MAX and below.
+gogosql.svg is drawn for sizes above SMALL_MAX; gogosql-small.svg, the same bird larger and
+thicker on a tile without margin, for SMALL_MAX and below. macOS icons get the margin its Dock
+expects around the tile.
 
 Uses rsvg-convert, magick or inkscape (first one found), else a headless Chromium-based browser
 (chromium, google-chrome, chrome or msedge on the path, or the standard Windows and macOS install
@@ -22,6 +23,10 @@ ROOT = Path(__file__).resolve().parent.parent
 MASTER = ROOT / "assets" / "icon" / "gogosql.svg"
 SMALL_MASTER = ROOT / "assets" / "icon" / "gogosql-small.svg"
 SMALL_MAX = 32
+# The share of a macOS icon its tile takes (824 of 1024 px in Apple's grid), and the share the
+# tile takes in each master.
+MACOS_TILE = 824 / 1024
+TILE, SMALL_TILE = 960 / 1024, 1.0
 LINUX_SIZES = (16, 22, 24, 32, 48, 64, 128, 256, 512)
 ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
 ICNS_SIZES = (16, 32, 64, 128, 256, 512, 1024)
@@ -31,9 +36,11 @@ UI = ROOT / "crates" / "gogosql-ui" / "assets"
 PNGS = {
     ROOT / "assets" / "icon" / "gogosql-1024.png": 1024,
     UI / "gogosql-256.png": 256,
-    UI / "gogosql-64.png": 64,
     **{ROOT / "installer" / "linux" / "icons" / f"{s}.png": s for s in LINUX_SIZES},
 }
+# Drawn by the application at SMALL_MAX points or less, on screens scaled up to 4x: the small
+# master at more pixels than its size on screen.
+SMALL_PNGS = {UI / "gogosql-small-96.png": 96}
 ICNS = ROOT / "assets" / "icon" / "gogosql.icns"
 ICO = UI / "gogosql.ico"
 
@@ -90,6 +97,14 @@ def render(svg, tmp):
     return Image.open(png).convert("RGBA")
 
 
+def macos(icon, tile, size):
+    """`icon`, whose tile takes the share `tile` of it, at `size` px with macOS's margin."""
+    inner = round(size * MACOS_TILE / tile)
+    canvas = Image.new("RGBA", (size, size))
+    canvas.paste(icon.resize((inner, inner), Image.LANCZOS), ((size - inner) // 2,) * 2)
+    return canvas
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         big, small = render(MASTER, tmp), render(SMALL_MASTER, tmp)
@@ -102,7 +117,11 @@ def main():
         path.parent.mkdir(parents=True, exist_ok=True)
         at(size).save(path, optimize=True)
         print(path.relative_to(ROOT))
-    frames = [at(s) for s in ICNS_SIZES]
+    for path, size in SMALL_PNGS.items():
+        small.resize((size, size), Image.LANCZOS).save(path, optimize=True)
+        print(path.relative_to(ROOT))
+    frames = [macos(small, SMALL_TILE, s) if s <= SMALL_MAX else macos(big, TILE, s)
+              for s in ICNS_SIZES]
     frames[-1].save(ICNS, append_images=frames[:-1])
     print(ICNS.relative_to(ROOT))
     frames = [at(s) for s in ICO_SIZES]
