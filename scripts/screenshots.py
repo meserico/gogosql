@@ -146,7 +146,7 @@ def duckdb_directory(release: bool) -> Path | None:
     """The folder of the prebuilt DuckDB library the build downloaded, newest first."""
     build_dir = ROOT / "target" / ("release" if release else "debug") / "build"
     candidates = list(build_dir.glob(f"libduckdb-sys*/**/{DUCKDB_LIBRARY}"))
-    candidates += list((ROOT / "target" / "duckdb").glob(f"**/{DUCKDB_LIBRARY}"))
+    candidates += list((ROOT / "target").glob(f"duckdb*/**/{DUCKDB_LIBRARY}"))
     if not candidates:
         return None
     return max(candidates, key=lambda p: p.stat().st_mtime).parent

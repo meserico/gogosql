@@ -551,6 +551,7 @@ pub(super) fn demo_sessions(app: &mut GoGoSqlApp) {
     app.work.active = sessions[0].id;
     app.work.sessions = WorkSessions {
         active: Some(sessions[0].id),
+        connections_owner: Some(sessions[0].id),
         sessions,
     };
     app.work.parked.clear();
