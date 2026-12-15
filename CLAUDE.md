@@ -122,7 +122,7 @@ Before reporting work as done:
 
 ```bash
 cargo fmt --all --check
-cargo clippy --workspace --all-targets      # no warnings
+cargo clippy --workspace --all-targets --features gogosql-app/demo   # no warnings
 cargo test --workspace                       # unit and headless interface tests
 ```
 
