@@ -116,6 +116,8 @@ struct RunOutcome {
     log: RunLog,
     failed: usize,
     succeeded: usize,
+    /// Statements went in whole batches: a batch that failed may have changed something first.
+    batches: bool,
     mask: SecretMask,
 }
 
@@ -145,7 +147,7 @@ impl RunOutcome {
     /// The run failed, yet statements before the failure ran and stayed: nothing rolled them
     /// back (no atomic run, no rollback on error).
     fn partly_applied(&self, rolled_back: bool) -> bool {
-        self.failed > 0 && self.succeeded > 0 && !rolled_back
+        self.failed > 0 && (self.succeeded > 0 || self.batches) && !rolled_back
     }
 
     fn fail(&mut self, text: &str) {
@@ -601,6 +603,7 @@ impl ApplySql {
         self.outcome = None;
         self.running = Some(state.spawn(descriptor, move |context, cancel| {
             let mut out = RunOutcome::masked(mask);
+            out.batches = session.dialect().splitter_options().whole_batches;
             let result = super::script_stream::run(
                 &session,
                 &source,
@@ -637,10 +640,16 @@ impl ApplySql {
         self.progress = None;
         let session = self.session.clone();
         let dialect = session.dialect();
+        let mut repeats = Vec::new();
         let statements = match &self.prepared {
             Some((shown, statements)) if *shown == self.sql => prepared(&session, statements),
-            _ => dialect.split(&self.sql),
+            _ => {
+                let script = dialect.split_script(&self.sql);
+                repeats = script.repeats;
+                script.statements
+            }
         };
+        let batches = dialect.statements_within(&statements).len() > statements.len();
         let mask = self.mask.clone().unwrap_or_default();
         let stop_on_error = !self.continue_on_error || self.rollback_on_error;
         let rollback_on_error = self.rollback_on_error;
@@ -653,7 +662,7 @@ impl ApplySql {
         self.outcome = None;
         self.running = Some(state.spawn(descriptor, move |context, cancel| {
             let request = ExecutionRequest {
-                repeats: Vec::new(),
+                repeats,
                 statements,
                 options: ExecutionOptions {
                     max_rows: 500,
@@ -665,6 +674,7 @@ impl ApplySql {
                 },
             };
             let mut out = RunOutcome::masked(mask);
+            out.batches = batches;
             if atomic {
                 run_atomic(&session, &request.statements, cancel, &mut out);
                 return Ok(out);

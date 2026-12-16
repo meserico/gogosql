@@ -9,7 +9,9 @@ use crate::classifier;
 use crate::lex::{char_at, matches_ci_at};
 use crate::lexer::{LexRules, LexState, scan_enclosed};
 use crate::tokenizer::{TokenKind, tokenize};
-use gogosql_abstractions::{RoutineBodyRule, SplitterOptions, StatementInfo};
+use gogosql_abstractions::{
+    RoutineBodyRule, SplitterOptions, StatementInfo, StatementKind, StatementRepeat,
+};
 
 /// The kinds of object whose CREATE carries a body of statements.
 const ROUTINE_WORDS: &[&str] = &[
@@ -55,7 +57,7 @@ const PLAIN_OBJECT_WORDS: &[&str] = &[
 /// Splits a buffer into statements, with offsets back into the original text. Each statement is
 /// classified with [`crate::classifier::classify`].
 pub fn split(sql: &str, options: &SplitterOptions) -> Vec<StatementInfo> {
-    split_tracking(sql, options, None)
+    split_tracking(sql, options, None).0
 }
 
 /// [`split`], with the delimiter in force where each statement starts (`;` unless a
@@ -67,16 +69,174 @@ pub fn split_with_delimiters(
     options: &SplitterOptions,
 ) -> (Vec<StatementInfo>, Vec<String>) {
     let mut delimiters = Vec::new();
-    let statements = split_tracking(sql, options, Some(&mut delimiters));
+    let (statements, _) = split_tracking(sql, options, Some(&mut delimiters));
     (statements, delimiters)
+}
+
+/// A batch separator line of a script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchEnd {
+    /// How many statements the script holds before it.
+    pub statements: usize,
+    /// Byte offsets of the line and of what follows it.
+    pub start: usize,
+    pub after: usize,
+    /// The count of `GO n`; 1 without one.
+    pub times: usize,
+}
+
+/// What a script sends to the server, in order, and what of it runs more than once (`GO n`).
+#[derive(Debug, Clone, Default)]
+pub struct ScriptRun {
+    pub statements: Vec<StatementInfo>,
+    pub repeats: Vec<StatementRepeat>,
+}
+
+/// Splits a script into what is sent to the server. An engine that takes whole batches
+/// ([`SplitterOptions::whole_batches`]) gets each batch as one text, so its variables, its
+/// `IF` and `TRY` blocks and its error handling work as written; every other engine gets its
+/// statements one by one.
+pub fn split_script(sql: &str, options: &SplitterOptions) -> ScriptRun {
+    let (statements, ends) = split_tracking(sql, options, None);
+    join_batches(sql, statements, &ends, 0, options)
+}
+
+/// [`split`], with the batch separator lines met.
+pub fn split_with_batches(
+    sql: &str,
+    options: &SplitterOptions,
+) -> (Vec<StatementInfo>, Vec<BatchEnd>) {
+    split_tracking(sql, options, None)
+}
+
+/// Joins the statements of each batch of `sql` into one, where the engine takes whole batches.
+/// The first `loose` statements stay on their own (the rest of a batch too large to be sent
+/// whole). An object that must be alone in its batch (`CREATE VIEW`…) gets one of its own.
+pub fn join_batches(
+    sql: &str,
+    statements: Vec<StatementInfo>,
+    ends: &[BatchEnd],
+    loose: usize,
+    options: &SplitterOptions,
+) -> ScriptRun {
+    if !options.whole_batches {
+        return ScriptRun {
+            statements,
+            repeats: Vec::new(),
+        };
+    }
+    let total = statements.len();
+    let close = BatchEnd {
+        statements: total,
+        start: sql.len(),
+        after: sql.len(),
+        times: 1,
+    };
+    let mut run = ScriptRun::default();
+    let mut rest = statements.into_iter();
+    run.statements.extend(rest.by_ref().take(loose));
+    let mut at = loose.min(total);
+    for end in ends.iter().chain(std::iter::once(&close)) {
+        if end.statements <= at {
+            continue;
+        }
+        let first_unit = run.statements.len();
+        let mut batch = rest.by_ref().take(end.statements - at).peekable();
+        at = end.statements;
+        while let Some(mut unit) = batch.next() {
+            let alone = needs_own_batch(&unit, options);
+            let mut joined = false;
+            while let Some(next) = batch.next_if(|n| !alone && !needs_own_batch(n, options)) {
+                unit.kind = strongest(unit.kind, next.kind);
+                joined = true;
+            }
+            // Joined statements, and a lone write (a MERGE must keep its semicolon), are read
+            // again from the script, up to the next unit or the separator.
+            if joined || unit.kind == StatementKind::DataModification {
+                let stop = batch.peek().map_or(end.start, |n| n.start_offset);
+                unit.text = sql[unit.start_offset..stop].trim_end().to_string();
+                unit.length = unit.text.len();
+            }
+            unit.index = run.statements.len();
+            run.statements.push(unit);
+        }
+        if end.times > 1 {
+            run.repeats.push(StatementRepeat {
+                first: first_unit,
+                count: run.statements.len() - first_unit,
+                times: end.times,
+            });
+        }
+    }
+    run
+}
+
+/// The statements inside a batch [`split_script`] joined, placed (offset, line) as in the
+/// script and numbered as the batch; empty when it holds a single statement.
+pub fn batch_parts(unit: &StatementInfo, options: &SplitterOptions) -> Vec<StatementInfo> {
+    if !options.whole_batches || !unit.text.contains(';') {
+        return Vec::new();
+    }
+    let mut parts = split(&unit.text, options);
+    if parts.len() < 2 {
+        return Vec::new();
+    }
+    for part in &mut parts {
+        part.index = unit.index;
+        part.start_offset += unit.start_offset;
+        part.start_line += unit.start_line.saturating_sub(1);
+    }
+    parts
+}
+
+/// The one kind that stands for two statements sent together: what it may change comes first.
+fn strongest(a: StatementKind, b: StatementKind) -> StatementKind {
+    let weight = |k| match k {
+        StatementKind::SchemaChange => 4,
+        StatementKind::DataModification => 3,
+        StatementKind::Other => 2,
+        StatementKind::TransactionControl => 1,
+        StatementKind::Query => 0,
+    };
+    if weight(b) > weight(a) { b } else { a }
+}
+
+/// Whether the server only accepts the statement as the first of its batch.
+fn needs_own_batch(statement: &StatementInfo, options: &SplitterOptions) -> bool {
+    if statement.kind != StatementKind::SchemaChange {
+        return false;
+    }
+    let mut words = crate::tokenizer::Tokens::new(&statement.text, Some(options))
+        .filter(|t| t.kind == TokenKind::Word)
+        .map(|t| t.text);
+    let is = |word: &str, any: &[&str]| any.iter().any(|w| w.eq_ignore_ascii_case(word));
+    if !words.next().is_some_and(|w| is(w, &["CREATE", "ALTER"])) {
+        return false;
+    }
+    words.find(|w| !is(w, &["OR", "ALTER"])).is_some_and(|w| {
+        is(
+            w,
+            &[
+                "PROCEDURE",
+                "PROC",
+                "FUNCTION",
+                "TRIGGER",
+                "VIEW",
+                "SCHEMA",
+                "RULE",
+                "DEFAULT",
+            ],
+        )
+    })
 }
 
 fn split_tracking(
     sql: &str,
     options: &SplitterOptions,
     mut delimiters: Option<&mut Vec<String>>,
-) -> Vec<StatementInfo> {
+) -> (Vec<StatementInfo>, Vec<BatchEnd>) {
     let bytes = sql.as_bytes();
+    let mut ends = Vec::new();
     let mut statements = Vec::new();
     let mut start = 0;
     let mut routine_scan: Option<RoutineScan> = None;
@@ -138,7 +298,7 @@ fn split_tracking(
         }
 
         if let Some(separator) = options.batch_separator_word
-            && let Some(after_separator) = try_match_batch_separator(sql, index, separator)
+            && let Some((after_separator, times)) = try_match_batch_separator(sql, index, separator)
         {
             add_statement(
                 &mut statements,
@@ -152,6 +312,12 @@ fn split_tracking(
             if let Some(d) = delimiters.as_deref_mut() {
                 d.resize(statements.len(), delimiter.clone());
             }
+            ends.push(BatchEnd {
+                statements: statements.len(),
+                start: index,
+                after: after_separator,
+                times,
+            });
             // The separator line ends with the newline it consumed; that line has to be
             // counted, or every statement after a GO reports its errors one line too early.
             if after_separator > 0 && bytes[after_separator - 1] == b'\n' {
@@ -212,7 +378,7 @@ fn split_tracking(
     if let Some(d) = delimiters.as_mut() {
         d.resize(statements.len(), delimiter.clone());
     }
-    statements
+    (statements, ends)
 }
 
 fn add_statement(
@@ -422,7 +588,8 @@ fn try_match_delimiter_directive(sql: &str, index: usize) -> Option<(String, usi
     Some((delimiter, after_line))
 }
 
-fn try_match_batch_separator(sql: &str, index: usize, separator: &str) -> Option<usize> {
+/// The position after a separator line at `index`, and how many times it runs its batch.
+fn try_match_batch_separator(sql: &str, index: usize, separator: &str) -> Option<(usize, usize)> {
     // The separator only counts when it starts its own line. The forward match is tested first
     // so the backward line-start walk runs only where the word is, not at every byte of a long
     // whitespace run.
@@ -430,12 +597,9 @@ fn try_match_batch_separator(sql: &str, index: usize, separator: &str) -> Option
         return None;
     }
     let line_end = sql[index..].find('\n').map_or(sql.len(), |p| index + p);
-    batch_separator_line(&sql[index..line_end], separator)?;
-    Some(if line_end < sql.len() {
-        line_end + 1
-    } else {
-        line_end
-    })
+    let count = batch_separator_line(&sql[index..line_end], separator)?;
+    let times = count.map_or(1, |c| c.parse::<u32>().unwrap_or(u32::MAX).max(1) as usize);
+    Some(((line_end + 1).min(sql.len()), times))
 }
 
 /// Whether `line` is a batch separator line: the separator word alone, then for a word separator
@@ -491,6 +655,59 @@ mod tests {
 
     fn texts(statements: &[StatementInfo]) -> Vec<&str> {
         statements.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_script_is_sent_batch_by_batch_where_the_server_takes_batches() {
+        let options = SplitterOptions::sqlserver();
+        let sql = "DECLARE @x int = 1;\nSELECT @x;\nGO\nINSERT INTO t VALUES (1);\nSELECT * FROM t\nGO 3\nSELECT 2;";
+        let run = split_script(sql, &options);
+        assert_eq!(
+            texts(&run.statements),
+            [
+                "DECLARE @x int = 1;\nSELECT @x;",
+                "INSERT INTO t VALUES (1);\nSELECT * FROM t",
+                "SELECT 2"
+            ]
+        );
+        assert_eq!(run.statements[1].start_line, 4);
+        assert_eq!(run.statements[1].kind, StatementKind::DataModification);
+        assert_eq!(
+            run.repeats,
+            [StatementRepeat {
+                first: 1,
+                count: 1,
+                times: 3
+            }]
+        );
+        let parts = batch_parts(&run.statements[1], &options);
+        assert_eq!(
+            texts(&parts),
+            ["INSERT INTO t VALUES (1)", "SELECT * FROM t"]
+        );
+        assert_eq!(parts[1].start_line, 5);
+        assert_eq!(&sql[parts[1].start_offset..][..15], "SELECT * FROM t");
+        assert!(batch_parts(&run.statements[2], &options).is_empty());
+        // Every other engine runs its statements one by one.
+        let plain = split_script("SELECT 1; SELECT 2;", &SplitterOptions::postgresql());
+        assert_eq!(plain.statements.len(), 2);
+    }
+
+    #[test]
+    fn objects_that_must_be_alone_get_their_own_batch() {
+        let sql = "DROP VIEW IF EXISTS v; SELECT 1; CREATE VIEW v AS SELECT 1 AS a; CREATE OR ALTER PROC p AS SELECT 1; SELECT 2;";
+        let run = split_script(sql, &SplitterOptions::sqlserver());
+        assert_eq!(
+            texts(&run.statements),
+            [
+                "DROP VIEW IF EXISTS v; SELECT 1;",
+                "CREATE VIEW v AS SELECT 1 AS a",
+                "CREATE OR ALTER PROC p AS SELECT 1; SELECT 2;"
+            ]
+        );
+        let merge = "MERGE t USING s ON t.a = s.a WHEN MATCHED THEN DELETE;";
+        let run = split_script(merge, &SplitterOptions::sqlserver());
+        assert_eq!(texts(&run.statements), [merge]);
     }
 
     #[test]

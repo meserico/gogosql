@@ -317,6 +317,7 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
             ) {
                 state.send(AppCommand::ResetLayout);
             }
+            crate::overlays::panel_layouts::menu(ui, state);
             crate::workspace::menus::view_menu(ui, state);
         });
 

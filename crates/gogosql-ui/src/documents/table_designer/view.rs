@@ -26,7 +26,7 @@ use std::sync::Arc;
 pub type ReferencedTable = (String, String);
 
 /// Below this width the form goes under its list instead of beside it.
-const STACK_BELOW: f32 = 720.0;
+const STACK_BELOW: f32 = 900.0;
 /// The height of a list row.
 const ROW_HEIGHT: f32 = 26.0;
 /// The most referenced tables whose columns are kept.
@@ -515,7 +515,7 @@ impl DesignerView {
                 self.editing_title = false;
                 self.rename = Some((design.schema_name.clone(), design.table_name.clone()));
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            widgets::toolbar_end(ui, |ui| {
                 // Never twice at once; never with nothing to run.
                 let blocked = if applying {
                     Some(t("Designer_ApplyOpen"))

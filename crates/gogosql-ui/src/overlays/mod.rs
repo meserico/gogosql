@@ -20,6 +20,7 @@ pub mod local_history;
 pub mod lock;
 pub mod name_prompt;
 pub mod palette;
+pub mod panel_layouts;
 pub mod panes;
 pub mod password_prompt;
 pub mod preferences;

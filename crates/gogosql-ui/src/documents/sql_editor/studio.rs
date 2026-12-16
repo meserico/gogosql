@@ -25,6 +25,7 @@ use gogosql_abstractions::{
 };
 use gogosql_data::Session;
 use gogosql_sql::params::{self, ParameterKind, ParameterValue};
+use gogosql_sql::splitter::ScriptRun;
 use gogosql_sql::{Dialect, directives, sqlcmd};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -316,7 +317,8 @@ pub(super) struct Studio {
     join_items: Option<Vec<String>>,
     picker: Option<Picker>,
     use_pending: Option<Pending<Vec<StatementResult>>>,
-    load_more: Option<(u64, Pending<Vec<StatementResult>>)>,
+    /// The tab, which result set of the statement it shows, and the run reading it again.
+    load_more: Option<(u64, usize, Pending<Vec<StatementResult>>)>,
     /// A "Load more" reading from a server-side cursor: (tab, limit asked, session, rows).
     cursor_more: Option<CursorFetch>,
     dedicated: Option<Pending<Arc<Session>>>,
@@ -748,6 +750,10 @@ impl SqlEditorDocument {
             EditorOp::OverwriteSavedQuery(path) => self.save_query(path, true, state),
             EditorOp::DeleteSavedQuery(path) => self.saved_file_op(path, true, state),
             EditorOp::RunInNewTab => self.run(ExecuteScope::Default, true, false, state),
+            EditorOp::StackResults(stack) => {
+                state.settings.ext.stack_results = stack;
+                state.save_settings();
+            }
             EditorOp::ExplainWith(options) => {
                 self.studio.explain_options = Some(options);
                 self.explain(state);
@@ -902,14 +908,16 @@ impl SqlEditorDocument {
         &mut self,
         scope: ExecuteScope,
         new_tab: bool,
-        statements: Vec<StatementInfo>,
+        script: ScriptRun,
         dialect: &dyn Dialect,
         forced: bool,
         state: &mut AppState,
     ) -> Option<PreparedRun> {
         let mut stop_on_error = prefs::read(|p| p.stop_on_error);
-        let mut statements = statements;
-        let mut repeats = Vec::new();
+        let ScriptRun {
+            mut statements,
+            mut repeats,
+        } = script;
         let revision = self.editor.revision();
         let mut sources = super::source_map::RunSources::from_buffer(revision, &statements);
         if self.studio.sqlcmd {
@@ -934,11 +942,11 @@ impl SqlEditorDocument {
                         .as_ref()
                         .is_none_or(|(k, _, _)| *k != key)
                     {
-                        let source = statements
-                            .iter()
-                            .map(|s| s.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\nGO\n");
+                        // The text as written: its batches and `GO n` are the script's.
+                        let source = self
+                            .text_for(scope, dialect)
+                            .map(|(text, ..)| text.to_string())
+                            .unwrap_or_default();
                         let file = self.path.clone();
                         let descriptor = BackgroundTaskDescriptor::new("Editor_SqlcmdExpanding")
                             .category(BackgroundTaskCategory::Query);
@@ -1185,13 +1193,12 @@ impl SqlEditorDocument {
             .sources
             .in_buffer(statement, self.editor.revision())
         {
-            Some(span) => {
+            Some(ref span) => {
                 if let StatementResult::Error { error, .. } = &result {
                     // The engine's position when it gave one, the whole statement otherwise.
                     let (start, end) = super::source_map::RunSources::error_span(
                         span,
                         buffer,
-                        statement,
                         error.statement_offset,
                     );
                     self.studio.diagnostics_dirty = true;
@@ -1271,6 +1278,15 @@ impl SqlEditorDocument {
         let Some(grid) = self.results.grid_mut(tab) else {
             return;
         };
+        if !super::runs_again(&session, &grid.result.statement) {
+            state.notify_simple(
+                NotificationSeverity::Warning,
+                "Grid_BatchNotRerun",
+                None,
+                &[],
+            );
+            return;
+        }
         if let Some(cursor) = grid.result.rows.cursor {
             if session.has_cursor(cursor) {
                 let read = grid.result.rows.rows.len();
@@ -1305,9 +1321,11 @@ impl SqlEditorDocument {
             return;
         };
         let sql = grid.result.statement.text.clone();
+        let set = grid.result.result_set_index;
         let rows = super::load_more_rows(limit, state);
         self.studio.load_more = Some((
             tab,
+            set,
             workbench::query::run(state, session, &sql, rows, "Grid_LoadingMore"),
         ));
     }
@@ -1528,14 +1546,14 @@ impl SqlEditorDocument {
                 Err(e) => state.add_message(self.title_text(), e.to_string(), true),
             }
         }
-        if let Some((tab, pending)) = &self.studio.load_more
+        if let Some((tab, set, pending)) = &self.studio.load_more
             && let Some(outcome) = pending.poll()
         {
-            let tab = *tab;
+            let (tab, set) = (*tab, *set);
             self.studio.load_more = None;
             match outcome
                 .map_err(|e| e.to_string())
-                .and_then(workbench::query::first_result_set)
+                .and_then(|results| workbench::query::nth_result_set(results, set))
             {
                 Ok(Some(set)) => {
                     if let Some(grid) = self.results.grid_mut(tab) {
@@ -2554,11 +2572,11 @@ mod parameter_tests {
 
     fn prepare(doc: &mut SqlEditorDocument, forced: bool, state: &mut AppState) -> bool {
         let dialect = gogosql_provider_sqlite::SqliteDialect::instance();
-        let statements = doc.statements_for(ExecuteScope::Script, dialect.as_ref());
+        let script = doc.script_for(ExecuteScope::Script, dialect.as_ref());
         doc.prepare_run(
             ExecuteScope::Script,
             false,
-            statements,
+            script,
             dialect.as_ref(),
             forced,
             state,

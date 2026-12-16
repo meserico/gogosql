@@ -14,14 +14,16 @@ pub(super) struct SourceSpan {
     /// Byte range of the statement in the buffer.
     pub start: usize,
     pub end: usize,
+    /// Where the text sent with it starts (a statement of a batch starts further on).
+    sent: usize,
     splices: Vec<Splice>,
 }
 
 impl SourceSpan {
-    /// The buffer offset of an absolute offset into the executed statement `statement`.
-    fn buffer_offset(&self, statement: &StatementInfo, executed: usize) -> usize {
-        let relative = executed.saturating_sub(statement.start_offset);
-        self.start + params::source_offset(&self.splices, relative)
+    /// The buffer offset of an absolute offset into the executed text.
+    fn buffer_offset(&self, executed: usize) -> usize {
+        let relative = executed.saturating_sub(self.sent);
+        self.sent + params::source_offset(&self.splices, relative)
     }
 }
 
@@ -44,6 +46,7 @@ impl RunSources {
                     let span = SourceSpan {
                         start: s.start_offset,
                         end: s.start_offset + s.length,
+                        sent: s.start_offset,
                         splices: Vec::new(),
                     };
                     (s.index, span)
@@ -64,22 +67,23 @@ impl RunSources {
         }
     }
 
-    /// The buffer span of `statement`, when the buffer is still the one the run started from.
-    pub fn in_buffer(&self, statement: &StatementInfo, revision: Revision) -> Option<&SourceSpan> {
+    /// The buffer span of `statement` (sent on its own, or inside a batch), when the buffer is
+    /// still the one the run started from.
+    pub fn in_buffer(&self, statement: &StatementInfo, revision: Revision) -> Option<SourceSpan> {
         if self.revision != Some(revision) {
             return None;
         }
-        self.spans.get(&statement.index)
+        let sent = self.spans.get(&statement.index)?;
+        Some(SourceSpan {
+            start: sent.buffer_offset(statement.start_offset),
+            end: sent.buffer_offset(statement.start_offset + statement.length),
+            ..sent.clone()
+        })
     }
 
     /// The buffer range to underline for an error at `offset` (absolute in the executed text).
-    pub fn error_span(
-        span: &SourceSpan,
-        buffer: &str,
-        statement: &StatementInfo,
-        offset: Option<usize>,
-    ) -> (usize, usize) {
-        let offset = offset.map(|o| span.buffer_offset(statement, o));
+    pub fn error_span(span: &SourceSpan, buffer: &str, offset: Option<usize>) -> (usize, usize) {
+        let offset = offset.map(|o| span.buffer_offset(o));
         crate::editor::decorations::error_span(buffer, (span.start, span.end), offset)
     }
 }
@@ -118,11 +122,11 @@ mod tests {
         // The engine places the error at `nope` in the executed text.
         let at = executed.start_offset + executed.text.find("nope").unwrap();
         let span = sources.in_buffer(&executed, (1, 0)).expect("in buffer");
-        let (s, e) = RunSources::error_span(span, buffer, &executed, Some(at));
+        let (s, e) = RunSources::error_span(&span, buffer, Some(at));
         assert_eq!(&buffer[s..e], "nope");
         // Every position of the executed text maps to a valid range (no panic).
         for o in executed.start_offset..=executed.start_offset + executed.length + 4 {
-            let (s, e) = RunSources::error_span(span, buffer, &executed, Some(o));
+            let (s, e) = RunSources::error_span(&span, buffer, Some(o));
             assert!(buffer.is_char_boundary(s) && buffer.is_char_boundary(e) && s <= e);
         }
         // An edit since the run started: nothing is mapped.

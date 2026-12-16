@@ -172,6 +172,7 @@ impl Table {
             .header(20.0, |mut h| {
                 for c in &self.columns {
                     h.col(|ui| {
+                        crate::widgets::header_band(ui);
                         ui.strong(c);
                     });
                 }

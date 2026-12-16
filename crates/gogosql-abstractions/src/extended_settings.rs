@@ -5,6 +5,14 @@ use crate::connection_options::EnvironmentRules;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// A named arrangement of the tool panels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelLayout {
+    pub name: String,
+    /// The dock as the interface writes it (the same text as the layout file).
+    pub dock: String,
+}
+
 /// Which theme the window paints with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeChoice {
@@ -248,6 +256,10 @@ pub struct ExtendedSettings {
     pub thousands_separator: bool,
     pub null_text: String,
     pub zebra_rows: bool,
+    /// Every result of a run one under the other, instead of a tab each.
+    pub stack_results: bool,
+    /// The arrangements of the tool panels the user saved, by name.
+    pub panel_layouts: Vec<PanelLayout>,
     pub color_by_type: bool,
     // ---- execution
     /// 0 = no timeout.
@@ -328,6 +340,8 @@ impl Default for ExtendedSettings {
             thousands_separator: false,
             null_text: "NULL".into(),
             zebra_rows: true,
+            stack_results: false,
+            panel_layouts: Vec::new(),
             color_by_type: false,
             statement_timeout_seconds: 60,
             warn_unbounded_writes: true,

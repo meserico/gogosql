@@ -40,7 +40,7 @@ impl ToolKind {
         ToolKind::Connections,
         ToolKind::Sessions,
     ];
-    pub const BOTTOM: [ToolKind; 5] = [
+    pub const RIGHT: [ToolKind; 5] = [
         ToolKind::Properties,
         ToolKind::TaskCenter,
         ToolKind::Notifications,
@@ -105,7 +105,8 @@ impl Tab {
 
 /// The default layout: a left column of 24 % with the work sessions on top (they are the centre
 /// of the app, so they get their own group, never a tab squeezed beside others) and the explorer
-/// below; the bottom 26 % of the centre column holds the other tools.
+/// below; a right column of 26 % with the other tools, so the editor and its results keep the
+/// whole height.
 pub fn default_layout(documents: Vec<Box<dyn Document>>) -> DockState<Tab> {
     let mut dock = DockState::new(documents.into_iter().map(Tab::Document).collect());
     let surface = dock.main_surface_mut();
@@ -119,10 +120,10 @@ pub fn default_layout(documents: Vec<Box<dyn Document>>) -> DockState<Tab> {
             .collect(),
     );
     surface.split_above(left, 0.28, vec![Tab::Tool(ToolKind::Sessions)]);
-    surface.split_below(
+    surface.split_right(
         center,
-        0.70,
-        ToolKind::BOTTOM.iter().map(|k| Tab::Tool(*k)).collect(),
+        0.66,
+        ToolKind::RIGHT.iter().map(|k| Tab::Tool(*k)).collect(),
     );
     dock
 }
@@ -246,9 +247,9 @@ pub fn open_document(dock: &mut DockState<Tab>, document: Box<dyn Document>) {
             }
         }
         None => {
-            // Every document was closed and its area went with it (the bottom tools grew into
-            // its place). The area is made again where it was: above the bottom tools, or right
-            // of the left tools when there are no bottom ones.
+            // Every document was closed and its area went with it (the right tools grew into
+            // its place). The area is made again where it was: left of the right tools, or right
+            // of the left tools when there are no others.
             let tools_leaf = |left: bool| {
                 dock.iter_leaves()
                     .find(|(_, leaf)| {
@@ -260,7 +261,7 @@ pub fn open_document(dock: &mut DockState<Tab>, document: Box<dyn Document>) {
             };
             let tab = Tab::Document(document);
             if let Some(node) = tools_leaf(false) {
-                dock.main_surface_mut().split_above(node, 0.70, vec![tab]);
+                dock.main_surface_mut().split_left(node, 0.66, vec![tab]);
             } else if let Some(node) = tools_leaf(true) {
                 dock.main_surface_mut().split_right(node, 0.24, vec![tab]);
             } else {
@@ -309,7 +310,7 @@ pub fn show_tool(dock: &mut DockState<Tab>, kind: ToolKind) {
             if kind.is_left() {
                 surface.split_left(NodeIndex::root(), 0.24, vec![Tab::Tool(kind)]);
             } else {
-                surface.split_below(NodeIndex::root(), 0.74, vec![Tab::Tool(kind)]);
+                surface.split_right(NodeIndex::root(), 0.74, vec![Tab::Tool(kind)]);
             }
         }
     }
@@ -694,7 +695,7 @@ fn edge_of(dock: &DockState<Tab>, node: egui_dock::NodePath, kind: ToolKind) -> 
     if kind.is_left() {
         (DockEdge::Left, 280.0)
     } else {
-        (DockEdge::Bottom, 220.0)
+        (DockEdge::Right, 320.0)
     }
 }
 
@@ -829,7 +830,7 @@ mod layout_tests {
     }
 
     #[test]
-    fn a_document_after_all_were_closed_goes_back_above_the_bottom_tools() {
+    fn a_document_after_all_were_closed_goes_back_left_of_the_right_tools() {
         use crate::documents::{DocumentIds, welcome::WelcomeDocument};
         let mut ids = DocumentIds::default();
         let mut dock = default_layout(vec![Box::new(WelcomeDocument::new(ids.next_id()))]);
@@ -843,14 +844,11 @@ mod layout_tests {
             .expect("the new document");
         let tools = dock
             .find_tab_from(|t| matches!(t, Tab::Tool(ToolKind::Properties)))
-            .expect("the bottom tools");
+            .expect("the right tools");
         let parent = doc.node.parent().expect("a split");
         assert_eq!(tools.node.parent(), Some(parent), "siblings of one split");
-        assert!(
-            dock.main_surface()[parent].is_vertical(),
-            "one above the other"
-        );
-        assert!(doc.node.is_left(), "the document area on top");
+        assert!(dock.main_surface()[parent].is_horizontal(), "side by side");
+        assert!(doc.node.is_left(), "the document area first");
     }
 
     #[test]

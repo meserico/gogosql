@@ -202,6 +202,8 @@ mod tests {
         "ext.thousandsSeparator",
         "ext.nullText",
         "ext.zebraRows",
+        "ext.stackResults",
+        "ext.panelLayouts",
         "ext.colorByType",
         "ext.statementTimeoutSeconds",
         "ext.shortcuts",

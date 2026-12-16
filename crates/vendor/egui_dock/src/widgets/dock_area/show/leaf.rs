@@ -24,6 +24,16 @@ fn tab_body_id(dock_area_id: Id, path: NodePath, tab_id: Id) -> Id {
     dock_area_id.with((path.surface, "surface")).with(tab_id)
 }
 
+/// GoGoSql patch: the width of the arrows of a tab bar that overflows.
+const TAB_SCROLL_ARROW_SIZE: f32 = 22.0;
+
+/// GoGoSql patch: what a tab bar was like in the last frame.
+#[derive(Clone, Copy, Default)]
+struct TabScroll {
+    width: f32,
+    active: Option<usize>,
+}
+
 impl<Tab> DockArea<'_, Tab> {
     pub(super) fn show_leaf(
         &mut self,
@@ -264,7 +274,23 @@ impl<Tab> DockArea<'_, Tab> {
             available_width -= Style::TAB_COLLAPSE_BUTTON_SIZE;
         }
 
-        let (actual_width, tab_hovered) = {
+        // GoGoSql patch: when the tabs (as wide as they were in the last frame) do not fit, an
+        // arrow at each end scrolls them.
+        let memory = self.id.with((path.surface, path.node, "tab_scroll"));
+        let last: TabScroll = ui.data(|d| d.get_temp(memory)).unwrap_or_default();
+        let arrows =
+            last.width > available_width + 1.0 && available_width > 4.0 * TAB_SCROLL_ARROW_SIZE;
+        let mut lead = 0.0;
+        if self.show_leaf_collapse_buttons {
+            lead += Style::TAB_COLLAPSE_BUTTON_SIZE;
+        }
+        if arrows {
+            lead += TAB_SCROLL_ARROW_SIZE;
+            available_width -= 2.0 * TAB_SCROLL_ARROW_SIZE;
+        }
+        let full_width = available_width + if arrows { 2.0 * TAB_SCROLL_ARROW_SIZE } else { 0.0 };
+
+        let (actual_width, tab_hovered, tabs_clip) = {
             let leaf = self
                 .dock_state
                 .leaf_mut(path)
@@ -272,14 +298,7 @@ impl<Tab> DockArea<'_, Tab> {
 
             let tabbar_inner_rect = Rect::from_min_size(
                 (tabbar_outer_rect.min - pos2(-leaf.scroll, 0.0)
-                    + vec2(
-                        if self.show_leaf_collapse_buttons {
-                            Style::TAB_COLLAPSE_BUTTON_SIZE
-                        } else {
-                            0.0
-                        },
-                        0.0,
-                    ))
+                    + vec2(lead, 0.0))
                 .to_pos2(),
                 vec2(tabbar_outer_rect.width(), tabbar_outer_rect.height()),
             );
@@ -293,9 +312,7 @@ impl<Tab> DockArea<'_, Tab> {
 
             let mut clip_rect = tabbar_outer_rect;
             clip_rect.set_width(available_width);
-            if self.show_leaf_collapse_buttons {
-                clip_rect = clip_rect.translate(vec2(Style::TAB_COLLAPSE_BUTTON_SIZE, 0.0));
-            }
+            clip_rect = clip_rect.translate(vec2(lead, 0.0));
             tabs_ui.set_clip_rect(clip_rect);
 
             // Desired size for tabs in "expanded" mode.
@@ -369,8 +386,29 @@ impl<Tab> DockArea<'_, Tab> {
                 self.tab_collapse(ui, path, tabbar_outer_rect, fade_style, collapsed)
             }
 
-            (tabs_ui.min_rect().width(), tab_hovered)
+            (tabs_ui.min_rect().width(), tab_hovered, clip_rect)
         };
+
+        // GoGoSql patch: the arrows, and a newly activated tab brought into view.
+        if arrows {
+            self.tab_scroll_arrows(ui, path, tabs_clip, actual_width, fade_style);
+        }
+        let now = TabScroll {
+            width: actual_width,
+            active: self.dock_state[path].get_leaf().map(|l| l.active.0),
+        };
+        if now.active != last.active
+            && let Some(tab) = ui.data(|d| d.get_temp::<egui::Rangef>(memory.with("active")))
+            && let Some(leaf) = self.dock_state[path].get_leaf_mut()
+        {
+            leaf.scroll += (tabs_clip.right() - tab.max).min(0.0);
+            leaf.scroll += (tabs_clip.left() - tab.min).max(0.0);
+            ui.ctx().request_repaint();
+        }
+        if (now.width > full_width + 1.0) != (last.width > full_width + 1.0) {
+            ui.ctx().request_repaint();
+        }
+        ui.data_mut(|d| d.insert_temp(memory, now));
 
         self.tab_bar_scroll(
             ui,
@@ -596,6 +634,12 @@ impl<Tab> DockArea<'_, Tab> {
             let tab_style = tab_viewer.tab_style_override(tab, &style.tab);
             let tab_style = tab_style.as_ref().unwrap_or(&style.tab);
 
+            // GoGoSql patch: where the active tab is, to bring it into view when it changes.
+            if is_active {
+                let memory = self.id.with((path.surface, path.node, "tab_scroll"));
+                tabs_ui.data_mut(|d| d.insert_temp(memory.with("active"), response.rect.x_range()));
+            }
+
             // GoGoSql patch: the active tab's top line.
             if is_active && tab_style.active_top_line.width > 0.0 {
                 let line = tab_style.active_top_line;
@@ -635,6 +679,75 @@ impl<Tab> DockArea<'_, Tab> {
         }
 
         tab_hovered
+    }
+
+    /// GoGoSql patch: draws the arrows on both sides of `clip`, the visible part of the tabs;
+    /// each scrolls by most of that part.
+    fn tab_scroll_arrows(
+        &mut self,
+        ui: &mut Ui,
+        path: NodePath,
+        clip: Rect,
+        tabs_width: f32,
+        fade_style: Option<&Style>,
+    ) {
+        let Some(scroll) = self.dock_state[path].get_leaf().map(|l| l.scroll) else {
+            return;
+        };
+        let style = fade_style.unwrap_or_else(|| self.style.as_ref().unwrap());
+        let names = &self.dock_state.translations.accessibility;
+        let size = vec2(TAB_SCROLL_ARROW_SIZE, clip.height());
+        let hidden_right = tabs_width - clip.width() + scroll;
+        let mut by = 0.0;
+        for (left, name, hidden) in [
+            (true, &names.scroll_tabs_left, -scroll),
+            (false, &names.scroll_tabs_right, hidden_right),
+        ] {
+            let min = if left {
+                clip.left_top() - vec2(size.x, 0.0)
+            } else {
+                clip.right_top()
+            };
+            let rect = Rect::from_min_size(min, size);
+            let enabled = hidden > 0.5;
+            let sense = if enabled {
+                Sense::click()
+            } else {
+                Sense::hover()
+            };
+            let id = self.id.with((path.surface, path.node, "tab_scroll", left));
+            let response = ui.interact(rect, id, sense);
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, name));
+            let color = if !enabled {
+                style.buttons.add_tab_color.gamma_multiply(0.35)
+            } else if response.hovered() || response.has_focus() {
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::ZERO, style.buttons.add_tab_bg_fill);
+                style.buttons.add_tab_active_color
+            } else {
+                style.buttons.add_tab_color
+            };
+            let tip = vec2(if left { -2.0 } else { 2.0 }, 0.0);
+            let (back, centre) = (vec2(-tip.x, 4.0), rect.center());
+            ui.painter().line(
+                vec![
+                    centre + vec2(back.x, -back.y),
+                    centre + tip,
+                    centre + back,
+                ],
+                Stroke::new(1.5_f32, color),
+            );
+            if response.on_hover_text(name).clicked() {
+                by = clip.width() * if left { 0.7 } else { -0.7 };
+            }
+        }
+        if by != 0.0
+            && let Some(leaf) = self.dock_state[path].get_leaf_mut()
+        {
+            // Kept inside its range where the scroll bar is drawn.
+            leaf.scroll += by;
+            ui.ctx().request_repaint();
+        }
     }
 
     /// Draws the tab add button.

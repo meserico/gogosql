@@ -20,7 +20,7 @@ use crate::stores::HistoryItem;
 use crate::tasks::{Pending, take_finished};
 use crate::theme::Palette;
 use crate::widgets::{self, AccentButton, IconButton};
-use egui::{Align, Id, Layout, RichText, Ui};
+use egui::{Id, RichText, Ui};
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, ExecutionOptions, ExecutionPlan,
     ExecutionRequest, GgsError, NotificationSeverity, RowChange, RowChangeResult, StatementInfo,
@@ -28,6 +28,7 @@ use gogosql_abstractions::{
 };
 use gogosql_data::Session;
 use gogosql_sql::Dialect;
+use gogosql_sql::splitter::ScriptRun;
 use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -326,6 +327,45 @@ impl SqlEditorDocument {
         }
     }
 
+    /// The text a scope covers and where it starts in the buffer (byte, line above).
+    fn text_for(&self, scope: ExecuteScope, dialect: &dyn Dialect) -> Option<(&str, usize, usize)> {
+        let text = self.editor.text();
+        let (s, e) = self.editor.selection();
+        match scope {
+            ExecuteScope::Selection if s == e => None,
+            ExecuteScope::Selection | ExecuteScope::Default if s != e => {
+                let start = text_ops::byte_of_char(text, s);
+                let end = text_ops::byte_of_char(text, e);
+                Some((&text[start..end], start, text_ops::line_col(text, s).0 - 1))
+            }
+            ExecuteScope::CurrentStatement => {
+                let all = dialect.split(text);
+                let st = text_ops::statement_at(&all, self.editor.caret_byte())?;
+                let end = st.start_offset + st.length;
+                Some((
+                    &text[st.start_offset..end],
+                    st.start_offset,
+                    st.start_line - 1,
+                ))
+            }
+            _ => Some((text, 0, 0)),
+        }
+    }
+
+    /// What running `scope` sends to the server ([`Dialect::split_script`]), with offsets into
+    /// the whole buffer.
+    fn script_for(&self, scope: ExecuteScope, dialect: &dyn Dialect) -> ScriptRun {
+        let Some((text, start, line)) = self.text_for(scope, dialect) else {
+            return ScriptRun::default();
+        };
+        let mut run = dialect.split_script(text);
+        for s in &mut run.statements {
+            s.start_offset += start;
+            s.start_line += line;
+        }
+        run
+    }
+
     /// Runs the statements of `scope`. Unapplied grid edits are asked about first unless `force`.
     pub fn execute(&mut self, scope: ExecuteScope, force: bool, state: &mut AppState) {
         self.run(scope, false, force, state);
@@ -357,8 +397,8 @@ impl SqlEditorDocument {
             return;
         }
         let dialect = session.dialect();
-        let statements = self.statements_for(scope, dialect.as_ref());
-        if statements.is_empty() {
+        let script = self.script_for(scope, dialect.as_ref());
+        if script.statements.is_empty() {
             state.notify_simple(
                 NotificationSeverity::Information,
                 "Execution_NoStatements",
@@ -373,7 +413,7 @@ impl SqlEditorDocument {
             statements,
             repeats,
             stop_on_error,
-        }) = self.prepare_run(scope, new_tab, statements, dialect.as_ref(), force, state)
+        }) = self.prepare_run(scope, new_tab, script, dialect.as_ref(), force, state)
         else {
             return;
         };
@@ -390,6 +430,10 @@ impl SqlEditorDocument {
         }
         self.begin_run(new_tab);
         self.results.clear_unpinned(state);
+        let several = statements.len() > 1
+            || !repeats.is_empty()
+            || dialect.statements_within(&statements).len() > 1;
+        self.results.begin_run(several);
         self.marked_line = None;
         let request = ExecutionRequest {
             statements,
@@ -554,23 +598,19 @@ impl SqlEditorDocument {
         if let Some(execution) = &mut self.execution {
             let mut arrived_here: Vec<StatementResult> = Vec::new();
             let arrived: Vec<StatementResult> = std::mem::take(&mut *execution.collector.lock());
+            let mut schema_changed = false;
             for result in arrived {
                 record(state, &execution.session, &result);
+                schema_changed |= changes_schema(&execution.session, &result);
                 match &result {
                     StatementResult::ResultSet(r) => execution.rows += r.rows.rows.len(),
                     StatementResult::AffectedRows { affected_rows, .. } => {
                         execution.rows += (*affected_rows).max(0) as usize
                     }
-                    StatementResult::SchemaChange { .. } => {
-                        // The catalogue changed under the explorer; it reloads what it shows.
-                        state.send(AppCommand::InvalidateExplorer {
-                            session_id: execution.session.id(),
-                        });
-                    }
                     StatementResult::Error { statement, .. } => {
                         self.marked_line = Some(statement.start_line);
                     }
-                    StatementResult::Messages { .. } => {}
+                    StatementResult::SchemaChange { .. } | StatementResult::Messages { .. } => {}
                 }
                 arrived_here.push(result);
             }
@@ -581,6 +621,10 @@ impl SqlEditorDocument {
                 let rest: Vec<StatementResult> = std::mem::take(&mut *execution.collector.lock());
                 for result in rest {
                     record(state, &execution.session, &result);
+                    schema_changed |= changes_schema(&execution.session, &result);
+                    if let StatementResult::Error { statement, .. } = &result {
+                        self.marked_line = Some(statement.start_line);
+                    }
                     arrived_here.push(result);
                 }
                 self.last_run = Some((execution.rows, execution.started.elapsed()));
@@ -594,6 +638,10 @@ impl SqlEditorDocument {
                     Err(error) => state.add_message(self.title(), error.to_string(), true),
                 }
                 self.execution = None;
+            }
+            if schema_changed {
+                // The catalogue changed under the explorer; it reloads what it shows.
+                state.send(AppCommand::InvalidateExplorer { session_id: source });
             }
             for result in arrived_here {
                 self.push_result(source, result, state);
@@ -646,6 +694,9 @@ impl SqlEditorDocument {
                     self.editor.select_bytes(start, end)
                 }
                 PaneEvent::Grid { tab, event } => self.handle_grid_event(tab, event, state),
+                PaneEvent::Stack(stack) => {
+                    self.workbench_op(crate::workbench::EditorOp::StackResults(stack), state)
+                }
                 PaneEvent::SaveChart {
                     statement_offset,
                     statement,
@@ -697,6 +748,17 @@ impl SqlEditorDocument {
             }
             GridEvent::Export => {
                 if let Some(grid) = self.results.grid_mut(tab) {
+                    // The export reads the first result of the query it runs.
+                    let set = &grid.result;
+                    if set.result_set_index > 0 || !runs_again(&session, &set.statement) {
+                        state.notify_simple(
+                            NotificationSeverity::Warning,
+                            "Grid_BatchNotRerun",
+                            None,
+                            &[],
+                        );
+                        return;
+                    }
                     let source = gogosql_abstractions::ExportSource::Query {
                         sql: grid.result.statement.text.clone(),
                         display_name: self.title(),
@@ -828,6 +890,53 @@ impl SqlEditorDocument {
             .unwrap_or_default()
     }
 
+    /// Execute, with the other ways to run in the menu of its arrow.
+    fn execute_button(&mut self, ui: &mut Ui, can_run: bool, state: &mut AppState) {
+        use crate::gestures as g;
+        let spacing = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 1.0);
+        let button = AccentButton::new(t("Editor_Execute")).run().joined();
+        if ui.add(button.enabled(can_run)).clicked() {
+            self.execute(ExecuteScope::Default, false, state);
+        }
+        let selection = self.editor.selected_text().is_some();
+        widgets::run_menu(ui, t("Editor_ExecuteMenu"), can_run, |ui| {
+            for (key, shortcut, scope, enabled) in [
+                (
+                    "Menu_Query_ExecuteCurrent",
+                    g::EXECUTE_CURRENT,
+                    ExecuteScope::CurrentStatement,
+                    true,
+                ),
+                (
+                    "Menu_Query_ExecuteScript",
+                    g::EXECUTE_SCRIPT,
+                    ExecuteScope::Script,
+                    true,
+                ),
+                (
+                    "Menu_Query_ExecuteSelection",
+                    g::EXECUTE_SELECTION,
+                    ExecuteScope::Selection,
+                    selection,
+                ),
+            ] {
+                let item =
+                    egui::Button::new(t(key)).shortcut_text(g::text(&g::effective(&shortcut)));
+                if ui.add_enabled(enabled, item).clicked() {
+                    self.execute(scope, false, state);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button(t("Editor_RunInNewTab")).clicked() {
+                self.run(ExecuteScope::Default, true, false, state);
+                ui.close();
+            }
+        });
+        ui.spacing_mut().item_spacing.x = spacing;
+        ui.add_space(spacing);
+    }
+
     fn toolbar(&mut self, ui: &mut Ui, state: &mut AppState) {
         let p = Palette::of(ui.ctx());
         let executing = self.execution.is_some();
@@ -891,22 +1000,7 @@ impl SqlEditorDocument {
             widgets::toolbar_separator(ui);
 
             let can_run = self.session.as_ref().is_some_and(|s| s.is_open()) && !executing;
-            if ui
-                .add(
-                    AccentButton::new(t("Editor_Execute"))
-                        .run()
-                        .enabled(can_run),
-                )
-                .clicked()
-            {
-                self.execute(ExecuteScope::Default, false, state);
-            }
-            if ui
-                .add(IconButton::new(icons::PLAY, t("Menu_Query_ExecuteCurrent")).enabled(can_run))
-                .clicked()
-            {
-                self.execute(ExecuteScope::CurrentStatement, false, state);
-            }
+            self.execute_button(ui, can_run, state);
             if ui
                 .add(
                     IconButton::new(icons::EXPLAIN, t("Menu_Query_Explain"))
@@ -966,6 +1060,7 @@ impl SqlEditorDocument {
             }
 
             widgets::toolbar_separator(ui);
+            widgets::toolbar_room(ui, 160.0);
             self.row_limit_picker(ui, state);
 
             // Manual-commit mode: the transaction stays open until Commit or Rollback.
@@ -1012,18 +1107,41 @@ impl SqlEditorDocument {
             widgets::toolbar_separator(ui);
             self.studio_toolbar(ui, state);
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(execution) = &self.execution {
+            if let Some(execution) = &self.execution {
+                widgets::toolbar_end(ui, |ui| {
                     ui.label(
                         RichText::new(crate::i18n::format_elapsed(execution.started.elapsed()))
                             .size(12.0)
                             .color(p.ink_muted),
                     );
                     widgets::indeterminate_bar(ui, 80.0, 4.0);
-                }
-            });
+                });
+            }
         });
     }
+}
+
+/// Whether an outcome says the catalogue may have changed: a schema change, or a batch that
+/// failed and may have made one before that.
+fn changes_schema(session: &Session, result: &StatementResult) -> bool {
+    match result {
+        StatementResult::SchemaChange { .. } => true,
+        StatementResult::Error { .. } => session.dialect().splitter_options().whole_batches,
+        _ => false,
+    }
+}
+
+/// Whether the statement behind a grid may run again to read more of it. A batch that may
+/// change something never does: it would change it twice.
+fn runs_again(session: &Session, statement: &StatementInfo) -> bool {
+    let dialect = session.dialect();
+    let options = dialect.splitter_options();
+    gogosql_sql::splitter::batch_parts(statement, options).is_empty()
+        || !gogosql_sql::classifier::may_change(
+            &statement.text,
+            gogosql_sql::mcp_guard::McpEngine::from_provider(dialect.provider_id().as_str()),
+            options,
+        )
 }
 
 /// Records a statement in the query history and its engine messages in the Messages tool.
@@ -1266,6 +1384,8 @@ impl Document for SqlEditorDocument {
             .max_size((total - 80.0).max(120.0))
             .frame(egui::Frame::new().fill(Palette::of(ui.ctx()).surface))
             .show(ui, |ui| {
+                // The area keeps its height whatever it shows.
+                ui.set_min_height(ui.available_height());
                 pane_events = self.results.show(ui, state);
             });
         if self.studio.side {

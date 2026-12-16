@@ -61,7 +61,8 @@ a 4.5:1 contrast on every surface in both themes, control borders and the focus 
 
 - **Where:** Preferences > Results.
 - **How:** **Date format** (strftime pattern, e.g. `%Y-%m-%d %H:%M:%S`), **NULL shown as**,
-  **Thousands separator**, **Alternate row shading**, **Colour values by type**, **Maximum rows
+  **Thousands separator**, **Alternate row shading**,
+  **Results one under the other**, **Colour values by type**, **Maximum rows
   per result** (only the rows fetched are capped; the statement runs as written; each SQL editor
   can override it from its header).
 - **Notes:** a Date format with an invalid specifier (`%Q`, a lone `%`) is shown in red, in a red outline, with the

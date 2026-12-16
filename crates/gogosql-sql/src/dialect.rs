@@ -566,6 +566,33 @@ pub trait Dialect: Send + Sync {
     fn split(&self, sql: &str) -> Vec<StatementInfo> {
         splitter::split(sql, self.splitter_options())
     }
+
+    /// Splits a script into what is sent to the server: see [`splitter::split_script`].
+    fn split_script(&self, sql: &str) -> splitter::ScriptRun {
+        splitter::split_script(sql, self.splitter_options())
+    }
+
+    /// Every statement of a run, the ones inside its batches included: what the safety rules
+    /// read.
+    fn statements_within<'a>(
+        &self,
+        run: &'a [StatementInfo],
+    ) -> std::borrow::Cow<'a, [StatementInfo]> {
+        if !self.splitter_options().whole_batches {
+            return run.into();
+        }
+        run.iter()
+            .flat_map(|unit| {
+                let parts = splitter::batch_parts(unit, self.splitter_options());
+                if parts.is_empty() {
+                    vec![unit.clone()]
+                } else {
+                    parts
+                }
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
 }
 
 /// An identifier in standard double quotes (embedded quotes doubled), used where no engine

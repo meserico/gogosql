@@ -41,7 +41,7 @@ struct ScriptJob {
 
 /// Scripted screenshots (GOGOSQL_DEMO), only in builds with the `demo` feature.
 #[cfg(feature = "demo")]
-mod demo;
+pub(crate) mod demo;
 
 pub(crate) mod closing;
 /// Work sessions and the rest of the workbench's shell side.
@@ -289,6 +289,76 @@ impl GoGoSqlApp {
     /// Writes the dock layout for the next run (at exit; a layout is a preference, so a
     /// failure is only logged). The write is atomic, so a kill during exit never leaves a
     /// truncated file behind.
+    /// Arranges the panels around the open documents: as `saved`, or as by default.
+    fn arrange(&mut self, saved: Option<&str>) {
+        let front = self.active_document;
+        let old = std::mem::replace(&mut self.dock, DockState::new(Vec::new()));
+        let mut documents: Vec<Box<dyn Document>> = into_tabs(old)
+            .into_iter()
+            .filter_map(|tab| match tab {
+                Tab::Document(d) => Some(d),
+                Tab::Tool(_) => None,
+            })
+            .collect();
+        if documents.is_empty() {
+            documents.push(Box::new(WelcomeDocument::new(self.ids.next_id())));
+        }
+        self.dock = match saved {
+            Some(json) => {
+                docking::layout_from_json(json, documents).unwrap_or_else(docking::default_layout)
+            }
+            None => docking::default_layout(documents),
+        };
+        if let Some(id) = front {
+            docking::focus_document(&mut self.dock, id);
+        }
+        self.peek = None;
+    }
+
+    /// **Memento** (GoF): the panels' arrangement kept by name in the settings, and put back.
+    fn panel_layout(&mut self, action: crate::commands::PanelLayoutAction) {
+        use crate::commands::PanelLayoutAction as A;
+        use crate::overlays::panel_layouts::{PanelLayouts, position};
+        let layouts = &mut self.state.settings.ext.panel_layouts;
+        match action {
+            A::Manage => {
+                let now = self.state.ctx.input(|i| i.time);
+                self.overlays.push(Box::new(PanelLayouts), now);
+                return;
+            }
+            A::Apply(name) => {
+                if let Some(at) = position(layouts, &name) {
+                    let dock = layouts[at].dock.clone();
+                    self.arrange(Some(&dock));
+                }
+                return;
+            }
+            A::Save(name) => {
+                let Some(dock) = docking::layout_to_json(&self.dock) else {
+                    return;
+                };
+                match position(layouts, &name) {
+                    Some(at) => layouts[at].dock = dock,
+                    None => layouts.push(gogosql_abstractions::PanelLayout { name, dock }),
+                }
+            }
+            A::Rename { from, to } => {
+                let taken = position(layouts, &to);
+                match position(layouts, &from) {
+                    Some(at) if taken.is_none_or(|t| t == at) => layouts[at].name = to,
+                    _ => return,
+                }
+            }
+            A::Delete(name) => match position(layouts, &name) {
+                Some(at) => {
+                    layouts.remove(at);
+                }
+                None => return,
+            },
+        }
+        self.state.save_settings();
+    }
+
     fn save_layout(&self) {
         let Some(json) = docking::layout_to_json(&self.dock) else {
             return;
@@ -990,19 +1060,9 @@ impl GoGoSqlApp {
                 self.state.set_explorer_layout(layout);
                 self.show_tool(crate::docking::ToolKind::Explorer);
             }
+            AppCommand::PanelLayout(action) => self.panel_layout(action),
             AppCommand::ResetLayout => {
-                let mut documents: Vec<Box<dyn Document>> = Vec::new();
-                let old = std::mem::replace(&mut self.dock, DockState::new(Vec::new()));
-                for tab in into_tabs(old) {
-                    if let Tab::Document(d) = tab {
-                        documents.push(d);
-                    }
-                }
-                if documents.is_empty() {
-                    documents.push(Box::new(WelcomeDocument::new(self.ids.next_id())));
-                }
-                self.dock = docking::default_layout(documents);
-                self.peek = None;
+                self.arrange(None);
                 // The default layout has every panel: match it to the explorer layout again.
                 self.connections_panel = (None, None);
             }
@@ -1398,6 +1458,10 @@ impl eframe::App for GoGoSqlApp {
                 self.dock.translations.accessibility.splitter = t("Dock_Splitter").to_string();
                 self.dock.translations.accessibility.minimize_button =
                     t("Dock_Minimize").to_string();
+                self.dock.translations.accessibility.scroll_tabs_left =
+                    t("Dock_ScrollLeft").to_string();
+                self.dock.translations.accessibility.scroll_tabs_right =
+                    t("Dock_ScrollRight").to_string();
                 self.dock.translations.tab_context_menu.close_button =
                     t("Common_Close").to_string();
             }
@@ -1767,16 +1831,7 @@ impl GoGoSqlApp {
 
     /// Rebuilds the dock from a saved layout, as a start-up does, keeping the open documents.
     pub fn test_load_layout(&mut self, json: &str) {
-        let old = std::mem::replace(&mut self.dock, DockState::new(Vec::new()));
-        let documents = into_tabs(old)
-            .into_iter()
-            .filter_map(|t| match t {
-                Tab::Document(d) => Some(d),
-                Tab::Tool(_) => None,
-            })
-            .collect();
-        self.dock =
-            docking::layout_from_json(json, documents).unwrap_or_else(docking::default_layout);
+        self.arrange(Some(json));
     }
 
     /// The shared application state.

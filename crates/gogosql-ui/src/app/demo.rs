@@ -67,6 +67,21 @@ const DEMO_SQL: &str = "-- Orders per customer\nSELECT c.name, c.city, COUNT(o.i
                         FROM customers c\nLEFT JOIN orders o ON o.customer_id = c.id\n\
                         GROUP BY c.name, c.city\nORDER BY orders DESC;";
 
+/// The window of the pictures: wide enough for every document to show whole between the panels.
+const WINDOW: [f32; 2] = [1840.0, 1080.0];
+
+/// The size of the window in a run that takes a picture.
+pub(crate) fn window_size() -> Option<[f32; 2]> {
+    std::env::var_os("GOGOSQL_DEMO").map(|_| WINDOW)
+}
+
+/// A script with several results, shown one under the other.
+const DEMO_SCRIPT: &str = "SELECT id, name, city FROM customers WHERE city = 'Milano';
+UPDATE orders SET status = 'shipped' WHERE id = 1;
+-- title: Orders per status
+SELECT status, COUNT(*) AS orders FROM orders GROUP BY status;
+SELECT * FROM products;";
+
 impl Demo {
     /// Whether this run photographs the sessions page (the others start inside a session).
     pub(super) fn shows_sessions(&self) -> bool {
@@ -188,6 +203,28 @@ impl Demo {
         }
     }
 
+    /// The saved connections of the welcome page's picture; nothing writes them to disk.
+    fn sample_connections() -> Vec<gogosql_abstractions::ConnectionDescriptor> {
+        use gogosql_abstractions::ConnectionEnvironment as E;
+        [
+            ("Shop", "postgresql", E::Production),
+            ("Shop (staging)", "postgresql", E::Staging),
+            ("Warehouse", "sqlserver", E::Development),
+            ("Analytics", "mysql", E::Development),
+        ]
+        .map(
+            |(name, provider, environment)| gogosql_abstractions::ConnectionDescriptor {
+                id: uuid::Uuid::new_v4(),
+                display_name: name.into(),
+                provider_id: gogosql_abstractions::ProviderId::new(provider),
+                parameters: Default::default(),
+                environment,
+                is_read_only: false,
+            },
+        )
+        .into()
+    }
+
     /// Opens what the scenario shows, once its session and tables are read.
     fn launch(&mut self, app: &mut GoGoSqlApp, prepared: Prepared) {
         let Prepared {
@@ -202,7 +239,10 @@ impl Demo {
         self.session = Some(session.clone());
         let node = |name: &str| tables.get(&name.to_lowercase()).cloned();
         let command = match self.scenario.as_str() {
-            "main" => None,
+            "main" => {
+                app.state.set_saved_connections(Self::sample_connections());
+                None
+            }
             "editor" => Some(
                 crate::commands::EditorRequest {
                     session: Some(session.clone()),
@@ -212,6 +252,16 @@ impl Demo {
                 }
                 .into_command(),
             ),
+            "stacked" => {
+                app.state.settings.ext.stack_results = true;
+                let request = crate::commands::EditorRequest {
+                    session: Some(session.clone()),
+                    sql: Some(DEMO_SCRIPT.into()),
+                    run: true,
+                    ..Default::default()
+                };
+                Some(request.into_command())
+            }
             "find" | "properties" | "menu" => Some(
                 crate::commands::EditorRequest {
                     session: Some(session.clone()),
@@ -226,6 +276,18 @@ impl Demo {
                 node,
             }),
             "preferences" => Some(AppCommand::ShowPreferences),
+            "layouts" => {
+                let saved = ["Two monitors", "Writing queries"].map(|name| {
+                    gogosql_abstractions::PanelLayout {
+                        name: name.into(),
+                        dock: String::new(),
+                    }
+                });
+                app.state.settings.ext.panel_layouts.extend(saved);
+                Some(AppCommand::PanelLayout(
+                    crate::commands::PanelLayoutAction::Manage,
+                ))
+            }
             "connection" => Some(AppCommand::NewConnection),
             "export" => Some(AppCommand::ExportWizard {
                 session: Some(session.clone()),

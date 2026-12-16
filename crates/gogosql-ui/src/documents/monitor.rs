@@ -447,6 +447,7 @@ impl MonitorDocument {
                         .header(22.0, |mut header| {
                             for (c, col) in set.columns.iter().enumerate() {
                                 header.col(|ui| {
+                                    crate::widgets::header_band(ui);
                                     let mut text = RichText::new(&col.name).strong();
                                     if diff.is_some_and(|d| d.extra_columns.contains(&c)) {
                                         text = text.background_color(highlight);

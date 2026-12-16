@@ -215,7 +215,7 @@ impl PlanView {
                     ),
                 );
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            crate::widgets::toolbar_end(ui, |ui| {
                 if ui
                     .add(IconButton::new(icons::COPY, t("Plan_CopyText")))
                     .clicked()
@@ -436,6 +436,7 @@ impl PlanView {
             .header(22.0, |mut h| {
                 for key in headers {
                     h.col(|ui| {
+                        crate::widgets::header_band(ui);
                         if !key.is_empty() {
                             ui.strong(t(key));
                         }

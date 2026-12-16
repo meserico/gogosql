@@ -6,9 +6,10 @@ use crate::state::AppState;
 use crate::tasks::Pending;
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, ExecutionOptions, ExecutionRequest, GgsError,
-    ResultSet, StatementInfo, StatementResult,
+    ResultSet, StatementInfo, StatementRepeat, StatementResult,
 };
 use gogosql_data::Session;
+use gogosql_sql::splitter::ScriptRun;
 use std::sync::Arc;
 
 /// How a read the user started from a panel, a page or a grid runs: up to `max_rows` rows (at
@@ -28,14 +29,16 @@ pub fn read_options(state: &AppState, max_rows: usize) -> ExecutionOptions {
 pub struct UserRun {
     pub session: Arc<Session>,
     pub statements: Vec<StatementInfo>,
+    repeats: Vec<StatementRepeat>,
 }
 
 impl UserRun {
     pub fn new(session: Arc<Session>, sql: &str) -> Self {
-        let statements = session.dialect().split(sql);
+        let script = session.dialect().split_script(sql);
         Self {
             session,
-            statements,
+            statements: script.statements,
+            repeats: script.repeats,
         }
     }
 
@@ -46,7 +49,11 @@ impl UserRun {
         max_rows: usize,
         title_key: &'static str,
     ) -> Pending<Vec<StatementResult>> {
-        run_statements(state, self.session, self.statements, max_rows, title_key)
+        let script = ScriptRun {
+            statements: self.statements,
+            repeats: self.repeats,
+        };
+        run_script(state, self.session, script, max_rows, title_key)
     }
 }
 
@@ -229,20 +236,20 @@ pub fn run(
     max_rows: usize,
     title_key: &'static str,
 ) -> Pending<Vec<StatementResult>> {
-    let statements = session.dialect().split(sql);
-    run_statements(state, session, statements, max_rows, title_key)
+    let script = session.dialect().split_script(sql);
+    run_script(state, session, script, max_rows, title_key)
 }
 
-fn run_statements(
+fn run_script(
     state: &AppState,
     session: Arc<Session>,
-    statements: Vec<StatementInfo>,
+    script: ScriptRun,
     max_rows: usize,
     title_key: &'static str,
 ) -> Pending<Vec<StatementResult>> {
     let request = ExecutionRequest {
-        repeats: Vec::new(),
-        statements,
+        repeats: script.repeats,
+        statements: script.statements,
         options: read_options(state, max_rows),
     };
     let descriptor = BackgroundTaskDescriptor::new(title_key)
@@ -258,10 +265,20 @@ fn run_statements(
 
 /// The first result set of an outcome, or the first error as an error.
 pub fn first_result_set(results: Vec<StatementResult>) -> Result<Option<ResultSet>, String> {
+    nth_result_set(results, 0)
+}
+
+/// Like [`first_result_set`], for the result set at `index`.
+pub fn nth_result_set(
+    results: Vec<StatementResult>,
+    index: usize,
+) -> Result<Option<ResultSet>, String> {
     let mut first_error = None;
+    let mut seen = 0;
     for r in results {
         match r {
-            StatementResult::ResultSet(set) => return Ok(Some(set)),
+            StatementResult::ResultSet(set) if seen == index => return Ok(Some(set)),
+            StatementResult::ResultSet(_) => seen += 1,
             StatementResult::Error { error, .. } if first_error.is_none() => {
                 first_error = Some(crate::results::cards::error_text(&error));
             }

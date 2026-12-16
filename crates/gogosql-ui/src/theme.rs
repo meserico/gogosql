@@ -93,6 +93,8 @@ pub struct Palette {
     pub syn_current_line: Color32,
     // Result grid.
     pub grid_header: Color32,
+    /// The line under a grid header, which parts it from the rows.
+    pub grid_header_line: Color32,
     /// Alternate rows: almost invisible (translucent).
     pub grid_row_alt: Color32,
     // Elevation.
@@ -372,7 +374,8 @@ pub const DARK: Palette = Palette {
     syn_operator: hex(0x9AA4B8),
     syn_comment: hex(0x8690A6),
     syn_current_line: hexa(0x08FF_FFFF),
-    grid_header: hex(0x151B2B),
+    grid_header: hex(0x1F2741),
+    grid_header_line: hex(0x4D5770),
     grid_row_alt: hexa(0x05FF_FFFF),
     overlay: hexa(0xB305_0710),
     shadow_popup: hexa(0x8000_0000),
@@ -433,6 +436,7 @@ pub const LIGHT: Palette = Palette {
     syn_comment: hex(0x5F687D),
     syn_current_line: hexa(0x0811_1625),
     grid_header: hex(0xF1F3F8),
+    grid_header_line: hex(0xDCE1EA),
     grid_row_alt: hexa(0x0511_1625),
     overlay: hexa(0x7311_1625),
     shadow_popup: hexa(0x1F11_1625),
@@ -478,6 +482,7 @@ pub const HIGH_CONTRAST_LIGHT: Palette = Palette {
     syn_operator: hex(0x000000),
     syn_comment: hex(0x3D3D3D),
     grid_header: hex(0xF0F0F0),
+    grid_header_line: hex(0x000000),
     ..LIGHT
 };
 
@@ -513,7 +518,8 @@ pub const HIGH_CONTRAST_DARK: Palette = Palette {
     syn_identifier: hex(0xFFFFFF),
     syn_operator: hex(0xFFFFFF),
     syn_comment: hex(0xC0C0C0),
-    grid_header: hex(0x0A0A0A),
+    grid_header: hex(0x262626),
+    grid_header_line: hex(0xFFFFFF),
     ..DARK
 };
 
@@ -1034,6 +1040,18 @@ mod tests {
                 "{theme}: on_brand"
             );
             assert!(contrast(p.on_accent, p.accent) >= 4.5, "{theme}: on_accent");
+        }
+    }
+
+    #[test]
+    fn a_grid_header_stands_out_from_its_rows() {
+        for (theme, p) in [("dark", &DARK), ("high contrast dark", &HIGH_CONTRAST_DARK)] {
+            for row in [p.surface_sunken, over(p.grid_row_alt, p.surface_sunken)] {
+                let band = contrast(p.grid_header, row);
+                assert!(band >= 1.2, "{theme}: the band is {band:.2}:1");
+                let line = contrast(p.grid_header_line, row);
+                assert!(line >= 2.0, "{theme}: the line is {line:.2}:1");
+            }
         }
     }
 

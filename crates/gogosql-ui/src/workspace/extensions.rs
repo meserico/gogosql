@@ -439,6 +439,7 @@ fn grid_table(ui: &mut egui::Ui, grid: &GridWindow) {
                 .header(height, |mut row| {
                     for i in 0..width {
                         row.col(|ui| {
+                            crate::widgets::header_band(ui);
                             ui.strong(header.get(i).map_or("", String::as_str));
                         });
                     }

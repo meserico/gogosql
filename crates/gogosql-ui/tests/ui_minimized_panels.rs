@@ -16,7 +16,8 @@ fn app() -> (Harness<'static, GoGoSqlApp>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().to_path_buf();
     let mut h = Harness::builder()
-        .with_size([1200.0, 800.0])
+        // Wide enough for every tab of the right column.
+        .with_size([3000.0, 800.0])
         .with_step_dt(0.05)
         .build_eframe(move |cc| {
             let paths = gogosql_core::AppPaths::with_user_data_dir(&data);
@@ -187,4 +188,95 @@ fn the_minimized_state_survives_the_layout_and_reset_docks_everything() {
         .test_dispatch(AppCommand::RestoreTool(ToolKind::Explorer));
     h.run_steps(3);
     assert!(h.state().test_docked(ToolKind::Explorer));
+}
+
+/// A named layout is saved from the window that manages them, put back after the panels moved,
+/// and deleted; the default one offers nothing but Apply.
+#[test]
+fn a_named_layout_is_saved_put_back_and_deleted() {
+    use gogosql_ui::commands::PanelLayoutAction as A;
+    let (mut h, _dir) = app();
+    let docked = |h: &Harness<'_, GoGoSqlApp>| {
+        h.query_all_by(|n| {
+            n.role() == Role::Tab && n.label().is_some_and(|l| l.ends_with("Properties"))
+        })
+        .count()
+    };
+    let send = |h: &mut Harness<'_, GoGoSqlApp>, c: AppCommand| {
+        h.state_mut().test_state().send(c);
+        h.run_steps(4);
+    };
+    send(&mut h, AppCommand::MinimizeTool(ToolKind::Properties));
+    assert_eq!(docked(&h), 0);
+    send(&mut h, AppCommand::PanelLayout(A::Manage));
+    h.run_steps(8);
+    assert!(
+        h.query_by_label_contains("Delete layout").is_none(),
+        "nothing to delete yet"
+    );
+    h.get_by_label("Save current layout as…").click();
+    h.run_steps(8);
+    h.get_by_label("Layout name").type_text("Mine");
+    h.run_steps(2);
+    h.get_by_label("OK").click();
+    h.run_steps(10);
+    assert_eq!(
+        h.state_mut().test_state().settings.ext.panel_layouts.len(),
+        1
+    );
+    assert!(h.query_by_label("Delete layout (Mine)").is_some());
+    assert!(h.query_by_label("Delete layout (Default)").is_none());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(10);
+    // The default layout docks every panel; the named one puts the panel back on its strip.
+    send(&mut h, AppCommand::ResetLayout);
+    assert_eq!(docked(&h), 1);
+    send(&mut h, AppCommand::PanelLayout(A::Apply("mine".into())));
+    assert_eq!(docked(&h), 0);
+    send(
+        &mut h,
+        AppCommand::PanelLayout(A::Rename {
+            from: "Mine".into(),
+            to: "Work".into(),
+        }),
+    );
+    send(&mut h, AppCommand::PanelLayout(A::Delete("Work".into())));
+    assert!(
+        h.state_mut()
+            .test_state()
+            .settings
+            .ext
+            .panel_layouts
+            .is_empty()
+    );
+}
+
+#[test]
+fn arrows_scroll_the_tabs_that_do_not_fit() {
+    let (mut h, _dir) = app();
+    assert_eq!(count(&h, Role::Button, "Scroll tabs right"), 0, "they fit");
+    h.set_size(egui::vec2(1300.0, 800.0));
+    h.run_steps(6);
+    let left = |h: &Harness<'_, gogosql_ui::app::GoGoSqlApp>| {
+        h.query_all_by(|n| {
+            n.role() == Role::Tab && n.label().is_some_and(|l| l.contains("Properties"))
+        })
+        .next()
+        .expect("the Properties tab")
+        .rect()
+        .left()
+    };
+    let before = left(&h);
+    let press = |h: &mut Harness<'_, gogosql_ui::app::GoGoSqlApp>, name: &str| {
+        h.query_all_by_role_and_label(Role::Button, name)
+            .last()
+            .expect("the arrow of the right column")
+            .click();
+        h.run_steps(4);
+    };
+    press(&mut h, "Scroll tabs right");
+    let after = left(&h);
+    assert!(after < before - 50.0, "scrolled: {before} {after}");
+    press(&mut h, "Scroll tabs left");
+    assert!((left(&h) - before).abs() < 1.0, "and back");
 }

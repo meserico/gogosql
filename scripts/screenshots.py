@@ -60,6 +60,8 @@ SHOTS: list[tuple[str, str, str]] = [
     ("23-query-builder-dark", "builder", "dark"),
     ("24-table-designer-dark", "designer", "dark"),
     ("25-sessions", "sessions", "light"),
+    ("26-results-stacked", "stacked", "light"),
+    ("27-panel-layouts", "layouts", "light"),
 ]
 
 # The sample database the scenarios open: they click the `customers` table and query it with

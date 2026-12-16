@@ -33,7 +33,7 @@ pub mod workbench;
 pub mod workspace;
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/gogosql-256.png");
-/// The drawing for small sizes (a larger, thicker bird), and the largest size it is used at.
+/// The drawing for the smallest sizes (fewer, thicker shapes), and the largest size it is used at.
 const SMALL_ICON_PNG: &[u8] = include_bytes!("../assets/gogosql-small-96.png");
 const SMALL_ICON_MAX: f32 = 32.0;
 
@@ -113,6 +113,10 @@ pub fn run() -> eframe::Result<()> {
             viewport = viewport.with_maximized(true);
         }
     }
+    #[cfg(feature = "demo")]
+    if let Some(size) = app::demo::window_size() {
+        viewport = viewport.with_inner_size(size);
+    }
     if cfg!(target_os = "macos") {
         // An empty icon keeps the application bundle's, which has the margin the Dock expects.
         viewport = viewport.with_icon(egui::IconData::default());
@@ -128,6 +132,7 @@ pub fn run() -> eframe::Result<()> {
         viewport,
         centered,
         persist_window: false,
+        persistence_path: stores::interface_memory_path(),
         ..Default::default()
     };
     let result = eframe::run_native(

@@ -1,5 +1,6 @@
 //! The results area of an editor: one tab per statement outcome (grid, rows affected, schema
-//! change, messages, error) plus plans. Tabs can be pinned so the next run keeps them.
+//! change, messages, error) plus plans. A run of several statements keeps a tab per grid and
+//! gathers everything else in one. Tabs can be pinned so the next run keeps them.
 
 pub mod aggregates;
 pub mod cards;
@@ -16,16 +17,16 @@ pub mod plan;
 pub mod plan_graph;
 pub mod record_view;
 pub mod referenced;
+pub mod script_log;
 pub mod statistics;
 pub mod text_formats;
 pub mod value_viewer;
+mod view;
 
 use crate::i18n::{t, tf};
 use crate::icons;
 use crate::state::AppState;
-use crate::theme::Palette;
-use crate::widgets::{self, IconButton};
-use egui::{Id, RichText, Sense, Ui, Vec2};
+use egui::Id;
 use gogosql_abstractions::{ErrorDetail, ExecutionPlan, StatementInfo, StatementResult};
 use grid::{GridEvent, ResultGrid};
 use plan::PlanView;
@@ -67,6 +68,8 @@ pub enum ResultContent {
         statement: StatementInfo,
         error: ErrorDetail,
     },
+    /// What the statements of a script did, besides their grids.
+    Script(script_log::ScriptLog),
     Plan(PlanView),
     /// A result written as text by a `/*csv*/`-style hint.
     Text {
@@ -125,6 +128,7 @@ impl ResultTab {
             ResultContent::SchemaChange { .. } => t("Results_SchemaChangeTab").to_string(),
             ResultContent::Messages { .. } => t("Panel_Messages").to_string(),
             ResultContent::Error { .. } => t("Results_Failed").to_string(),
+            ResultContent::Script(_) => t("Results_ScriptTab").to_string(),
             ResultContent::Plan(_) => t("Plan_Tab").to_string(),
             ResultContent::Text { .. } => t("Results_TextTab").to_string(),
             ResultContent::Statistics(_) => t("Stats_Tab").to_string(),
@@ -138,6 +142,8 @@ impl ResultTab {
             ResultContent::Affected { .. } | ResultContent::SchemaChange { .. } => icons::SUCCESS,
             ResultContent::Messages { .. } => icons::MESSAGES,
             ResultContent::Error { .. } => icons::ERROR,
+            ResultContent::Script(log) if log.failed() => icons::ERROR,
+            ResultContent::Script(_) => icons::MESSAGES,
             ResultContent::Plan(_) => icons::EXPLAIN,
             ResultContent::Text { .. } => icons::TEXT,
             ResultContent::Statistics(_) => egui_phosphor::regular::CHART_BAR,
@@ -154,9 +160,10 @@ impl ResultTab {
             | ResultContent::Messages { statement, .. }
             | ResultContent::Error { statement, .. }
             | ResultContent::Text { statement, .. } => Some(statement),
-            ResultContent::Plan(_) | ResultContent::Statistics(_) | ResultContent::Compare(_) => {
-                None
-            }
+            ResultContent::Script(_)
+            | ResultContent::Plan(_)
+            | ResultContent::Statistics(_)
+            | ResultContent::Compare(_) => None,
         }
     }
 }
@@ -178,6 +185,8 @@ pub enum PaneEvent {
     },
     /// Open a SQL editor with this text (plan or result helpers).
     OpenSql(String),
+    /// Show the results one under the other, or in tabs.
+    Stack(bool),
 }
 
 pub struct ResultsPane {
@@ -188,6 +197,15 @@ pub struct ResultsPane {
     next_number: usize,
     /// The session stamped on tabs added from now on.
     source: Option<uuid::Uuid>,
+    /// The run has several statements: what is not a grid goes to one tab.
+    gathers: bool,
+    /// That tab, once something was written in it.
+    log: Option<u64>,
+    /// The grid the toolbar above the stacked results acts on: the last one selected.
+    tool_grid: Option<u64>,
+    /// Stacked: go back to the top (a run started), or to this result, on the next frame.
+    to_top: bool,
+    scroll_to: Option<u64>,
 }
 
 impl ResultsPane {
@@ -199,7 +217,20 @@ impl ResultsPane {
             next_id: 0,
             next_number: 0,
             source: None,
+            gathers: false,
+            log: None,
+            tool_grid: None,
+            to_top: false,
+            scroll_to: None,
         }
+    }
+
+    /// A run starts; with `several` statements, all they do besides returning rows is told in
+    /// one tab.
+    pub fn begin_run(&mut self, several: bool) {
+        self.gathers = several;
+        self.log = None;
+        self.to_top = true;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -251,6 +282,7 @@ impl ResultsPane {
         });
         if select || self.selected.is_none() {
             self.selected = Some(id);
+            self.scroll_to = Some(id);
         }
         id
     }
@@ -323,6 +355,12 @@ impl ResultsPane {
         hint: Option<TextHint>,
         chart: Option<gogosql_sql::directives::ChartDirective>,
     ) {
+        if self.gathers && !matches!(result, StatementResult::ResultSet(_)) {
+            self.gather(source, result, title);
+            return;
+        }
+        // The first grid comes to the front even when the script wrote something before it.
+        let log_in_front = self.log.is_some() && self.selected == self.log;
         let before = self.next_id;
         match (result, hint) {
             (StatementResult::ResultSet(set), Some((hint, dialect, session))) => {
@@ -352,6 +390,47 @@ impl ResultsPane {
             && let Some(tab) = self.tabs.last_mut()
         {
             tab.custom_title = title;
+            if log_in_front {
+                self.selected = Some(tab.id);
+            }
+            self.keep_log_last();
+        }
+    }
+
+    /// Writes an outcome that is not a grid in the run's one tab. The first error also gets its
+    /// card, in front.
+    fn gather(
+        &mut self,
+        source: Option<uuid::Uuid>,
+        result: StatementResult,
+        title: Option<String>,
+    ) {
+        let known = self
+            .log
+            .filter(|id| self.tabs.iter().any(|t| t.id == *id && !t.pinned));
+        let id = known.unwrap_or_else(|| {
+            self.source = source;
+            let first_of_run = self.tabs.iter().all(|t| t.pinned);
+            self.add(ResultContent::Script(Default::default()), first_of_run)
+        });
+        self.log = Some(id);
+        let mut first_error = false;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+            && let ResultContent::Script(log) = &mut tab.content
+        {
+            first_error = result.is_error() && !log.failed();
+            log.push(&result, title);
+        }
+        if first_error {
+            self.push_from(source, result);
+        }
+        self.keep_log_last();
+    }
+
+    /// The grids of a script stay together, before the tab that tells the rest.
+    fn keep_log_last(&mut self) {
+        if let Some(at) = self.tabs.iter().position(|t| Some(t.id) == self.log) {
+            self.tabs[at..].rotate_left(1);
         }
     }
 
@@ -367,6 +446,7 @@ impl ResultsPane {
             }
             let id = tab.id;
             self.selected = Some(id);
+            self.scroll_to = Some(id);
             return;
         }
         self.add(
@@ -452,249 +532,5 @@ impl ResultsPane {
             ResultContent::Grid(g) => Some(g.total_rows()),
             _ => None,
         }
-    }
-
-    pub fn show(&mut self, ui: &mut Ui, state: &mut AppState) -> Vec<PaneEvent> {
-        let p = Palette::of(ui.ctx());
-        let mut events = Vec::new();
-        if self.tabs.is_empty() {
-            widgets::placeholder(ui, t("Results_Empty"));
-            return events;
-        }
-        if self
-            .selected
-            .is_none_or(|s| !self.tabs.iter().any(|t| t.id == s))
-        {
-            self.selected = self.tabs.first().map(|t| t.id);
-        }
-
-        // ---- the tab strip -------------------------------------------------------------------
-        let mut close: Option<u64> = None;
-        let mut compare_request: Option<(u64, u64)> = None;
-        egui::Frame::new()
-            .fill(p.bg)
-            .inner_margin(egui::Margin {
-                left: 6,
-                right: 6,
-                top: 4,
-                bottom: 0,
-            })
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                egui::ScrollArea::horizontal()
-                    .id_salt(self.id.with("strip"))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            for index in 0..self.tabs.len() {
-                                let tab = &mut self.tabs[index];
-                                let selected = Some(tab.id) == self.selected;
-                                let fill = if selected {
-                                    p.surface
-                                } else {
-                                    egui::Color32::TRANSPARENT
-                                };
-                                let frame = egui::Frame::new()
-                                    .fill(fill)
-                                    .corner_radius(egui::CornerRadius {
-                                        nw: 8,
-                                        ne: 8,
-                                        sw: 0,
-                                        se: 0,
-                                    })
-                                    .inner_margin(egui::Margin {
-                                        left: 10,
-                                        right: 4,
-                                        top: 4,
-                                        bottom: 4,
-                                    });
-                                // The tab's own click sense is registered before its buttons (the
-                                // scope senses its background), so Pin and Close stay on top: a
-                                // sense added after them covered them and swallowed their clicks.
-                                let strip = ui.scope_builder(
-                                    egui::UiBuilder::new().sense(Sense::click()),
-                                    |ui| {
-                                        frame
-                                            .show(ui, |ui| {
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                                    let color = match &tab.content {
-                                                        ResultContent::Error { .. } => p.danger,
-                                                        ResultContent::Affected { .. }
-                                                        | ResultContent::SchemaChange { .. } => {
-                                                            p.success
-                                                        }
-                                                        _ => {
-                                                            if selected {
-                                                                p.ink
-                                                            } else {
-                                                                p.ink_muted
-                                                            }
-                                                        }
-                                                    };
-                                                    let label = ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(format!(
-                                                                "{}  {}",
-                                                                tab.icon(),
-                                                                tab.title()
-                                                            ))
-                                                            .color(color)
-                                                            .size(12.5),
-                                                        )
-                                                        .sense(Sense::click()),
-                                                    );
-                                                    let pin = ui.add(
-                                                        IconButton::new(
-                                                            if tab.pinned {
-                                                                icons::PIN
-                                                            } else {
-                                                                icons::UNPIN
-                                                            },
-                                                            if tab.pinned {
-                                                                t("Results_Unpin")
-                                                            } else {
-                                                                t("Results_Pin")
-                                                            },
-                                                        )
-                                                        .selected(tab.pinned)
-                                                        .size(Vec2::new(20.0, 18.0)),
-                                                    );
-                                                    if pin.clicked() {
-                                                        tab.pinned = !tab.pinned;
-                                                    }
-                                                    if ui
-                                                        .add(
-                                                            IconButton::new(
-                                                                icons::CLOSE,
-                                                                t("Common_Close"),
-                                                            )
-                                                            .size(Vec2::new(20.0, 18.0)),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        close = Some(tab.id);
-                                                    }
-                                                    label
-                                                })
-                                                .inner
-                                            })
-                                            .inner
-                                    },
-                                );
-                                let inner = strip.inner;
-                                if inner.clicked() || strip.response.clicked() {
-                                    self.selected = Some(tab.id);
-                                }
-                                if matches!(tab.content, ResultContent::Grid(_)) {
-                                    let this = tab.id;
-                                    // The other grids' titles are only written while the menu
-                                    // is open, never on every frame.
-                                    let tabs = &self.tabs;
-                                    let menu = |ui: &mut Ui| {
-                                        ui.label(
-                                            RichText::new(t("Compare_With"))
-                                                .color(p.ink_muted)
-                                                .size(12.0),
-                                        );
-                                        let mut others =
-                                            grids(tabs).filter(|(id, _)| *id != this).peekable();
-                                        if others.peek().is_none() {
-                                            ui.label(t("Compare_NoOther"));
-                                        }
-                                        for (id, title) in others {
-                                            if ui.button(title).clicked() {
-                                                compare_request = Some((this, id));
-                                                ui.close();
-                                            }
-                                        }
-                                    };
-                                    inner.context_menu(menu);
-                                }
-                            }
-                        });
-                    });
-            });
-        if let Some((a, b)) = compare_request {
-            self.compare(a, b);
-        }
-        if let Some(id) = close {
-            // Closing a grid with unapplied edits drops them; the edits are the user's to keep, so
-            // only the Apply/Revert buttons decide — the close button skips grids with edits.
-            let keep = self.tabs.iter().any(|t| {
-                t.id == id && matches!(&t.content, ResultContent::Grid(g) if g.pending_count() > 0)
-            });
-            if keep {
-                state.notify_simple(
-                    gogosql_abstractions::NotificationSeverity::Warning,
-                    "Grid_DiscardTitle",
-                    Some("Results_CloseHasEdits"),
-                    &[],
-                );
-            } else {
-                if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
-                    tab.close_cursor(state);
-                }
-                self.tabs.retain(|t| t.id != id);
-                if self.selected == Some(id) {
-                    self.selected = self.tabs.last().map(|t| t.id);
-                }
-            }
-        }
-
-        // ---- the tab in front ----------------------------------------------------------------
-        let Some(selected) = self.selected else {
-            return events;
-        };
-        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == selected) else {
-            return events;
-        };
-        let tab_id = tab.id;
-        match &mut tab.content {
-            ResultContent::Grid(g) => {
-                for event in g.show(ui, state) {
-                    match event {
-                        GridEvent::SaveChart(directive) => events.push(PaneEvent::SaveChart {
-                            statement_offset: g.result.statement.start_offset,
-                            statement: g.result.statement.text.clone(),
-                            directive,
-                        }),
-                        GridEvent::OpenSql(sql) => events.push(PaneEvent::OpenSql(sql)),
-                        event => events.push(PaneEvent::Grid { tab: tab_id, event }),
-                    }
-                }
-            }
-            ResultContent::Affected {
-                statement,
-                elapsed,
-                affected,
-            } => cards::affected_rows(ui, statement, *elapsed, *affected),
-            ResultContent::SchemaChange { statement, elapsed } => {
-                cards::schema_change(ui, statement, *elapsed)
-            }
-            ResultContent::Messages {
-                statement,
-                elapsed,
-                messages,
-            } => cards::messages(ui, statement, *elapsed, messages),
-            ResultContent::Error { statement, error } => {
-                if let Some(e) = cards::error(ui, statement, error) {
-                    events.push(PaneEvent::Card(e));
-                }
-            }
-            ResultContent::Plan(plan) => {
-                if let Some(sql) = plan.show(ui, state) {
-                    events.push(PaneEvent::OpenSql(sql));
-                }
-            }
-            ResultContent::Text { statement, text } => {
-                text.poll(ui.ctx());
-                cards::text_result(ui, statement, text);
-            }
-            ResultContent::Statistics(view) => view.show(ui),
-            ResultContent::Compare(view) => view.show(ui, state),
-        }
-        events
     }
 }

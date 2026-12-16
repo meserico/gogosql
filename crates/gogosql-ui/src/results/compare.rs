@@ -555,9 +555,10 @@ impl CompareView {
                         columns.len(),
                     )
                     .header(24.0, |mut h| {
-                        h.col(|_| {});
+                        h.col(|ui| crate::widgets::header_band(ui));
                         for c in columns {
                             h.col(|ui| {
+                                crate::widgets::header_band(ui);
                                 ui.label(RichText::new(&c.name).strong());
                             });
                         }

@@ -7,6 +7,9 @@
 //! what a split of the whole text would give: a window that ends inside a string, a comment or a
 //! routine body only ever affects its last statement. A MySQL `DELIMITER` directive met in a
 //! window is carried too, so the next window splits on the same delimiter.
+//!
+//! Where the server takes whole batches they are sent whole, as from the editor; a batch larger
+//! than the window goes statement by statement, so no script is ever held whole in memory.
 
 use gogosql_abstractions::{
     CancellationToken, ExecutionOptions, ExecutionRequest, GgsResult, StatementInfo,
@@ -14,6 +17,7 @@ use gogosql_abstractions::{
 };
 use gogosql_data::Session;
 use gogosql_sql::Dialect;
+use gogosql_sql::splitter::{self, ScriptRun};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -115,6 +119,8 @@ pub struct StatementStream<R: Read> {
     index: usize,
     /// The delimiter set by the last `DELIMITER` directive handed out.
     delimiter: Option<String>,
+    /// The text starts inside a batch too large to be sent whole.
+    in_large_batch: bool,
     read_bytes: u64,
 }
 
@@ -135,6 +141,7 @@ impl<R: Read> StatementStream<R> {
             line: 0,
             index: 0,
             delimiter: None,
+            in_large_batch: false,
             read_bytes: 0,
         }
     }
@@ -161,7 +168,72 @@ impl<R: Read> StatementStream<R> {
         Ok(())
     }
 
-    fn next_batch(&mut self) -> std::io::Result<Option<Vec<StatementInfo>>> {
+    /// The next window where the server takes whole batches.
+    fn next_batches(&mut self) -> std::io::Result<Option<ScriptRun>> {
+        let dialect = self.dialect.clone();
+        let options = dialect.splitter_options();
+        loop {
+            self.fill()?;
+            let (mut statements, ends) = splitter::split_with_batches(&self.pending, options);
+            // A separator line at the very end may go on in the next window: only one with
+            // something after it has closed its batch for certain.
+            let closed = ends.iter().rposition(|e| e.statements < statements.len());
+            let was_inside = self.in_large_batch;
+            let (cut, loose) = if self.eof {
+                let first = ends.first().map_or(statements.len(), |e| e.statements);
+                (self.pending.len(), if was_inside { first } else { 0 })
+            } else if let Some(last) = closed {
+                statements.truncate(ends[last].statements);
+                self.in_large_batch = false;
+                let loose = if was_inside { ends[0].statements } else { 0 };
+                (ends[last].after, loose)
+            } else if statements.len() >= 2 {
+                let last = statements.pop().map_or(0, |s| s.start_offset);
+                self.in_large_batch = true;
+                (last, statements.len())
+            } else {
+                // One statement larger than the window: read more.
+                self.window = self.window.saturating_mul(2);
+                continue;
+            };
+            let ends = &ends[..closed.filter(|_| !self.eof).map_or(ends.len(), |c| c + 1)];
+            let mut run =
+                splitter::join_batches(&self.pending[..cut], statements, ends, loose, options);
+            self.hand_out(&mut run.statements, cut, 0, 0);
+            if !run.statements.is_empty() {
+                return Ok(Some(run));
+            }
+            if self.eof {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Places `statements` (split from the text still pending, after `prefix` bytes and
+    /// `prefix_lines` lines that are not the script's) in the whole text, and drops the `cut`
+    /// bytes they come from.
+    fn hand_out(
+        &mut self,
+        statements: &mut [StatementInfo],
+        cut: usize,
+        prefix: usize,
+        prefix_lines: usize,
+    ) {
+        for s in statements {
+            s.index = self.index;
+            self.index += 1;
+            s.start_offset = (s.start_offset + self.offset).saturating_sub(prefix);
+            s.start_line = (s.start_line + self.line).saturating_sub(prefix_lines);
+        }
+        self.line += self.pending[..cut].matches('\n').count();
+        self.offset += cut;
+        self.pending.drain(..cut);
+    }
+
+    fn next_batch(&mut self) -> std::io::Result<Option<ScriptRun>> {
+        if self.dialect.splitter_options().whole_batches {
+            return self.next_batches();
+        }
         loop {
             self.fill()?;
             if self.pending.trim().is_empty() {
@@ -186,10 +258,8 @@ impl<R: Read> StatementStream<R> {
             };
             // The splitter says which delimiter is in force where it cuts: a directive inside
             // a string or a comment is never taken for one.
-            let (mut statements, delimiters) = gogosql_sql::splitter::split_with_delimiters(
-                &text,
-                self.dialect.splitter_options(),
-            );
+            let (mut statements, delimiters) =
+                splitter::split_with_delimiters(&text, self.dialect.splitter_options());
             let mut next_delimiter = None;
             let cut = if self.eof {
                 self.pending.len()
@@ -207,27 +277,21 @@ impl<R: Read> StatementStream<R> {
             };
             drop(text);
             let prefix_lines = usize::from(!prefix.is_empty());
-            for s in &mut statements {
-                s.index = self.index;
-                self.index += 1;
-                s.start_offset = (s.start_offset + self.offset).saturating_sub(prefix.len());
-                s.start_line = (s.start_line + self.line).saturating_sub(prefix_lines);
-            }
             self.delimiter = next_delimiter;
-            let consumed = &self.pending[..cut];
-            self.line += consumed.matches('\n').count();
-            self.offset += cut;
-            self.pending.drain(..cut);
+            self.hand_out(&mut statements, cut, prefix.len(), prefix_lines);
             if statements.is_empty() && self.eof {
                 return Ok(None);
             }
-            return Ok(Some(statements));
+            return Ok(Some(ScriptRun {
+                statements,
+                repeats: Vec::new(),
+            }));
         }
     }
 }
 
 impl<R: Read> Iterator for StatementStream<R> {
-    type Item = std::io::Result<Vec<StatementInfo>>;
+    type Item = std::io::Result<ScriptRun>;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.next_batch().transpose()
@@ -262,11 +326,11 @@ pub fn run(
         if cancel.is_cancelled() {
             return Err(gogosql_abstractions::GgsError::Cancelled);
         }
-        let statements = batch.map_err(gogosql_abstractions::GgsError::from)?;
-        let count = statements.len();
+        let script = batch.map_err(gogosql_abstractions::GgsError::from)?;
+        let count = script.statements.len();
         let request = ExecutionRequest {
-            repeats: Vec::new(),
-            statements,
+            repeats: script.repeats,
+            statements: script.statements,
             options: options.clone(),
         };
         let mut failed = false;
@@ -294,14 +358,44 @@ pub fn run(
 mod tests {
     use super::*;
 
+    /// A reader handing over a few bytes at a time, so small windows are really met.
+    struct Trickle<'a>(&'a [u8]);
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(7);
+            self.0.read(&mut buf[..n])
+        }
+    }
+
     fn statements(text: &str, dialect: Arc<dyn Dialect>, window: usize) -> Vec<StatementInfo> {
-        StatementStream::with_window(text.as_bytes(), dialect, window)
-            .flat_map(|b| b.expect("read"))
+        StatementStream::with_window(Trickle(text.as_bytes()), dialect, window)
+            .flat_map(|b| b.expect("read").statements)
             .collect()
     }
 
     fn pg() -> Arc<dyn Dialect> {
         gogosql_provider_postgresql::PostgreSqlDialect::instance()
+    }
+
+    #[test]
+    fn batches_are_sent_whole_unless_larger_than_the_window() {
+        let dialect: Arc<dyn Dialect> = gogosql_provider_sqlserver::SqlServerDialect::instance();
+        let batch = "DECLARE @x int = 1;\nSELECT @x;";
+        let large = "INSERT INTO t VALUES (1);\n".repeat(20);
+        let text = format!("{batch}\nGO\n{batch}\nGO\n{large}GO\n{batch}\nGO\nSELECT 'end'");
+        let whole = statements(&text, dialect.clone(), 64 * 1024);
+        assert_eq!(whole.len(), 5);
+        assert_eq!(whole[0].text, batch);
+        let streamed = statements(&text, dialect, 120);
+        assert_eq!(streamed.iter().filter(|s| s.text == batch).count(), 3);
+        assert_eq!(streamed.len(), 4 + 20, "the large batch goes by statement");
+        for (i, s) in streamed.iter().enumerate() {
+            assert_eq!(s.index, i);
+            assert!(text[s.start_offset..].starts_with(&s.text), "{s:?}");
+            let line = 1 + text[..s.start_offset].matches('\n').count();
+            assert_eq!(s.start_line, line);
+        }
     }
 
     #[test]

@@ -34,6 +34,15 @@ pub fn query_menu(ui: &mut Ui, state: &mut AppState, editor: bool) {
     ) {
         state.send(op(EditorOp::RunInNewTab));
     }
+    let stacked = state.settings.ext.stack_results;
+    let (icon, view) = if stacked {
+        (egui_phosphor::regular::TABS, "Results_ViewTabs")
+    } else {
+        (egui_phosphor::regular::ROWS, "Results_ViewStacked")
+    };
+    if entry(ui, format!("{icon}  {}", t(view)), None, editor) {
+        state.send(op(EditorOp::StackResults(!stacked)));
+    }
     if entry(ui, t("Stats_Title").to_string(), None, editor) {
         state.send(op(EditorOp::ShowStatistics));
     }

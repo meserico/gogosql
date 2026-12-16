@@ -10,7 +10,7 @@ The user interface is an eframe/egui application. `gogosql-app` only calls `gogo
 | `app/work.rs`, `app/work/scope.rs` | Work sessions (tabs, layout, switching, autosave); `scope` keeps each session's own saved connections (one file per session), folders and open connections apart: `AppState::sessions` lists the session in front only, `all_sessions` every one. |
 | `commands.rs` | `AppCommand` (**Command** pattern): every user action as a value, including the phase-2 variants. |
 | `state.rs` | `AppState` (**Facade**): services (sessions, tasks, notifications, error reporter, stores, settings) and the command queue. Every view receives `&mut AppState` and nothing else. |
-| `docking.rs` | egui_dock integration: `Tab` (tool or document), default layout (left 24 %, bottom 26 %), `ShellTabViewer`. |
+| `docking.rs` | egui_dock integration: `Tab` (tool or document), default layout (left 24 %, right 26 %), `ShellTabViewer`. |
 | `documents/` | `Document` trait (**State** pattern) and its implementations: `welcome`, `sql_editor`, `data_editor`. |
 | `editor/` | The SQL text editor widget: `code_editor` (TextEdit + gutter + find/replace + go to line + async completion), `highlight` (colouring from `gogosql_sql::tokenizer`), `text_ops` (pure, tested), `snippets`. |
 | `results/` | Results area: `ResultsPane` (tabs, pinning), `grid` (virtualised editable grid), `cards` (affected rows / schema change / messages / error), `plan`, `value_viewer`, `copy` (TSV/CSV/JSON/Markdown/INSERT). |

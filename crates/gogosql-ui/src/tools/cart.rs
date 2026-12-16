@@ -384,7 +384,7 @@ fn run_script(
     cancel: &CancellationToken,
     log: &mut Vec<String>,
 ) -> GgsResult<()> {
-    for statement in writer.session().dialect().split(sql) {
+    for statement in writer.session().dialect().split_script(sql).statements {
         writer.run(cancel, |c| c.execute(&statement.text, &[]))?;
         log.push(format!("✓ {}", statement.text.lines().next().unwrap_or("")));
     }

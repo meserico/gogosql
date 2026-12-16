@@ -468,6 +468,7 @@ fn rows_table(ui: &mut Ui, m: &Merged) {
             .header(height, |mut header| {
                 for c in &m.columns {
                     header.col(|ui| {
+                        crate::widgets::header_band(ui);
                         ui.label(RichText::new(c).strong());
                     });
                 }

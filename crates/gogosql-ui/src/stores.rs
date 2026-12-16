@@ -16,10 +16,20 @@ use std::sync::Arc;
 /// scripted runs, tests and screenshots), else the platform's. The window and the stdio MCP
 /// server both start from here.
 pub fn app_paths() -> AppPaths {
-    match std::env::var_os("GOGOSQL_DATA_DIR").filter(|d| !d.is_empty()) {
+    match profile_override() {
         Some(dir) => AppPaths::with_user_data_dir(dir),
         None => AppPaths::new(),
     }
+}
+
+/// Where the interface keeps panel sizes and open sections: inside a `GOGOSQL_DATA_DIR` profile,
+/// so a throwaway run neither reads nor changes the user's; else the toolkit's own place.
+pub fn interface_memory_path() -> Option<std::path::PathBuf> {
+    profile_override().map(|dir| std::path::PathBuf::from(dir).join("app.ron"))
+}
+
+fn profile_override() -> Option<std::ffi::OsString> {
+    std::env::var_os("GOGOSQL_DATA_DIR").filter(|d| !d.is_empty())
 }
 
 /// One executed statement as the query history panel shows it.

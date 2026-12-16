@@ -1,19 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <!-- GoGoSql icon for 32 px and below: the same bird, larger, with a thicker beak, on a tile without margin. -->
+  <!-- GoGoSql icon for 25 to 48 px: no feather lines, a thicker beak, a tile without margin. -->
   <defs>
-    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#8B5CF6"/><stop offset="1" stop-color="#4C1DB8"/>
-    </linearGradient>
-    <linearGradient id="wing" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#67F0FF"/><stop offset="1" stop-color="#19C3E6"/>
-    </linearGradient>
+  <linearGradient id="t" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#22314F"/><stop offset="1" stop-color="#0B1020"/></linearGradient>
+  <linearGradient id="b" gradientUnits="userSpaceOnUse" x1="520" y1="390" x2="300" y2="790"><stop offset="0" stop-color="#FFA43A"/><stop offset=".28" stop-color="#FF5F6A"/><stop offset=".52" stop-color="#EE4A90"/><stop offset=".74" stop-color="#B44CE0"/><stop offset="1" stop-color="#4F8DFF"/></linearGradient>
+  <linearGradient id="f" gradientUnits="userSpaceOnUse" x1="200" y1="280" x2="400" y2="530"><stop offset="0" stop-color="#FFB545"/><stop offset=".5" stop-color="#FF6F57"/><stop offset="1" stop-color="#F0468F"/></linearGradient>
+  <linearGradient id="k" gradientUnits="userSpaceOnUse" x1="345" y1="225" x2="440" y2="430"><stop offset="0" stop-color="#C873FF"/><stop offset="1" stop-color="#8A44E0"/></linearGradient>
+  <linearGradient id="d" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3FD8FF"/><stop offset="1" stop-color="#2F7BFF"/></linearGradient>
   </defs>
-  <rect width="1024" height="1024" rx="208" fill="url(#tile)"/>
-  <g transform="translate(512 512) scale(1.0) translate(-520 -508)">
-    <!-- Front wing, back wing, then body, head and beak in one shape. -->
-    <path d="M548 520 C420 490 190 380 104 196 C84 410 216 590 440 650 Z" fill="url(#wing)"/>
-    <path d="M600 440 C566 330 486 190 368 108 C318 238 372 400 508 506 Z" fill="#C4F9FF"/>
-    <path d="M936 262 L722 366 C706 304 646 272 584 288 C510 308 490 384 462 462 C420 580 330 730 196 902 C400 862 640 752 716 566 C736 516 742 474 740 436 Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="34" stroke-linejoin="round"/>
-    <circle cx="632" cy="376" r="34" fill="#4C1DB8"/>
-  </g>
+  <rect width="1024" height="1024" rx="200" fill="url(#t)"/>
+  <rect x="12" y="12" width="1000" height="1000" rx="190" fill="none" stroke="#6E84B0" stroke-width="24" stroke-opacity=".75"/>
+  <g transform="translate(512 512) scale(1.42) translate(-495 -536)">
+  <path d="M574 614.0 A122.0 48 0 0 0 818 614.0 V701.0 A122.0 48 0 0 1 574 701.0 Z" fill="url(#d)"/>
+  <path d="M574 725.0 A122.0 48 0 0 0 818 725.0 V812.0 A122.0 48 0 0 1 574 812.0 Z" fill="url(#d)"/>
+  <ellipse cx="696.0" cy="590" rx="122.0" ry="48" fill="#A5F1FF"/>
+  <path d="M455.4 424.3 C435.5 357.1 395.8 270.5 344.2 225 C324.3 240.1 320.3 281.3 328.3 318.1 C338.2 361.4 370 396.1 413.7 419.9 Z" fill="url(#k)"/>
+  <path d="M441.5 437.3 C389.9 378.8 290.5 309.5 185.3 277 C163.2 275.4 182.3 323.1 199.2 329 C177.9 330.9 202.2 373.4 219 376.6 C198.6 382 228 419.5 244.9 419.9 C225.4 427.7 258.2 460.7 274.7 458.9 C255.6 471.1 295.5 498.8 312.4 493.6 C294.7 510.3 341.4 530.8 358.1 521.7 C350.3 542.3 394 538.2 403.8 523.9 Z" fill="url(#f)" stroke="#121A2E" stroke-width="12" stroke-linejoin="round" paint-order="stroke"/>
+  <path d="M566 462 L674 558" stroke="#FF6A66" stroke-width="16" stroke-linecap="round"/>
+  <path d="M441.5 437.3 C469.3 422.1 485.2 398.3 513 393.9 C542.8 389.6 566.6 409.1 572.6 448.1 C608.3 478.4 648 517 676 559 C640 526 606 500 574.6 480.6 C562.6 508.8 536.8 556.4 493.1 593.2 C457.4 625.7 405.7 651.7 362 664.7 C366 703.7 362 742.7 346.2 786 L341 768 C334 786 322 799 306.4 807.7 L306 772 C300 786 290.5 794.7 274.7 803.4 C294.5 682.1 334.2 595.4 354.1 530.4 C375 490 408 455 441.5 437.3 Z" fill="url(#b)" stroke="#121A2E" stroke-width="12" stroke-linejoin="round" paint-order="stroke"/>
+  <path d="M566 462 L674 558" stroke="#FF6A66" stroke-width="16" stroke-linecap="round"/>
+  <circle cx="534" cy="438" r="13" fill="#121A2E"/></g>
 </svg>

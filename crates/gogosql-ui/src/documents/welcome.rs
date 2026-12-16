@@ -1,12 +1,12 @@
 //! The welcome page: the brand, the one emphasized action (connecting,
-//! which everything else depends on), what else can be done from here, the shortcuts worth
-//! knowing on the first day and the saved connections. A work session with no other tab
+//! which everything else depends on), the saved connections, what else can be done from here and
+//! the shortcuts worth knowing on the first day. A work session with no other tab
 //! always shows it.
 
 use super::{Document, DocumentId};
 use crate::commands::AppCommand;
 use crate::gestures;
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 use crate::icons;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
@@ -63,47 +63,76 @@ const ACTIONS: [Action; 6] = [
     },
 ];
 
+/// The space between two cards, and the width of the block they fill.
+const GAP: f32 = 10.0;
+const CARDS_WIDTH: f32 = 600.0;
+
+/// How many saved connections have a card; the rest are in the Connections panel.
+const CONNECTIONS: usize = 6;
+
+/// One card of a two-column grid: an icon, then what `text` draws; `name` is what it is called
+/// for screen readers.
+fn card(
+    ui: &mut egui::Ui,
+    width: f32,
+    icon: RichText,
+    name: &str,
+    text: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let p = Palette::of(ui.ctx());
+    let (margin, icon_width) = (egui::Margin::symmetric(14, 10), 24.0);
+    let mut frame = egui::Frame::new()
+        .fill(p.surface_raised)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(theme::RADIUS_MD))
+        .inner_margin(margin)
+        .begin(ui);
+    {
+        let ui = &mut frame.content_ui;
+        ui.set_width(width - margin.sum().x);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let icon = egui::Label::new(icon.size(18.0)).selectable(false);
+            ui.add_sized(Vec2::new(icon_width, 20.0), icon);
+            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.vertical(text);
+        });
+    }
+    let response = frame
+        .allocate_space(ui)
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.hovered() || response.has_focus() {
+        frame.frame.stroke.color = p.accent;
+    }
+    frame.paint(ui);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    response
+}
+
 /// Draws the actions as cards, two to a row; the one clicked sends its command.
 fn actions(ui: &mut egui::Ui, state: &mut AppState, p: &Palette, width: f32) {
-    let gap = 10.0;
-    let card_width = (width - gap) / 2.0;
     egui::Grid::new("welcome_actions")
         .num_columns(2)
-        .spacing([gap, gap])
+        .striped(false)
+        .spacing([GAP, GAP])
         .show(ui, |ui| {
             for (i, action) in ACTIONS.iter().enumerate() {
-                let title = t(action.title);
-                let r = egui::Frame::new()
-                    .fill(p.surface_raised)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(CornerRadius::same(theme::RADIUS_MD))
-                    .inner_margin(egui::Margin::symmetric(14, 10))
-                    .show(ui, |ui| {
-                        ui.set_width(card_width - 28.0);
-                        ui.horizontal_top(|ui| {
-                            ui.label(RichText::new(action.icon).size(18.0).color(p.accent));
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(title)
-                                        .family(theme::semibold_family())
-                                        .color(p.ink),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(t(action.hint)).size(12.0).color(p.ink_muted),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                        });
-                    })
-                    .response
-                    .interact(egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let (title, hint) = (t(action.title), t(action.hint));
                 // Named with its explanation: what the card says, and never the same name as
                 // the panel or command it opens.
-                let name = format!("{title}. {}", t(action.hint));
-                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+                let name = format!("{title}. {hint}");
+                let icon = RichText::new(action.icon).color(p.accent);
+                let r = card(ui, (width - GAP) / 2.0, icon, &name, |ui| {
+                    ui.label(
+                        RichText::new(title)
+                            .family(theme::semibold_family())
+                            .color(p.ink),
+                    );
+                    let hint = RichText::new(hint).size(12.0).color(p.ink_muted);
+                    ui.add(egui::Label::new(hint).wrap());
+                });
                 if r.clicked() {
                     state.send((action.command)());
                 }
@@ -112,6 +141,60 @@ fn actions(ui: &mut egui::Ui, state: &mut AppState, p: &Palette, width: f32) {
                 }
             }
         });
+}
+
+/// The saved connections as cards, one click from being open: the name, the engine and the
+/// environment, whose colour the icon has too.
+fn connections(ui: &mut egui::Ui, state: &mut AppState, p: &Palette, width: f32) {
+    // Borrowed, not cloned each frame: only the one clicked is copied.
+    let mut command = None;
+    egui::Grid::new("welcome_connections")
+        .num_columns(2)
+        .striped(false)
+        .spacing([GAP, GAP])
+        .show(ui, |ui| {
+            for (i, descriptor) in state.saved_connections.iter().take(CONNECTIONS).enumerate() {
+                let title = crate::workspace::connection_name(descriptor);
+                let engine = state
+                    .registry
+                    .find(&descriptor.provider_id)
+                    .map(|provider| t(provider.display_name_key()))
+                    .unwrap_or_default();
+                let environment = t(descriptor.environment.key());
+                let colour = p.environment(descriptor.environment);
+                let name = format!("{title}. {engine}, {environment}");
+                let icon = RichText::new(icons::DATABASE).color(colour);
+                let r = card(ui, (width - GAP) / 2.0, icon, &name, |ui| {
+                    let title = RichText::new(title)
+                        .family(theme::semibold_family())
+                        .color(p.ink);
+                    ui.add(egui::Label::new(title).truncate());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(engine).size(12.0).color(p.ink_muted));
+                        widgets::soft_badge(ui, environment, colour);
+                        if descriptor.is_read_only {
+                            widgets::soft_badge(ui, t("Connection_ReadOnlyBadge"), p.warning);
+                        }
+                    });
+                });
+                if r.on_hover_text(t("Connection_Open")).clicked() {
+                    command = Some(AppCommand::Connect(descriptor.clone()));
+                }
+                if i % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+    let count = state.saved_connections.len();
+    if count > CONNECTIONS {
+        ui.add_space(8.0);
+        if ui.link(tf("Welcome_AllConnections", &[&count])).clicked() {
+            command = Some(AppCommand::ShowTool(crate::docking::ToolKind::Connections));
+        }
+    }
+    if let Some(command) = command {
+        state.send(command);
+    }
 }
 
 pub struct WelcomeDocument {
@@ -150,8 +233,10 @@ impl Document for WelcomeDocument {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let width = ui.available_width().min(640.0);
-                let content_height = 820.0;
+                let width = ui.available_width().min(CARDS_WIDTH);
+                let saved = state.saved_connections.len().min(CONNECTIONS);
+                // What the page takes, so that it stands in the middle of a tall window.
+                let content_height = 820.0 + saved.div_ceil(2) as f32 * 74.0;
                 let top = ((ui.available_height() - content_height) * 0.5).max(32.0);
                 ui.add_space(top);
                 ui.vertical_centered(|ui| {
@@ -204,6 +289,17 @@ impl Document for WelcomeDocument {
                         },
                     );
 
+                    if saved > 0 {
+                        ui.add_space(28.0);
+                        ui.label(
+                            RichText::new(t("Connection_Saved"))
+                                .family(theme::semibold_family())
+                                .color(p.ink_muted),
+                        );
+                        ui.add_space(8.0);
+                        connections(ui, state, p, width);
+                    }
+
                     ui.add_space(28.0);
                     ui.label(
                         RichText::new(t("Welcome_WhatYouCanDo"))
@@ -211,7 +307,7 @@ impl Document for WelcomeDocument {
                             .color(p.ink_muted),
                     );
                     ui.add_space(8.0);
-                    actions(ui, state, p, width.min(560.0));
+                    actions(ui, state, p, width);
 
                     ui.add_space(28.0);
                     // The shortcuts worth knowing on the first day.
@@ -221,7 +317,7 @@ impl Document for WelcomeDocument {
                         .corner_radius(CornerRadius::same(16))
                         .inner_margin(egui::Margin::symmetric(22, 18))
                         .show(ui, |ui| {
-                            ui.set_width(width.min(460.0));
+                            ui.set_width(width - 44.0);
                             let rows = [
                                 (gestures::EXECUTE, "Menu_Query_Execute"),
                                 (gestures::EXECUTE_CURRENT, "Menu_Query_ExecuteCurrent"),
@@ -254,58 +350,6 @@ impl Document for WelcomeDocument {
                                     }
                                 });
                         });
-
-                    // Saved connections, one click away.
-                    if !state.saved_connections.is_empty() {
-                        ui.add_space(24.0);
-                        ui.label(
-                            RichText::new(t("Connection_Saved"))
-                                .family(theme::semibold_family())
-                                .color(p.ink_muted),
-                        );
-                        ui.add_space(6.0);
-                        // Borrowed, not cloned each frame: only the one clicked is copied.
-                        let mut chosen = None;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.set_max_width(width);
-                            for descriptor in state.saved_connections.iter().take(6) {
-                                let env = p.environment(descriptor.environment);
-                                // The environment ring is a glyph; the dot inside it is painted at
-                                // the glyph's measured centre, so it stays in the ring whatever the
-                                // padding or font.
-                                let ring = RichText::new(icons::ENVIRONMENT).color(env);
-                                let r = ui.add(
-                                    egui::Button::new((
-                                        ring,
-                                        crate::workspace::connection_name(descriptor),
-                                    ))
-                                    .min_size(Vec2::new(0.0, 28.0)),
-                                );
-                                let glyph_width = ui.fonts_mut(|f| {
-                                    f.layout_no_wrap(
-                                        icons::ENVIRONMENT.to_owned(),
-                                        egui::TextStyle::Button.resolve(ui.style()),
-                                        env,
-                                    )
-                                    .size()
-                                    .x
-                                });
-                                let centre = egui::pos2(
-                                    r.rect.left()
-                                        + ui.spacing().button_padding.x
-                                        + glyph_width / 2.0,
-                                    r.rect.center().y,
-                                );
-                                ui.painter().circle_filled(centre, glyph_width * 0.22, env);
-                                if r.on_hover_text(t("Connection_Open")).clicked() {
-                                    chosen = Some(descriptor.clone());
-                                }
-                            }
-                        });
-                        if let Some(descriptor) = chosen {
-                            state.send(AppCommand::Connect(descriptor));
-                        }
-                    }
                 });
             });
     }

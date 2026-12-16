@@ -598,7 +598,7 @@ impl Document for ViewEditorDocument {
             {
                 format = true;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            widgets::toolbar_end(ui, |ui| {
                 let blocked = self.save_blocked();
                 if ui
                     .add(

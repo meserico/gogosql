@@ -1376,13 +1376,22 @@ impl Session {
             self.follow_dialect(conn, dialect, Some(&statement.text), cancel);
             let failed = failed?;
             if !failed {
-                self.track_transaction(dialect.as_ref(), statement);
+                for part in dialect
+                    .statements_within(std::slice::from_ref(statement))
+                    .iter()
+                {
+                    self.track_transaction(dialect.as_ref(), part);
+                }
                 let every = request.options.commit_every;
                 if every > 0 && (index + 1) % every == 0 {
                     self.commit_batch_part(conn)?;
                 }
             } else {
                 any_failed = true;
+                // A batch that failed may have begun or ended a transaction before that.
+                if dialect.splitter_options().whole_batches && conn.is_alive() {
+                    self.sync_transaction_with_server(conn);
+                }
                 // A dead connection cannot run the next statement either.
                 if !last
                     && (request.options.stop_on_error
@@ -1401,6 +1410,8 @@ impl Session {
     /// Runs one statement, handing each outcome over as soon as it is known; returns whether the
     /// statement failed. Result sets read before a failure are handed over first, then the
     /// messages, then the error: a batch whose second result divides by zero keeps its first grid.
+    /// The results of a batch of several statements are handed over once it has run, each with
+    /// the statement it came from where that is certain ([`batch::owners`]).
     #[allow(clippy::too_many_arguments)]
     fn execute_statement(
         &self,
@@ -1434,6 +1445,32 @@ impl Session {
         let mut messages: Vec<String> = Vec::new();
         let mut result_set_index = 0;
         let mut affected: i64 = 0;
+        let parts = gogosql_sql::splitter::batch_parts(statement, dialect.splitter_options());
+        let mut held: Vec<DriverResult> = Vec::new();
+        let set_of = |statement: &StatementInfo, index: usize, result: DriverResult| {
+            let DriverResult::Rows {
+                columns,
+                rows,
+                truncated,
+                describes_source,
+            } = result
+            else {
+                return None;
+            };
+            let identity = identity::resolve(&columns, describes_source, &self.descriptor, dialect);
+            Some(StatementResult::ResultSet(ResultSet {
+                statement: statement.clone(),
+                elapsed: started.elapsed(),
+                result_set_index: index,
+                columns: result_columns(&columns),
+                rows: Arc::new(RowStore {
+                    rows,
+                    is_truncated: truncated,
+                    cursor: None,
+                }),
+                identity,
+            }))
+        };
 
         let outcome = match self.begin_if_manual(conn, dialect, statement) {
             Err(error) => Err(error),
@@ -1460,37 +1497,15 @@ impl Session {
                     describe_source: true,
                 };
                 let mut on_result = |result: DriverResult| match result {
-                    DriverResult::Rows {
-                        columns,
-                        rows,
-                        truncated,
-                        describes_source,
-                    } => {
-                        if columns.is_empty() {
-                            return;
+                    DriverResult::Affected(n) => affected += n.max(0),
+                    DriverResult::Rows { ref columns, .. } if columns.is_empty() => {}
+                    rows if !parts.is_empty() => held.push(rows),
+                    rows => {
+                        if let Some(set) = set_of(statement, result_set_index, rows) {
+                            emit(set);
+                            result_set_index += 1;
                         }
-                        let identity = identity::resolve(
-                            &columns,
-                            describes_source,
-                            &self.descriptor,
-                            dialect,
-                        );
-                        emit(StatementResult::ResultSet(ResultSet {
-                            statement: statement.clone(),
-                            elapsed: started.elapsed(),
-                            result_set_index,
-                            columns: result_columns(&columns),
-                            rows: Arc::new(RowStore {
-                                rows,
-                                is_truncated: truncated,
-                                cursor: None,
-                            }),
-                            identity,
-                        }));
-                        result_set_index += 1;
                     }
-                    DriverResult::Affected(n) if n > 0 => affected += n,
-                    DriverResult::Affected(_) => {}
                 };
                 let mut on_message = |message: String| messages.push(message);
                 conn.run_streaming(
@@ -1505,13 +1520,51 @@ impl Session {
         };
         let elapsed = started.elapsed();
 
+        let owners = outcome
+            .is_ok()
+            .then(|| batch::owners(&parts, held.len(), dialect))
+            .flatten();
+        for (index, mut result) in held.into_iter().enumerate() {
+            let owner = owners.as_ref().map(|o| o[index]);
+            // The driver describes the first result of what it ran; the others are asked about
+            // one by one, each by its own statement.
+            if let Some(owner) = owner
+                && let DriverResult::Rows {
+                    columns,
+                    describes_source,
+                    ..
+                } = &mut result
+                && !*describes_source
+                && let Some(origins) = conn.describe_result(&owner.text, cancel)
+                && origins.len() == columns.len()
+            {
+                for (column, origin) in columns.iter_mut().zip(origins) {
+                    column.origin = origin;
+                }
+                *describes_source = true;
+            }
+            // A set with its own statement is the first (and only) one of that statement.
+            let (of, position) = owner.map_or((statement, index), |o| (o, 0));
+            if let Some(set) = set_of(of, position, result) {
+                emit(set);
+                result_set_index += 1;
+            }
+        }
+
         if let Err(error) = &outcome
             && (error.is_cancelled() || cancel.is_cancelled())
         {
             return Err(GgsError::Cancelled);
         }
 
-        if outcome.is_ok() && result_set_index == 0 {
+        // A batch can return rows and change data too: both are told.
+        let changed = !parts.is_empty()
+            && (affected > 0
+                || matches!(
+                    statement.kind,
+                    StatementKind::SchemaChange | StatementKind::DataModification
+                ));
+        if outcome.is_ok() && (result_set_index == 0 || changed) {
             // No result set means the statement changed data or schema. Which of the two comes from
             // the statement's own keyword: drivers disagree on what they report for DDL.
             emit(if statement.kind == StatementKind::SchemaChange {
@@ -1537,23 +1590,36 @@ impl Session {
         match outcome {
             Ok(()) => Ok(false),
             Err(error) => {
+                let (statement, error) = self.translate(statement, &parts, &error);
                 emit(StatementResult::Error {
                     statement: statement.clone(),
                     elapsed,
-                    error: self.translate(statement, &error),
+                    error,
                 });
                 Ok(true)
             }
         }
     }
 
-    fn translate(&self, statement: &StatementInfo, error: &GgsError) -> ErrorDetail {
+    /// The error for the user and the statement it is about: the one of the batch's `parts` the
+    /// engine's position falls in, else the whole `statement`.
+    fn translate<'a>(
+        &self,
+        statement: &'a StatementInfo,
+        parts: &'a [StatementInfo],
+        error: &GgsError,
+    ) -> (&'a StatementInfo, ErrorDetail) {
         let mut detail = self.translators.translate_statement_failure(error);
-        detail.statement_text = Some(statement.text.clone());
         // The engine's position is inside the statement; the editor wants it in the buffer.
-        detail.statement_offset =
-            Some(statement.start_offset + detail.statement_offset.unwrap_or(0));
-        detail
+        let position = detail
+            .statement_offset
+            .map(|offset| statement.start_offset + offset);
+        let failed = position
+            .and_then(|at| batch::part_at(parts, at))
+            .unwrap_or(statement);
+        detail.statement_text = Some(failed.text.clone());
+        detail.statement_offset = Some(position.unwrap_or(failed.start_offset));
+        (failed, detail)
     }
 
     /// Runs one statement outside [`Session::execute`] (an MCP client's statement) under the
@@ -3002,6 +3068,7 @@ pub fn read_only_refusal(statement: &StatementInfo) -> ErrorDetail {
     detail
 }
 
+mod batch;
 mod databases;
 pub use databases::DatabaseHold;
 

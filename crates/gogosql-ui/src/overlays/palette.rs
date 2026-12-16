@@ -81,6 +81,9 @@ fn commands() -> Vec<CommandEntry> {
         (ph::SQUARES_FOUR, "Menu_View_ResetLayout", || {
             AppCommand::ResetLayout
         }),
+        (ph::SQUARES_FOUR, "PanelLayouts_Title", || {
+            AppCommand::PanelLayout(crate::commands::PanelLayoutAction::Manage)
+        }),
         (ph::TREE_VIEW, "Menu_View_ObjectExplorer", || {
             AppCommand::ShowTool(ToolKind::Explorer)
         }),

@@ -26,6 +26,22 @@ pub enum ExecuteScope {
     Script,
 }
 
+/// What to do with the user's named panel layouts. The default one is not among them: it is
+/// brought back by [`AppCommand::ResetLayout`] and never changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelLayoutAction {
+    /// Keeps the panels as they are now under this name, replacing a layout that has it.
+    Save(String),
+    Apply(String),
+    Rename {
+        from: String,
+        to: String,
+    },
+    Delete(String),
+    /// Opens the window that manages them.
+    Manage,
+}
+
 /// What a scope of the ER diagram covers.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ErScope {
@@ -249,6 +265,8 @@ pub enum AppCommand {
     /// Switches the object explorer's layout, saves it and brings the explorer forward.
     SetExplorerLayout(gogosql_abstractions::ExplorerLayout),
     ResetLayout,
+    /// Saves, restores or changes a named arrangement of the tool panels.
+    PanelLayout(PanelLayoutAction),
     ShowPreferences,
     ShowAbout,
     /// A step of updating the application (Help → Check for updates, the update card).
@@ -389,6 +407,7 @@ impl AppCommand {
             Self::ListenNotify(_) => "ListenNotify",
             Self::SetExplorerLayout(_) => "SetExplorerLayout",
             Self::ResetLayout => "ResetLayout",
+            Self::PanelLayout(_) => "PanelLayout",
             Self::ShowPreferences => "ShowPreferences",
             Self::ShowAbout => "ShowAbout",
             Self::Update(_) => "Update",

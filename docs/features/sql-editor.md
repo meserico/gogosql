@@ -8,11 +8,13 @@ helps while typing with completion, hover cards, templates, folding and multiple
 
 ## Running statements
 
-Run the statement under the caret, the selection, or the whole script. Each statement's outcome
-appears in the results area as soon as it finishes, so a long script fills in tab by tab.
+Run the statement under the caret, the selection, or the whole script. Outcomes appear in the
+results area as soon as they are known, so a long script fills in as it runs.
 
 - **Where:** Query menu, editor header buttons: **Execute (F5)** is the one filled (orange)
-  button of the toolbar, with a filled play glyph; **Explain query** beside it is outlined in
+  button of the toolbar, with a filled play glyph; the arrow beside it (**Other ways to run**)
+  opens Execute current statement, Execute whole script, Execute selection and Run in a new
+  results tab; **Explain query** beside it is outlined in
   violet. The editor colours keywords (semi-bold), functions, types, strings, numbers,
   parameters (`:id`, `@name`, `$1`, `?`) and comments (italic).
 - **How:**
@@ -22,8 +24,16 @@ appears in the results area as soon as it finishes, so a long script fills in ta
   | Execute | F5 | the selection, or the whole script when nothing is selected |
   | Execute selection | Ctrl+F5 | only the selected text |
   | Execute current statement | Ctrl+Enter | the statement under the caret |
-  | Execute whole script | Ctrl+Shift+Enter | every statement in the editor |
+  | Execute whole script | Ctrl+Shift+Enter | the whole text, whatever is selected |
   | Cancel execution | Shift+F5 | stops the run |
+
+- **How a script is sent:** SQL Server gets it batch by batch, each one whole, divided only at
+  `GO` lines: variables, `IF`, `WHILE` and `TRY` span its statements, and after an error the
+  server decides whether the batch goes on. `GO n` runs its batch n times. An object that must be
+  alone in its batch (`CREATE VIEW`, `CREATE PROCEDURE`…) gets one of its own even without `GO`.
+  The other engines get the statements one after the other. Script files, scheduled scripts,
+  reports, dashboards and start-up SQL follow the same rule; in a script file, a batch larger
+  than 4 MB goes statement by statement. Execute current statement always sends one statement.
 
 - The statement that Ctrl+Enter would run is underlined in the editor as the caret moves.
 - The connection list in the editor header ignores a new choice while a run or an EXPLAIN is
@@ -79,14 +89,37 @@ Controls what a script does when a statement fails and how often it commits.
 - **How:**
   - "Stop at the first error" (on by default); off, the error is recorded and the script goes on.
   - "Commit every N statements": in manual-commit mode only; 0 leaves the transaction to you.
+  On SQL Server both count batches, the unit the server runs.
+
+## Results in tabs or one under the other
+The results of a run are shown one at a time, in tabs, or all together, stacked in the order they
+arrived with one scroll bar at the side.
+
+![Results one under the other](../screenshots/26-results-stacked.png)
+
+- **Where:** the two buttons at the right end of the results area, **Results one under the other**
+  and **Results in tabs**; Query menu; Preferences > Results > **Results one under the other**.
+- **How:** stacked, each result is as tall as its rows need, up to three quarters of the area; a
+  longer one scrolls inside. A click in a result selects it: the one toolbar on top acts on the
+  grid selected last, whose name is beside the buttons.
+- **Notes:** the choice holds for every editor and is remembered. Switching loses nothing: rows
+  loaded, edits and the result in front stay. A new run starts from the top, and the first error
+  is scrolled into view.
 
 ## Results tabs, titles and pinning
 
-Every statement result gets its own tab: a grid, rows affected, a schema change, messages or an
-error card that links back to the statement.
+A script gets a tab per grid and one **Script outcome** tab for everything else. A single
+statement shows its own outcome: a grid, rows affected, a schema change, messages or an error
+card that links back to the statement.
 
 - **Where:** results area under the editor; Query > Run in a new results tab.
 - **How:**
+  - "Script outcome" has a line per outcome (rows affected, schema changes, messages, errors),
+    each with a link to its statement, and Copy for all of them. The first error also opens its
+    card in front; the later ones are only in this list.
+  - The grids of a SQL Server batch can be edited, read further and exported when each belongs
+    for certain to one plain query of the batch. With variables or control flow, "Load more" and
+    Export run the batch again only when it changes nothing; otherwise they say so.
   - A `-- title: Monthly totals` comment above a statement names its result tab.
   - A messages tab lays out only the lines in view (each on one line, the whole message on
     hover), so a batch printing tens of thousands of messages stays smooth. A command keeps

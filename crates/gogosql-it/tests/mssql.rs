@@ -94,6 +94,86 @@ fn grid_edit_implicit_transaction_is_pending() {
     assert_eq!(names[1][0].as_deref(), Some("two"));
 }
 
+/// A script reaches the server batch by batch: variables, IF and TRY span its statements, `GO n`
+/// repeats, each plain query's grid keeps its own statement (and stays editable), and every
+/// error of a batch is told, the first at its own line.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn grid_edit_script_runs_by_batch() {
+    use gogosql_abstractions::StatementResult as R;
+    let s = session();
+    let t = table(&s, "script_batch");
+    let sets = |results: &[R]| -> Vec<gogosql_abstractions::ResultSet> {
+        results
+            .iter()
+            .filter_map(|r| match r {
+                R::ResultSet(set) => Some(set.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let out = run(
+        &s,
+        &format!(
+            "DECLARE @n int = 2;\nIF @n > 1\nBEGIN\n  SET @n = @n + 1;\nEND;\n\
+             BEGIN TRY\n  SELECT name FROM {t} WHERE id = @n;\nEND TRY\nBEGIN CATCH\n  THROW;\nEND CATCH;"
+        ),
+    );
+    let found = sets(&out);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].rows.rows[0][0].to_string(), "three");
+
+    let out = run(
+        &s,
+        &format!(
+            "UPDATE {t} SET qty = qty + 1;\nSELECT * FROM {t};\nSELECT id, name FROM {t};\nGO 2"
+        ),
+    );
+    let found = sets(&out);
+    assert_eq!(found.len(), 4);
+    assert_eq!(found[1].statement.text, format!("SELECT id, name FROM {t}"));
+    assert_eq!(found[1].statement.start_line, 3);
+    assert!(found[0].identity.is_editable(), "{:?}", found[0].identity);
+    assert!(found[1].identity.is_editable(), "{:?}", found[1].identity);
+    let changed: i64 = out
+        .iter()
+        .map(|r| match r {
+            R::AffectedRows { affected_rows, .. } => *affected_rows,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(changed, 6, "three rows, twice");
+
+    let out = execute(
+        &s,
+        &format!(
+            "SELECT 1 AS a;\nUPDATE {t} SET qty = -1;\nINSERT INTO {t} VALUES (1, N'x', 1, N'z');\nSELECT 2 AS b;"
+        ),
+    );
+    assert_eq!(sets(&out).len(), 2, "the batch goes on after an error");
+    let line = out.iter().find_map(|r| match r {
+        R::Error { statement, .. } => Some(statement.start_line),
+        _ => None,
+    });
+    assert_eq!(line, Some(2));
+    let told = out.iter().any(|r| {
+        matches!(r, R::Messages { messages, .. } if messages.iter().any(|m| m.starts_with("2627")))
+    });
+    assert!(told, "the second error is a message: {out:?}");
+
+    // A transaction left open by a batch is pending; a MERGE alone keeps its semicolon.
+    run(&s, &format!("BEGIN TRAN;\nDELETE FROM {t} WHERE id = 3;"));
+    assert!(s.has_pending_transaction());
+    s.rollback().expect("rollback");
+    run(
+        &s,
+        &format!(
+            "MERGE {t} AS d USING (SELECT 3 AS id) AS o ON d.id = o.id WHEN MATCHED THEN DELETE;"
+        ),
+    );
+    assert_eq!(rows(&s, &format!("SELECT id FROM {t}")).len(), 2);
+}
+
 /// A result read page by page through the cursor stays editable (its table has a key).
 #[test]
 #[ignore = "needs SQL Server (scripts/integration-tests.py)"]

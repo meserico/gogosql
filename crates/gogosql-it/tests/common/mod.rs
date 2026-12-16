@@ -44,10 +44,10 @@ pub fn open(provider: Arc<dyn DatabaseProvider>, parameters: &[(&str, String)]) 
 
 /// Runs a script through the session as the editor would; the outcomes, errors included.
 pub fn execute(session: &Session, sql: &str) -> Vec<StatementResult> {
-    let statements = session.dialect().split(sql);
+    let script = session.dialect().split_script(sql);
     let request = ExecutionRequest {
-        repeats: Vec::new(),
-        statements,
+        repeats: script.repeats,
+        statements: script.statements,
         options: ExecutionOptions {
             stop_on_error: true,
             ..ExecutionOptions::default()

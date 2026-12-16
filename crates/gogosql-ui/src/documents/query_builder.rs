@@ -814,6 +814,9 @@ fn catalogue_node(
         })
 }
 
+/// Below this width the SQL goes under the diagram instead of beside it.
+const SQL_BELOW: f32 = 1100.0;
+
 /// The builder document.
 pub struct QueryBuilderDocument {
     id: DocumentId,
@@ -1658,6 +1661,77 @@ impl QueryBuilderDocument {
         changed
     }
 
+    /// The query as SQL, in at most `share` of the height left.
+    fn sql_text(&self, ui: &mut Ui, share: f32) {
+        ui.label(RichText::new(t("Query_Sql")).family(theme::semibold_family()));
+        egui::ScrollArea::vertical()
+            .id_salt(("qb_sql_scroll", self.id))
+            .max_height(ui.available_height() * share)
+            .show(ui, |ui| {
+                // Read-only, borrowed rather than copied each frame; egui keeps the laid-out
+                // text while it does not change.
+                let mut sql: &str = &self.sql;
+                widgets::name_field(
+                    ui.add(
+                        egui::TextEdit::multiline(&mut sql)
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .interactive(true),
+                    ),
+                    t("Query_Sql"),
+                );
+            });
+    }
+
+    /// What goes with the SQL: joins, HAVING, combined queries and warnings.
+    fn sql_details(&mut self, ui: &mut Ui) -> bool {
+        let p = Palette::of(ui.ctx());
+        let mut changed = false;
+        changed |= self.joins_list(ui);
+        ui.add_space(6.0);
+        changed |= self.having_and_unions(ui);
+        if !self.load_notes.is_empty() {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "{}  {}",
+                    icons::WARNING,
+                    t("Query_Load_Unsupported")
+                ))
+                .color(p.warning)
+                .size(12.0),
+            );
+            for note in &self.load_notes {
+                ui.add(egui::Label::new(RichText::new(note).monospace().size(11.0)).wrap());
+            }
+        }
+        if self.catalogue_skipped > 0 {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{}  {}",
+                        icons::WARNING,
+                        tf("Query_CatalogueSkipped", &[&self.catalogue_skipped])
+                    ))
+                    .color(p.warning)
+                    .size(12.0),
+                )
+                .wrap(),
+            );
+        }
+        for warning in &self.warnings {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("{}  {warning}", icons::WARNING))
+                        .color(p.warning)
+                        .size(12.0),
+                )
+                .wrap(),
+            );
+        }
+        changed
+    }
+
     fn grid(&mut self, ui: &mut Ui) -> bool {
         let p = Palette::of(ui.ctx());
         let mut changed = false;
@@ -2014,7 +2088,7 @@ impl Document for QueryBuilderDocument {
             if widgets::button(ui, Some(icons::OPEN), t("Query_LoadSql")).clicked() {
                 self.load_sql = Some(self.sql.clone());
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            widgets::toolbar_end(ui, |ui| {
                 let has_sql = !self.sql.is_empty();
                 if ui
                     .add(AccentButton::new(t("Query_Run")).run().enabled(has_sql))
@@ -2040,84 +2114,44 @@ impl Document for QueryBuilderDocument {
             });
         });
 
+        let width = ui.available_width();
         egui::Panel::left(Id::unique(("qb_left", self.id)))
             .resizable(true)
-            .default_size(220.0)
+            .default_size((width * 0.24).clamp(160.0, 220.0))
             .frame(
                 egui::Frame::new()
                     .fill(p.surface)
                     .inner_margin(Margin::same(8)),
             )
             .show(ui, |ui| self.tables_panel(ui, state));
-        egui::Panel::right(Id::unique(("qb_sql", self.id)))
+        // The SQL stands beside the diagram, or under it when there is no room for both.
+        let narrow = width < SQL_BELOW;
+        let sql_panel = if narrow {
+            egui::Panel::bottom(Id::unique(("qb_sql_below", self.id)))
+                .default_size(ui.available_height() * 0.3)
+        } else {
+            egui::Panel::right(Id::unique(("qb_sql", self.id))).default_size(320.0)
+        };
+        sql_panel
             .resizable(true)
-            .default_size(320.0)
             .frame(
                 egui::Frame::new()
                     .fill(p.surface)
                     .inner_margin(Margin::same(8)),
             )
             .show(ui, |ui| {
-                ui.label(RichText::new(t("Query_Sql")).family(theme::semibold_family()));
-                egui::ScrollArea::vertical()
-                    .id_salt(("qb_sql_scroll", self.id))
-                    .max_height(ui.available_height() * 0.6)
-                    .show(ui, |ui| {
-                        // Read-only, borrowed rather than copied each frame; egui keeps the laid-out
-                        // text while it does not change.
-                        let mut sql: &str = &self.sql;
-                        widgets::name_field(
-                            ui.add(
-                                egui::TextEdit::multiline(&mut sql)
-                                    .code_editor()
-                                    .desired_width(f32::INFINITY)
-                                    .interactive(true),
-                            ),
-                            t("Query_Sql"),
-                        );
+                if narrow {
+                    ui.columns(2, |sides| {
+                        self.sql_text(&mut sides[0], 1.0);
+                        egui::ScrollArea::both()
+                            .id_salt(("qb_details", self.id))
+                            .auto_shrink([false, false])
+                            .show(&mut sides[1], |ui| changed |= self.sql_details(ui));
                     });
-                ui.add_space(6.0);
-                changed |= self.joins_list(ui);
-                ui.add_space(6.0);
-                changed |= self.having_and_unions(ui);
-                if !self.load_notes.is_empty() {
+                } else {
+                    self.sql_text(ui, 0.6);
                     ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "{}  {}",
-                            icons::WARNING,
-                            t("Query_Load_Unsupported")
-                        ))
-                        .color(p.warning)
-                        .size(12.0),
-                    );
-                    for note in &self.load_notes {
-                        ui.add(egui::Label::new(RichText::new(note).monospace().size(11.0)).wrap());
-                    }
-                }
-                if self.catalogue_skipped > 0 {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "{}  {}",
-                                icons::WARNING,
-                                tf("Query_CatalogueSkipped", &[&self.catalogue_skipped])
-                            ))
-                            .color(p.warning)
-                            .size(12.0),
-                        )
-                        .wrap(),
-                    );
-                }
-                for warning in &self.warnings {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{}  {warning}", icons::WARNING))
-                                .color(p.warning)
-                                .size(12.0),
-                        )
-                        .wrap(),
-                    );
+                    changed |= self.sql_details(ui);
                 }
             });
         let available = ui.available_height();

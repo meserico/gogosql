@@ -26,6 +26,8 @@ pub enum EditorOp {
     InsertUuid,
     DuplicateLine,
     RunInNewTab,
+    /// Show the results one under the other (or in tabs), in every editor from now on.
+    StackResults(bool),
     ExplainWith(PlanOptions),
     ExpandStar,
     SuggestJoins,

@@ -1,5 +1,5 @@
 """Every icon derived from the masters in assets/icon/ exists, the large versions agree with
-one another, and the small sizes come from the small master."""
+one another, and the smallest sizes come from the tiny master."""
 import sys
 import unittest
 from pathlib import Path
@@ -17,7 +17,8 @@ def at256(source):
 
 class IconsTest(unittest.TestCase):
     def test_all_exist(self):
-        for path in [*icons.PNGS, *icons.SMALL_PNGS, icons.ICNS, icons.ICO, icons.MASTER, icons.SMALL_MASTER]:
+        masters = [icons.MASTER, icons.SMALL_MASTER, icons.TINY_MASTER]
+        for path in [*icons.PNGS, *icons.TINY_PNGS, icons.ICNS, icons.ICO, *masters]:
             self.assertTrue(path.is_file(), path)
 
     def test_same_picture(self):
@@ -38,14 +39,14 @@ class IconsTest(unittest.TestCase):
         self.assertLess(mean, 3, path)
         self.assertLess(worst, 80, path)
 
-    def test_small_sizes_from_small_master(self):
-        """Each small file looks more like the 16 px Linux icon than like the large master."""
+    def test_tiny_sizes_from_tiny_master(self):
+        """Each tiny file looks more like the 16 px Linux icon than like the large master."""
         small = at256(icons.ROOT / "installer/linux/icons/16.png")
         large = at256(icons.UI / "gogosql-256.png")
         ico = Image.open(icons.ICO)
         ico.size = (16, 16)
-        files = [p for p, size in icons.PNGS.items() if size <= icons.SMALL_MAX]
-        for name, img in [("ico 16", ico), *((p.name, Image.open(p)) for p in [*files, *icons.SMALL_PNGS])]:
+        files = [p for p, size in icons.PNGS.items() if size <= icons.TINY_MAX]
+        for name, img in [("ico 16", ico), *((p.name, Image.open(p)) for p in [*files, *icons.TINY_PNGS])]:
             img = at256(img.convert("RGBA").resize((16, 16), Image.LANCZOS))
             large16 = at256(large.resize((16, 16), Image.LANCZOS))
             self.assertLess(mean_diff(img, small), mean_diff(img, large16), name)

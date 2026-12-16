@@ -238,6 +238,7 @@ impl Section {
                 "Settings_NullText",
                 "Settings_ThousandsSeparator",
                 "Settings_ZebraRows",
+                "Results_ViewStacked",
                 "Settings_ColorByType",
             ],
             Self::Execution => &["Settings_StatementTimeout", "Settings_WarnUnbounded"],
@@ -395,6 +396,7 @@ pub fn section_ui(
                 t("Settings_ThousandsSeparator"),
             );
             f.check(ui, &mut ext.zebra_rows, t("Settings_ZebraRows"));
+            f.check(ui, &mut ext.stack_results, t("Results_ViewStacked"));
             f.check(ui, &mut ext.color_by_type, t("Settings_ColorByType"));
         }),
         Section::Execution => card(ui, None, |ui| {

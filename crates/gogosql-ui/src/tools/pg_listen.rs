@@ -304,6 +304,7 @@ impl PgListenTool {
                     "PgListen_Payload",
                 ] {
                     h.col(|ui| {
+                        crate::widgets::header_band(ui);
                         ui.strong(t(key));
                     });
                 }

@@ -43,7 +43,7 @@ impl SqlcmdScript {
         let mut repeats = Vec::new();
         for batch in &self.batches {
             let first = statements.len();
-            statements.extend(dialect.split(&batch.text));
+            statements.extend(dialect.split_script(&batch.text).statements);
             let count = statements.len() - first;
             if batch.repeat > 1 && count > 0 {
                 repeats.push(StatementRepeat {

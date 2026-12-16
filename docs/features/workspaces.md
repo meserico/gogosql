@@ -44,11 +44,12 @@ The start screen and the place where sessions are managed.
 ## Welcome tab
 - **Where:** a work session with no other tab: at the first start, in a new session, and as soon
   as the last tab of a session is closed. Help > Welcome… shows the explorer layouts instead.
-- **How:** the logo, **New connection…** (the one emphasized action) and **New query**; **What
+- **How:** the logo, **New connection…** (the one emphasized action) and **New query**; the
+  **Saved connections** of the session as cards, up to six, each with its engine and environment,
+  opened with a click (**All connections** shows the rest in the Connections panel); **What
   you can do**: cards that each say what they do and open it with a click: **Open a script**
   (File > Open), **Open anything** (Ctrl+P), **Query history**, **Work sessions**, **Import
-  connections** and **Preferences**; the shortcuts worth knowing on the first day; and up to six
-  saved connections of the session, one click to open each.
+  connections** and **Preferences**; and the shortcuts worth knowing on the first day.
 - **Notes:** closing the welcome tab while it is the only one opens it again: a session always
   shows a tab.
 
@@ -170,6 +171,32 @@ The start screen and the place where sessions are managed.
   kill never leaves half a file) included. A kept cart or explorer file that cannot be read is
   reported ("The kept deployment cart could not be read…", "The explorer preferences could not
   be read…").
+
+## Where the tool panels are
+- **By default:** Sessions, Object explorer and Connections in the left column; Properties, Task
+  center, Notifications, Messages and Query history in the right one, whatever the layout of the
+  object explorer. The editor and its results have the whole height between them.
+- When the tabs of a panel group or of the documents do not fit, an arrow at each end of the bar
+  (**Scroll tabs left**, **Scroll tabs right**) moves along them, as its scroll bar and the mouse
+  wheel do; a tab that comes to the front is brought into view.
+- **Notes:** a panel closed and shown again goes back to its column. A session saved with another
+  arrangement keeps it; View > **Reset layout** brings the default back.
+
+## Named panel layouts
+
+![Manage layouts](../screenshots/27-panel-layouts.png)
+Keep the panels as you arranged them under a name, and put them back at any time.
+
+- **Where:** View > **Panel layouts**; Open anything (Ctrl+P) > Panel layouts.
+- **How:**
+  - **Save current layout as…** asks for a name and keeps where every panel is, its size, and
+    which are minimized or closed.
+  - Choosing a layout in the submenu arranges the panels that way around the open tabs.
+  - **Manage layouts…** lists them all: **Apply**, **Replace with the current layout**,
+    **Rename layout** and **Delete layout** (the last asks first, as replacing does).
+- **Notes:** **Default** is built in: it can be applied, never changed or deleted, and no layout
+  can take its name. Layouts belong to you, not to a session: every session can use them. They are
+  saved, and exported, with the preferences.
 
 ## Minimized tool panels
 - **Where:** the tabs of the tool panels (Object explorer, Connections, Sessions, Properties,

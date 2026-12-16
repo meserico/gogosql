@@ -323,7 +323,8 @@ Copies tables from one connection to another, of the same engine or a different 
   and report them" every statement is tried and the dialog ends with "N succeeded, M failed" and
   the errors. A file up to 1 MB is shown in the dialog and can be edited before it runs; a
   larger one shows "Large script (… MB): only the first 64 KB are shown", read-only, and runs
-  straight from the file a few MB at a time, statement by statement, with a progress bar
+  straight from the file a few MB at a time, statement by statement (on SQL Server batch by
+  batch), with a progress bar
   ("N statements run · P%") and Cancel. Copy and Open in editor are disabled for it. In every "run" dialog Open in editor is disabled while the statements run,
   so the run is never cut half-way.
 - **Notes:** not available on read-only connections. The run log keeps the first 500 and the

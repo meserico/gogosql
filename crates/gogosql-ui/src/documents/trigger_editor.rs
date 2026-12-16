@@ -362,7 +362,7 @@ impl Document for TriggerEditorDocument {
             {
                 format = true;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            widgets::toolbar_end(ui, |ui| {
                 let blocked = self.save_blocked();
                 let button = ui
                     .add(

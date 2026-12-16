@@ -41,6 +41,45 @@ enum Emphasis {
     Run,
 }
 
+/// The arrow attached to the right of a Run button: a menu named `name` with the other ways to
+/// run. Draw it right after an [`AccentButton::joined`], with no more than a hairline between.
+pub fn run_menu(ui: &mut Ui, name: &str, enabled: bool, add: impl FnOnce(&mut Ui)) {
+    let p = Palette::of(ui.ctx());
+    let size = Vec2::new(22.0, theme::CONTROL_HEIGHT);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    let mut radius = CornerRadius::same(theme::RADIUS_SM);
+    (radius.nw, radius.sw) = (0, 0);
+    let ink = if enabled {
+        let lit = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response))
+            || response.hovered();
+        let fill = if lit { p.run_hover } else { p.run };
+        ui.painter().rect_filled(rect, radius, fill);
+        p.on_run
+    } else {
+        let edge = Stroke::new(theme::STROKE_HAIRLINE, p.border);
+        ui.painter()
+            .rect_stroke(rect, radius, edge, StrokeKind::Inside);
+        p.ink_disabled
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        egui_phosphor::regular::CARET_DOWN,
+        FontId::proportional(12.0),
+        ink,
+    );
+    let response = response.on_hover_text(name);
+    if enabled {
+        egui::Popup::menu(&response).show(add);
+    }
+}
+
 /// The one filled button of a view: a dialog's confirm or, with [`AccentButton::run`], Run.
 pub struct AccentButton<'a> {
     icon: Option<&'a str>,
@@ -48,6 +87,8 @@ pub struct AccentButton<'a> {
     enabled: bool,
     min_width: f32,
     emphasis: Emphasis,
+    /// Its right side is straight: a [`run_menu`] is attached to it.
+    joined: bool,
 }
 
 impl<'a> AccentButton<'a> {
@@ -58,7 +99,13 @@ impl<'a> AccentButton<'a> {
             enabled: true,
             min_width: 0.0,
             emphasis: Emphasis::Primary,
+            joined: false,
         }
+    }
+    /// For a button followed by its [`run_menu`].
+    pub fn joined(mut self) -> Self {
+        self.joined = true;
+        self
     }
     pub fn icon(mut self, icon: &'a str) -> Self {
         self.icon = Some(icon);
@@ -123,7 +170,10 @@ impl Widget for AccentButton<'_> {
                 self.enabled && response.hovered(),
                 crate::motion::Speed::Quick,
             );
-            let radius = CornerRadius::same(theme::RADIUS_SM);
+            let mut radius = CornerRadius::same(theme::RADIUS_SM);
+            if self.joined {
+                (radius.ne, radius.se) = (0, 0);
+            }
             let painter = ui.painter();
             let fg = if !self.enabled {
                 // Disabled: no fill, the outline and the disabled ink.
@@ -354,13 +404,16 @@ pub fn toolbar_frame(p: &Palette) -> Frame {
         .inner_margin(Margin::symmetric(theme::SPACE_2 as i8, 6))
 }
 
-/// Paints the toolbar's bottom border once the toolbar has been laid out.
+/// A toolbar: one row, or more when the panel is too narrow for its controls (none is ever cut
+/// off). Its bottom border is painted once it has been laid out. A control made of several
+/// parts (a combo box) asks for its width first with [`toolbar_room`]; what belongs at the far
+/// end goes through [`toolbar_end`].
 pub fn toolbar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     let p = Palette::of(ui.ctx());
     let response = toolbar_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = theme::SPACE_1;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(theme::SPACE_1, theme::SPACE_1);
             add(ui);
         });
     });
@@ -368,6 +421,48 @@ pub fn toolbar(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.painter().line_segment(
         [r.left_bottom(), r.right_bottom()],
         Stroke::new(1.0, p.border),
+    );
+}
+
+/// Starts a new row of the toolbar when less than `width` is left in this one.
+pub fn toolbar_room(ui: &mut Ui, width: f32) {
+    if ui.available_size_before_wrap().x < width {
+        ui.end_row();
+    }
+}
+
+/// The controls at the far end of a toolbar: against the right edge when they fit in the row,
+/// else in order on the next one. Their width is measured as they are drawn, since it changes
+/// with the language.
+pub fn toolbar_end(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let id = ui.scope_id().with("toolbar_end");
+    let room = ui.available_size_before_wrap().x;
+    if ui.data(|d| d.get_temp::<f32>(id)).is_some_and(|w| w > room) {
+        ui.end_row();
+        add(ui);
+        return;
+    }
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    let width = ui.with_layout(layout, add).response.rect.width();
+    ui.data_mut(|d| d.insert_temp(id, width));
+    if width > room {
+        // Laid out again before anything is shown.
+        ui.ctx().request_discard("toolbar controls do not fit");
+    }
+}
+
+/// The band behind a table's header cell, with the line that parts it from the rows; first thing
+/// in the cell. It covers the gap between the columns too.
+pub fn header_band(ui: &Ui) {
+    let p = Palette::of(ui.ctx());
+    let gap = ui.spacing().item_spacing.x * 0.5;
+    let rect = ui.max_rect().expand2(Vec2::new(gap, 0.0));
+    let clip = ui.clip_rect().expand2(Vec2::new(gap, 0.0));
+    let painter = ui.painter().with_clip_rect(clip);
+    painter.rect_filled(rect, CornerRadius::ZERO, p.grid_header);
+    painter.line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        Stroke::new(1.0, p.grid_header_line),
     );
 }
 

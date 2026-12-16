@@ -307,7 +307,7 @@ pub fn after_connect(
     }
     let startup = descriptor.parameter(opts::STARTUP_SQL, "");
     if !startup.trim().is_empty() {
-        for statement in dialect.split(&startup) {
+        for statement in dialect.split_script(&startup).statements {
             conn.execute(&statement.text, &[])
                 .map_err(|e| crate::errors::startup_sql_failed(&statement.text, &e))?;
         }

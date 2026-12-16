@@ -181,16 +181,19 @@ impl StatisticsView {
                 .columns(Column::auto().at_least(90.0), runs.len() + 1)
                 .header(24.0, |mut h| {
                     h.col(|ui| {
+                        crate::widgets::header_band(ui);
                         ui.label(RichText::new(t("Stats_Measure")).strong());
                     });
                     for (i, r) in runs.iter().enumerate() {
                         h.col(|ui| {
+                            crate::widgets::header_band(ui);
                             let label =
                                 format!("#{} {}", self.runs.len() - i, r.at.format("%H:%M:%S"));
                             ui.label(RichText::new(label).strong());
                         });
                     }
                     h.col(|ui| {
+                        crate::widgets::header_band(ui);
                         ui.label(RichText::new(t("Stats_Average")).strong());
                     });
                 })

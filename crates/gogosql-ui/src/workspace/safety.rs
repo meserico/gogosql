@@ -200,10 +200,13 @@ pub fn review(
     for (session, statements) in runs {
         let descriptor = session.descriptor();
         let rules = rules(state, descriptor);
+        // A batch is read statement by statement: its first word says nothing of the others.
+        let dialect = session.dialect();
+        let statements = dialect.statements_within(statements);
         // Blocks are never lifted by a confirmation. The one rule of every operation decides
         // ([`Operation::of_run`], [`Gate`]): an unclassified statement (`EXEC`, `CALL`) counts
         // as a structure change, as everywhere else.
-        if let Some(refusal) = Gate::of(Operation::of_run(statements), &rules).refusal {
+        if let Some(refusal) = Gate::of(Operation::of_run(&statements), &rules).refusal {
             state.notify_simple(
                 NotificationSeverity::Warning,
                 "Safety_BlockedTitle",
@@ -217,7 +220,6 @@ pub fn review(
             continue;
         }
         let unbounded: Vec<&StatementInfo> = if state.settings.ext.warn_unbounded_writes {
-            let dialect = session.dialect();
             let options = dialect.splitter_options();
             statements
                 .iter()

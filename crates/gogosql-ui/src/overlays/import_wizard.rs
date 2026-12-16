@@ -2036,7 +2036,7 @@ impl ImportWizard {
                 .column(Column::exact(212.0))
                 .column(Column::remainder().at_least(190.0))
                 .header(header_height, |mut header| {
-                    header.col(|_| {});
+                    header.col(|ui| crate::widgets::header_band(ui));
                     for caption in [
                         t("Wizard_Import_File"),
                         t("Wizard_Import_TargetTable"),
@@ -2047,6 +2047,7 @@ impl ImportWizard {
                         },
                     ] {
                         header.col(|ui| {
+                            crate::widgets::header_band(ui);
                             ui.label(RichText::new(caption).size(12.0).color(p.ink_muted));
                         });
                     }

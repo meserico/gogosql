@@ -25,6 +25,10 @@ pub struct SplitterOptions {
     pub supports_nested_block_comments: bool,
     /// A word alone on its line ending a batch: `GO` or `/`.
     pub batch_separator_word: Option<&'static str>,
+    /// The server takes everything between two separator lines as one unit, with its variables
+    /// and control flow (a T-SQL batch): a script is sent batch by batch, not statement by
+    /// statement.
+    pub whole_batches: bool,
     pub routine_bodies: RoutineBodyRule,
     /// DECLARE/BEGIN start a PL/SQL block.
     pub supports_plsql_blocks: bool,
@@ -101,6 +105,7 @@ impl SplitterOptions {
             supports_nested_block_comments: true,
             // GO is not a SQL statement but a batch separator the client acts on.
             batch_separator_word: Some("GO"),
+            whole_batches: true,
             // A procedure, function, trigger or view body runs to the end of its batch.
             routine_bodies: RoutineBodyRule::UntilBatchSeparator,
             ..Self::ansi()

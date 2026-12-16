@@ -129,3 +129,29 @@ fn the_preview_paints_every_layout_at_any_size() {
         h.run_steps(3);
     }
 }
+
+/// The welcome tab shows six saved connections as cards, named with engine and environment, and
+/// a link to the rest.
+#[test]
+fn saved_connections_are_cards_on_the_welcome_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = app(dir.path());
+    h.key_press(Key::Escape);
+    let connection = |i: usize| gogosql_abstractions::ConnectionDescriptor {
+        id: uuid::Uuid::new_v4(),
+        display_name: format!("Shop {i}"),
+        provider_id: gogosql_abstractions::ProviderId::new("sqlite"),
+        parameters: Default::default(),
+        environment: gogosql_abstractions::ConnectionEnvironment::Production,
+        is_read_only: false,
+    };
+    let saved = (1..=8).map(connection).collect();
+    h.state_mut().test_state().set_saved_connections(saved);
+    h.run_steps(6);
+    let card = |i: usize| format!("Shop {i}. SQLite, Production");
+    for i in 1..=6 {
+        h.get_by_role_and_label(Role::Button, &card(i));
+    }
+    assert!(h.query_by_label(&card(7)).is_none(), "six at most");
+    h.get_by_label("All connections (8)");
+}

@@ -32,6 +32,9 @@ without root certificates, or one whose store cannot be read, fails the connecti
 to (tests, examples, CI files, docker files), and `deprecated` warnings are allowed so the
 untouched upstream code builds quietly as a path dependency.
 
+`src/tds/stream/token.rs`: the stream returns the first error of a batch only; the later ones are
+printed on the `tiberius::tds::info` target as `code: message (line)`, so they reach the user.
+
 `src/tds/codec/token/token_env_change.rs`: the `Database` change is printed as `from '<old>'
 to '<new>'`; upstream swapped the two, and the SQL Server driver reads the new database from it.
 

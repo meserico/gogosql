@@ -797,6 +797,7 @@ pub fn dialog_ui(
                             .header(height, |mut row| {
                                 for c in 0..width {
                                     row.col(|ui| {
+                                        crate::widgets::header_band(ui);
                                         ui.strong(columns.get(c).map_or("", String::as_str));
                                     });
                                 }

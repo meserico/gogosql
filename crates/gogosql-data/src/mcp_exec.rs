@@ -229,7 +229,7 @@ pub fn run(
     // ODBC: the driver's read-only access mode, where it has one.
     let odbc_read_only = read && engine == McpEngine::Odbc;
     let dialect = session.dialect();
-    let statements = dialect.split(sql);
+    let statements = dialect.split_script(sql).statements;
     let name = session.descriptor().display_name.clone();
     let work = |conn: &mut dyn DriverConnection| {
         // Read while the gate is held: a script cannot begin a transaction in between.

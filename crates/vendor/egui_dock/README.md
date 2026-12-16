@@ -31,6 +31,9 @@ starts only from a held pointer, and there is no public API to start one):
 - A minimizable tab's title button draws a minimize bar, is named and explained with
   `AccessibilityTranslations::minimize_button` (new, English "Minimize") and calls
   `on_minimize`; the context menu's Close is unchanged.
+- A tab bar whose tabs do not fit has an arrow at each end that scrolls them, named with
+  `AccessibilityTranslations::scroll_tabs_left` and `scroll_tabs_right` (new), and a tab that
+  becomes active is scrolled into view.
 - The tab under `tab_move()` is drawn as dragged, following the pointer.
 
 `src/style.rs` and `src/widgets/dock_area/show/leaf.rs`

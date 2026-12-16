@@ -189,7 +189,7 @@ pub fn text_result(
                 .color(p.warning),
             );
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        crate::widgets::toolbar_end(ui, |ui| {
             if let Some((text, _, _)) = ready
                 && ui
                     .add(crate::widgets::IconButton::new(
@@ -324,8 +324,12 @@ pub fn error(ui: &mut Ui, statement: &StatementInfo, error: &ErrorDetail) -> Opt
 /// the buffer (a byte offset, like the statement's own): it is used as is, kept inside the
 /// statement, and shown as a caret; without one the whole statement is selected.
 pub fn go_to(statement: &StatementInfo, offset: Option<usize>) -> CardEvent {
-    let start = statement.start_offset;
-    let end = start + statement.length;
+    go_to_bytes(statement.start_offset, statement.length, offset)
+}
+
+/// [`go_to`] for a statement known by its place in the buffer only.
+pub fn go_to_bytes(start: usize, length: usize, offset: Option<usize>) -> CardEvent {
+    let end = start + length;
     match offset {
         Some(offset) => {
             let at = offset.clamp(start, end);

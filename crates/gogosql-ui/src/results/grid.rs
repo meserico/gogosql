@@ -1139,6 +1139,42 @@ impl ResultGrid {
     /// Draws the grid with its toolbar and footer.
     pub fn show(&mut self, ui: &mut Ui, state: &mut AppState) -> Vec<GridEvent> {
         let mut events = Vec::new();
+        self.poll(ui, state);
+        self.toolbar(ui, &mut events);
+        self.body(ui, state, &mut events);
+        events
+    }
+
+    /// The grid with its footer only: stacked results share one toolbar ([`Self::toolbar`]).
+    pub fn show_without_toolbar(&mut self, ui: &mut Ui, state: &mut AppState) -> Vec<GridEvent> {
+        let mut events = Vec::new();
+        self.poll(ui, state);
+        self.body(ui, state, &mut events);
+        events
+    }
+
+    /// The height that shows every row without scrolling, the toolbar excluded. `None` when the
+    /// grid shows something that takes what it is given (a chart, a record, a side panel).
+    pub fn natural_height(&mut self) -> Option<f32> {
+        if self.tools.mode != super::grid_tools::GridMode::Grid
+            || self.tools.side != super::grid_tools::SidePanel::None
+        {
+            return None;
+        }
+        self.rebuild_view();
+        let rows = self.view.len().max(1) as f32;
+        let bars = [self.tools.find.open, self.tools.show_filter_bar];
+        let bars = bars.into_iter().filter(|b| *b).count() as f32;
+        Some(
+            FOOTER_HEIGHT
+                + crate::theme::CONTROL_HEIGHT * (1.0 + 1.5 * bars)
+                + rows * crate::theme::ROW_HEIGHT
+                + SCROLL_ROOM,
+        )
+    }
+
+    /// Takes in what the background work produced and draws the windows of the grid.
+    fn poll(&mut self, ui: &mut Ui, state: &mut AppState) {
         self.repaint.clone_from(ui.ctx());
         if let Some(outcome) = self.copy_job.as_ref().and_then(CellJob::poll) {
             self.copy_job = None;
@@ -1170,6 +1206,10 @@ impl ResultGrid {
         {
             self.referenced = None;
         }
+    }
+
+    /// The buttons that act on the grid, and the search of its rows.
+    pub fn toolbar(&mut self, ui: &mut Ui, events: &mut Vec<GridEvent>) {
         let p = Palette::of(ui.ctx());
         self.rebuild_view();
         let editable = self.accepts_edits();
@@ -1248,7 +1288,7 @@ impl ResultGrid {
             }
             widgets::toolbar_separator(ui);
             self.tools_toolbar(ui);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            widgets::toolbar_end(ui, |ui| {
                 if !self.filter.is_empty()
                     && ui
                         .add(IconButton::new(icons::CLOSE, t("Results_ClearFilter")))
@@ -1265,11 +1305,16 @@ impl ResultGrid {
                 }
             });
         });
+    }
+
+    fn body(&mut self, ui: &mut Ui, state: &mut AppState, events: &mut Vec<GridEvent>) {
+        let p = Palette::of(ui.ctx());
         self.rebuild_view();
+        let editable = self.accepts_edits();
 
         // ---- footer first (bottom-up), so the table takes the rest ------------------------------
         egui::Panel::bottom(self.id.with("footer"))
-            .exact_size(26.0)
+            .exact_size(FOOTER_HEIGHT)
             .frame(
                 egui::Frame::new()
                     .fill(p.surface)
@@ -1303,7 +1348,7 @@ impl ResultGrid {
                             .color(p.warning),
                         );
                     }
-                    self.footer_extras(ui, &mut events);
+                    self.footer_extras(ui, events);
                     if let Some(applied) = &self.applied_text {
                         ui.label(
                             RichText::new(format!("{}  {applied}", icons::SUCCESS))
@@ -1340,17 +1385,16 @@ impl ResultGrid {
         }
         match self.tools.mode {
             super::grid_tools::GridMode::Grid => {
-                self.table(ui, state, editable, &mut events);
+                self.table(ui, state, editable, events);
                 self.keyboard(ui, editable);
             }
             super::grid_tools::GridMode::Record => {
                 self.record_view(ui, editable);
                 self.grid_keys(ui, editable);
             }
-            super::grid_tools::GridMode::Chart => self.show_chart_view(ui, state, &mut events),
+            super::grid_tools::GridMode::Chart => self.show_chart_view(ui, state, events),
         }
         self.sweep_jobs();
-        events
     }
 
     fn keyboard(&mut self, ui: &mut Ui, editable: bool) {
@@ -1524,22 +1568,13 @@ impl ResultGrid {
                 builder
                     .header(crate::theme::CONTROL_HEIGHT, |mut header| {
                         header.col(|ui| {
-                            ui.painter().rect_filled(
-                                ui.max_rect(),
-                                CornerRadius::ZERO,
-                                p.grid_header,
-                            );
+                            widgets::header_band(ui);
                         });
                         for &c in visible.iter() {
                             let column = &columns[c];
                             header.col(|ui| {
                                 let rect = ui.max_rect();
-                                ui.painter()
-                                    .rect_filled(rect, CornerRadius::ZERO, p.grid_header);
-                                ui.painter().line_segment(
-                                    [rect.left_bottom(), rect.right_bottom()],
-                                    Stroke::new(1.0, p.border),
-                                );
+                                widgets::header_band(ui);
                                 let arrow = match sort {
                                     Some((sc, true)) if sc == c => format!(" {}", icons::SORT_ASC),
                                     Some((sc, false)) if sc == c => {
@@ -2406,6 +2441,10 @@ pub fn parse_input(text: &str, kind: ValueKind) -> Value {
 }
 
 /// How long the search waits for the typing to pause before filtering.
+/// The line under the rows: their count, the time, what is cut off.
+const FOOTER_HEIGHT: f32 = 26.0;
+/// The room under the rows for the scroll bar of the columns.
+const SCROLL_ROOM: f32 = 16.0;
 const FILTER_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// A row's non-NULL cells, formatted and lowercased, separated so a search never spans two cells.

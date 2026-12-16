@@ -134,8 +134,19 @@ where
     async fn get_error(&mut self) -> crate::Result<ReceivedToken> {
         let err = TokenError::decode(self.conn).await?;
 
+        // GoGoSql patch: the stream returns the first error only; the later ones of a batch
+        // are told as server messages.
         if self.last_error.is_none() {
             self.last_error = Some(Error::Server(err.clone()));
+        } else {
+            event!(
+                target: "tiberius::tds::info",
+                Level::INFO,
+                "{}: {} ({})",
+                err.code,
+                err.message,
+                err.line
+            );
         }
 
         event!(Level::ERROR, message = %err.message, code = err.code);

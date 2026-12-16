@@ -152,7 +152,8 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
     The limit always covers the whole result: a combined query on SQL Server is wrapped as
     `SELECT TOP (n) * FROM (…) AS q`, and read back the same way.
   - Combined queries: add UNION / INTERSECT / EXCEPT queries.
-  - The Generated SQL updates as you edit; Run, Open in editor or Save as view.
+  - The Generated SQL updates as you edit; Run, Open in editor or Save as view. It stands beside
+    the diagram, or under it when the tab is narrow.
   - Save as view writes the CREATE VIEW without the Limit rows value (a preview setting) and
     without the sorts, since a view has no order.
   - A query not yet kept (by Open in editor) is unsaved work: closing the builder asks

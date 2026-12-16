@@ -188,3 +188,105 @@ fn the_outline_shows_its_cte_captions() {
     assert!(h.query_by_label("WITH recent").is_some());
     h.check_accessibility();
 }
+
+#[test]
+fn a_script_keeps_a_tab_per_grid_and_tells_the_rest_in_one() {
+    let mut h = harness(
+        "CREATE TABLE t (a int);\nINSERT INTO t VALUES (1), (2);\n-- title: Mine\nSELECT * FROM t;\n\
+         UPDATE t SET a = 3 WHERE a = 1;\nSELECT count(*) FROM t;\nSELECT * FROM missing;",
+    );
+    h.run_steps(3);
+    run_and_wait(&mut h, None);
+    h.run_steps(2);
+    use gogosql_ui::results::ResultContent as C;
+    let doc = h.state().doc.as_ref().unwrap();
+    let tabs = &doc.results().tabs;
+    let kinds: Vec<_> = tabs
+        .iter()
+        .map(|t| match &t.content {
+            C::Grid(_) => "grid",
+            C::Error { .. } => "error",
+            C::Script(_) => "script",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(kinds, ["grid", "grid", "error", "script"]);
+    assert_eq!(tabs[0].custom_title.as_deref(), Some("Mine"));
+    let C::Script(log) = &tabs[3].content else {
+        panic!("the last tab tells the script");
+    };
+    let text = log.text();
+    assert_eq!(text.lines().count(), 4, "{text}");
+    assert!(text.contains("2 rows affected"), "{text}");
+    assert!(log.failed());
+    // Opened, it lists a line per outcome, each leading to its statement.
+    h.get_all_by_label_contains("Script outcome")
+        .last()
+        .unwrap()
+        .click();
+    h.run_steps(3);
+    assert!(h.query_by_label("line 2").is_some());
+    // A single statement keeps its own card.
+    let editor = &mut h.state_mut().doc.as_mut().unwrap().editor;
+    editor.set_text("UPDATE t SET a = 4 WHERE a = 3".into());
+    h.run_steps(2);
+    run_and_wait(&mut h, None);
+    let tabs = &h.state().doc.as_ref().unwrap().results().tabs;
+    assert!(matches!(tabs[0].content, C::Affected { .. }));
+    assert_eq!(tabs.len(), 1);
+}
+
+#[test]
+fn results_can_be_stacked_from_the_results_area() {
+    let mut h = harness("SELECT 11 AS one;\nSELECT 22 AS two;\nSELECT 33 AS three;");
+    h.run_steps(3);
+    run_and_wait(&mut h, None);
+    h.run_steps(2);
+    // In tabs, one result at a time.
+    assert!(h.query_by_label("one").is_some());
+    assert!(h.query_by_label("two").is_none());
+    h.get_by_label("Results one under the other").click();
+    h.run_steps(4);
+    assert!(h.state().app.as_ref().unwrap().settings.ext.stack_results);
+    let top = |h: &Harness<'_, Screen>, column: &str| h.get_by_label(column).rect().top();
+    assert!(top(&h, "one") < top(&h, "two"), "one under the other");
+    // One toolbar for all of them, whatever their number.
+    assert_eq!(h.get_all_by_label_contains("Export").count(), 1);
+    // A press in a result selects it.
+    h.get_all_by_label_contains("Result 2")
+        .last()
+        .unwrap()
+        .click();
+    h.run_steps(2);
+    let doc = h.state().doc.as_ref().unwrap();
+    let front = doc.results().selected_grid().expect("a grid");
+    assert_eq!(front.result.columns[0].name, "two");
+    h.get_by_label("Results in tabs").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("one").is_none());
+    assert!(
+        h.query_by_label("two").is_some(),
+        "the selected result stays in front"
+    );
+}
+
+#[test]
+fn the_arrow_beside_execute_runs_the_whole_script() {
+    let mut h = harness(
+        "SELECT 1 AS one;
+SELECT 2 AS two;",
+    );
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::Button, "Other ways to run")
+        .click();
+    h.run_steps(3);
+    h.get_by_label_contains("Execute whole script").click();
+    for _ in 0..200 {
+        h.step();
+        if tabs(&h) == 2 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("both statements ran: {}", tabs(&h));
+}

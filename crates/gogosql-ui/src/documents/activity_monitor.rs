@@ -596,6 +596,7 @@ impl Document for ActivityMonitorDocument {
                     .header(24.0, |mut header| {
                         for name in &self.columns {
                             header.col(|ui| {
+                                crate::widgets::header_band(ui);
                                 ui.label(
                                     RichText::new(name)
                                         .family(theme::semibold_family())
