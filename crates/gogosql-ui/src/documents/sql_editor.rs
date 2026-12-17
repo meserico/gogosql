@@ -93,7 +93,7 @@ pub struct SqlEditorDocument {
     session_caption: Option<(SessionCaptionKey, String)>,
 }
 
-type SessionCaptionKey = (Option<uuid::Uuid>, usize);
+type SessionCaptionKey = (Option<(uuid::Uuid, usize)>, usize);
 
 /// How long a file-backed editor waits after the last keystroke before keeping a revision in
 /// the local history (the store keeps a bounded number per file and skips identical texts).
@@ -866,11 +866,14 @@ impl SqlEditorDocument {
         });
     }
 
-    /// The session combo's caption, made again only when the session or the language changed.
+    /// The session combo's caption, made again only when the session, its name or the language
+    /// changed.
     fn session_caption(&mut self) -> String {
         let none = t("Editor_NoConnection");
         let key = (
-            self.session.as_ref().map(|s| s.id()),
+            self.session
+                .as_ref()
+                .map(|s| (s.id(), s.descriptor_version())),
             none.as_ptr() as usize,
         );
         if self.session_caption.as_ref().is_none_or(|(k, _)| *k != key) {

@@ -51,6 +51,8 @@ pub struct AppState {
     /// Bumped by every change to `saved_connections`: a view that keeps no clone of the list
     /// keys its cache on this (an `Arc` address can repeat, and an in-place change keeps it).
     pub saved_connections_rev: u64,
+    /// The revision the open sessions were last brought in line with.
+    relabelled_rev: u64,
     /// The user's connection folders (empty ones kept) and the folders closed in the trees:
     /// shared by the Connections tool and every explorer layout, changed only by the folder
     /// commands and kept in the explorer's preferences file.
@@ -88,7 +90,7 @@ pub struct AppState {
     /// Sessions being closed in the background: no view may pick them again.
     closing_sessions: std::collections::HashSet<uuid::Uuid>,
     /// Changes whenever `closing_sessions` does.
-    closing_revision: u64,
+    listed_revision: u64,
     /// The open sessions as last listed, with the key they were listed for: rebuilt only when
     /// the manager's list or the closing set changes (**Observer**, GoF, by version counters),
     /// so the views that ask every frame neither allocate nor take the manager's lock.
@@ -155,6 +157,7 @@ impl AppState {
             settings,
             saved_connections: Arc::default(),
             saved_connections_rev: 0,
+            relabelled_rev: 0,
             connection_folders: Default::default(),
             messages: std::collections::VecDeque::new(),
             messages_rev: 0,
@@ -171,7 +174,7 @@ impl AppState {
             connects_prompting: Default::default(),
             closing_documents: Default::default(),
             closing_sessions: Default::default(),
-            closing_revision: 0,
+            listed_revision: 0,
             sessions_cache: Default::default(),
             work_session: uuid::Uuid::nil(),
             session_files: Default::default(),
@@ -317,7 +320,7 @@ impl AppState {
     pub fn sessions_key(&self) -> SessionsKey {
         (
             self.connections.revision(),
-            self.closing_revision,
+            self.listed_revision,
             self.work_session_rev,
         )
     }
@@ -325,14 +328,14 @@ impl AppState {
     /// Hides a session from every view while it closes in the background.
     pub fn mark_closing(&mut self, id: uuid::Uuid) {
         if self.closing_sessions.insert(id) {
-            self.closing_revision += 1;
+            self.listed_revision += 1;
         }
     }
 
     /// A background close finished (the manager has dropped the session).
     pub fn closed(&mut self, id: uuid::Uuid) {
         if self.closing_sessions.remove(&id) {
-            self.closing_revision += 1;
+            self.listed_revision += 1;
         }
     }
 
@@ -433,6 +436,25 @@ impl AppState {
         self.messages.clear();
         self.messages_rev += 1;
         self.messages_cleared += 1;
+    }
+
+    /// Once per frame: open sessions follow a change to their saved connection (its name, its
+    /// environment, its safety rules), and the lists made from the sessions are made again.
+    pub fn relabel_sessions(&mut self) {
+        if self.relabelled_rev == self.saved_connections_rev {
+            return;
+        }
+        self.relabelled_rev = self.saved_connections_rev;
+        let mut changed = false;
+        for session in self.all_sessions().iter() {
+            let id = session.descriptor().id;
+            if let Some(saved) = self.saved_connections.iter().find(|d| d.id == id) {
+                changed |= session.relabel(saved);
+            }
+        }
+        if changed {
+            self.listed_revision += 1;
+        }
     }
 
     /// Replaces the saved connections (a reload from disk).

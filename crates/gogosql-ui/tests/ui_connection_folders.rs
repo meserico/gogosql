@@ -384,3 +384,35 @@ fn prompt_field<'a>(h: &'a Harness<'_, GoGoSqlApp>) -> egui_kittest::Node<'a> {
         })
         .expect("the name prompt")
 }
+
+#[test]
+fn renaming_an_open_connection_renames_it_in_its_editor() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = sqlite("Shop PRE", "Clients");
+    let mut h = app(dir.path(), std::slice::from_ref(&shop));
+    h.state_mut()
+        .test_dispatch(AppCommand::Connect(shop.clone()));
+    until(&mut h, |app| !app.test_state().sessions().is_empty());
+    h.state_mut()
+        .test_dispatch(AppCommand::NewQuery(Default::default()));
+    h.run_steps(6);
+    let combo = |h: &Harness<'_, GoGoSqlApp>, name: &str| {
+        h.query_all_by(|n| {
+            n.role() == Role::ComboBox
+                && [n.value(), n.label()]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| text.contains(name))
+        })
+        .count()
+    };
+    assert!(combo(&h, "Shop PRE") > 0, "the editor names its connection");
+    h.state_mut()
+        .test_dispatch(gogosql_ui::workspace::wb(W::RenameConnection {
+            id: shop.id,
+            name: "Shop PROD".into(),
+        }));
+    h.run_steps(6);
+    assert!(combo(&h, "Shop PROD") > 0, "and by its new name");
+    assert_eq!(combo(&h, "Shop PRE"), 0);
+}

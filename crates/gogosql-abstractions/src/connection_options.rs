@@ -410,6 +410,26 @@ impl ProxyOptions {
     }
 }
 
+/// `current`, the settings of an open connection, with what `saved` says about the name, the
+/// environment, the interface and the safety rules; read-only is only ever turned on. `None`
+/// when nothing differs. How the server is reached is left alone.
+pub fn with_labels_of(
+    current: &ConnectionDescriptor,
+    saved: &ConnectionDescriptor,
+) -> Option<ConnectionDescriptor> {
+    let is_label = |name: &str| name.starts_with("Ui.") || name.starts_with("Safety.");
+    let mut updated = current.clone();
+    updated.display_name.clone_from(&saved.display_name);
+    updated.environment = saved.environment;
+    updated.is_read_only |= saved.is_read_only;
+    updated.parameters.retain(|name, _| !is_label(name));
+    let labels = saved.parameters.iter().filter(|(name, _)| is_label(name));
+    updated
+        .parameters
+        .extend(labels.map(|(name, value)| (name.clone(), value.clone())));
+    (updated != *current).then_some(updated)
+}
+
 /// The colour of a saved connection, when it has one.
 pub fn connection_color(descriptor: &ConnectionDescriptor) -> Option<[u8; 3]> {
     parse_hex_color(&descriptor.parameter(COLOR, ""))

@@ -708,6 +708,7 @@ impl GoGoSqlApp {
             }
         }
 
+        self.state.relabel_sessions();
         // Sessions that closed by themselves (a dropped connection) are let go of everywhere.
         // One look at the sessions per frame, into a set reused from frame to frame.
         let mut current = std::mem::take(&mut self.session_scratch);

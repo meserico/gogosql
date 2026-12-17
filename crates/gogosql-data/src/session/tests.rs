@@ -2010,3 +2010,31 @@ fn a_database_that_failed_to_open_is_tried_again() {
     // Retry opens it now, rather than reporting a session that is not open.
     assert!(s.children(&roots[1]).is_ok());
 }
+
+#[test]
+fn an_open_session_follows_the_labels_of_its_saved_connection() {
+    use gogosql_abstractions::ConnectionEnvironment as E;
+    let (_provider, s) = listing(&["sales"]);
+    let sales = s.database_session("sales").unwrap();
+    let mut saved = s.descriptor().clone();
+    assert!(!s.relabel(&saved), "nothing changed");
+    saved.display_name = "Renamed".into();
+    saved.environment = E::Production;
+    saved.is_read_only = true;
+    saved
+        .parameters
+        .insert("Safety.Confirm".into(), "All".into());
+    saved.parameters.insert("Host".into(), "elsewhere".into());
+    assert!(s.relabel(&saved));
+    assert_eq!(s.descriptor_version(), 1);
+    for (session, name) in [(&s, "Renamed"), (&sales, "Renamed (sales)")] {
+        let d = session.descriptor();
+        assert_eq!(d.display_name, name);
+        assert_eq!(d.environment, E::Production);
+        assert!(d.is_read_only);
+        assert_eq!(d.parameter("Safety.Confirm", ""), "All");
+        assert_ne!(d.parameter("Host", ""), "elsewhere", "the server stays");
+    }
+    saved.is_read_only = false;
+    assert!(!s.relabel(&saved), "read-only stays until it reconnects");
+}

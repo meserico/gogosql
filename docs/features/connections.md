@@ -372,6 +372,10 @@ override them.
 - **Where:** Preferences > **Safety by environment** (defaults per environment); the **Safety &
   environment** tab of the connection editor (**Environment** and overrides).
 - **How:**
+  - A change to a saved connection's name, colour, environment or safety rules applies at once to
+    its open connection, and to the sessions of its other databases: editors, status bar and
+    confirmations follow. Turning read-only on does too; turning it off, and any change to how
+    the server is reached, needs a new connection.
   - **Confirm before running**: Never confirm, Confirm statements that change data, Confirm
     every statement. The dialog counts the statements and the writes and offers **Run anyway**,
     which lets through only the run it was asked about (same connection, same statements): a

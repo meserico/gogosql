@@ -284,7 +284,7 @@ type OpenedConnection = (
 
 pub struct Session {
     id: uuid::Uuid,
-    descriptor: ConnectionDescriptor,
+    descriptors: labels::Versions,
     provider: Arc<dyn DatabaseProvider>,
     dialect: RwLock<Arc<dyn Dialect>>,
     state: Mutex<SessionState>,
@@ -443,7 +443,7 @@ impl Session {
         let translators = TranslatorChain::for_engine(provider.exception_translators());
         Self {
             id: uuid::Uuid::new_v4(),
-            descriptor,
+            descriptors: labels::Versions::new(descriptor),
             provider,
             dialect: RwLock::new(dialect),
             state: Mutex::new(SessionState::Disconnected),
@@ -483,9 +483,6 @@ impl Session {
 
     pub fn id(&self) -> uuid::Uuid {
         self.id
-    }
-    pub fn descriptor(&self) -> &ConnectionDescriptor {
-        &self.descriptor
     }
     pub fn provider(&self) -> &Arc<dyn DatabaseProvider> {
         &self.provider
@@ -575,20 +572,20 @@ impl Session {
         let opened = (|| -> GgsResult<OpenedConnection> {
             let effective = crate::connection_setup::effective_descriptor(
                 self.provider.as_ref(),
-                &self.descriptor,
+                self.descriptor(),
                 &self.tunnel,
                 cancel,
             )?;
             let mut conn = self.provider.connect(&effective, cancel)?;
             crate::connection_setup::after_connect(
                 self.provider.as_ref(),
-                &self.descriptor,
+                self.descriptor(),
                 conn.as_mut(),
             )?;
             // A connection tagged read-only is a promise to the user, usually about a production
             // database: where the engine can enforce it for the whole session it is told so before
             // anything runs, so the promise does not rest on reading statements alone.
-            if self.descriptor.is_read_only {
+            if self.descriptor().is_read_only {
                 self.provider.apply_read_only(conn.as_mut())?;
             }
             let info = conn.server_info()?;
@@ -649,7 +646,7 @@ impl Session {
                 self.metadata_cache.lock().clear();
                 *self.completion_cache.lock() = CompletionCache::default();
                 self.set_state(SessionState::Open);
-                tracing::info!(session = %self.id, name = %self.descriptor.display_name, "session opened");
+                tracing::info!(session = %self.id, name = %self.descriptor().display_name, "session opened");
                 Ok(())
             }
             Err(error) => {
@@ -849,7 +846,7 @@ impl Session {
         if lost {
             return Err(GgsError::detailed(transaction_lost()));
         }
-        if gogosql_abstractions::connection_options::ReconnectPolicy::of(&self.descriptor)
+        if gogosql_abstractions::connection_options::ReconnectPolicy::of(self.descriptor())
             == gogosql_abstractions::connection_options::ReconnectPolicy::Never
         {
             return Err(crate::errors::lost_without_reconnect());
@@ -902,7 +899,7 @@ impl Session {
             session.keep_alive_tick();
         }
         let seconds: u64 = self
-            .descriptor
+            .descriptor()
             .parameter(
                 gogosql_abstractions::connection_options::KEEP_ALIVE_SECONDS,
                 "0",
@@ -949,7 +946,7 @@ impl Session {
         if failed {
             self.check_alive(&mut gate);
             if self.state() == SessionState::Broken
-                && gogosql_abstractions::connection_options::ReconnectPolicy::of(&self.descriptor)
+                && gogosql_abstractions::connection_options::ReconnectPolicy::of(self.descriptor())
                     != gogosql_abstractions::connection_options::ReconnectPolicy::Never
                 && !self.lost_transaction.load(Ordering::SeqCst)
             {
@@ -1091,7 +1088,7 @@ impl Session {
         self.connected_as
             .read()
             .clone()
-            .unwrap_or_else(|| Arc::new(self.descriptor.clone()))
+            .unwrap_or_else(|| Arc::new(self.descriptor().clone()))
     }
 
     /// The descriptor a new connection of this session would use (password command run, tunnel
@@ -1099,7 +1096,7 @@ impl Session {
     pub fn effective_descriptor(&self) -> GgsResult<ConnectionDescriptor> {
         crate::connection_setup::effective_descriptor(
             self.provider.as_ref(),
-            &self.descriptor,
+            self.descriptor(),
             &self.tunnel,
             &CancellationToken::none(),
         )
@@ -1112,17 +1109,17 @@ impl Session {
     ) -> GgsResult<Box<dyn DriverConnection>> {
         let effective = crate::connection_setup::effective_descriptor(
             self.provider.as_ref(),
-            &self.descriptor,
+            self.descriptor(),
             &self.tunnel,
             cancel,
         )?;
         let mut conn = self.provider.connect(&effective, cancel)?;
         crate::connection_setup::after_connect(
             self.provider.as_ref(),
-            &self.descriptor,
+            self.descriptor(),
             conn.as_mut(),
         )?;
-        if self.descriptor.is_read_only {
+        if self.descriptor().is_read_only {
             self.provider.apply_read_only(conn.as_mut())?;
         }
         Ok(conn)
@@ -1138,7 +1135,7 @@ impl Session {
         &self,
         cancel: &CancellationToken,
     ) -> GgsResult<SideConnection<'_>> {
-        if !self.provider.database_is_per_connection(&self.descriptor) {
+        if !self.provider.database_is_per_connection(self.descriptor()) {
             let conn = self.open_private_connection(cancel)?;
             return Ok(SideConnection::Private(Mutex::new(conn)));
         }
@@ -1169,7 +1166,7 @@ impl Session {
         if request.options.needs_own_transaction() {
             self.refuse_inside_user_transaction()?;
         }
-        if ReconnectPolicy::of(&self.descriptor) != ReconnectPolicy::ReconnectAndRetry {
+        if ReconnectPolicy::of(self.descriptor()) != ReconnectPolicy::ReconnectAndRetry {
             return self.execute_once(request, context, cancel, on_result);
         }
         // "Reconnect and run again": outcomes are held back until the first one that succeeded,
@@ -1425,7 +1422,7 @@ impl Session {
     ) -> GgsResult<bool> {
         let started = Instant::now();
 
-        if self.descriptor.is_read_only
+        if self.descriptor().is_read_only
             && !classifier::is_read_only_safe(
                 &statement.text,
                 gogosql_sql::mcp_guard::McpEngine::from_provider(dialect.provider_id().as_str()),
@@ -1457,7 +1454,8 @@ impl Session {
             else {
                 return None;
             };
-            let identity = identity::resolve(&columns, describes_source, &self.descriptor, dialect);
+            let identity =
+                identity::resolve(&columns, describes_source, self.descriptor(), dialect);
             Some(StatementResult::ResultSet(ResultSet {
                 statement: statement.clone(),
                 elapsed: started.elapsed(),
@@ -1881,7 +1879,7 @@ impl Session {
             }
             describes_source = true;
         }
-        let identity = identity::resolve(&columns, describes_source, &self.descriptor, dialect);
+        let identity = identity::resolve(&columns, describes_source, self.descriptor(), dialect);
         Some(Ok(Some(ResultSet {
             statement: statement.clone(),
             elapsed: started.elapsed(),
@@ -1952,7 +1950,7 @@ impl Session {
         } else {
             conn.close_row_cursor();
         }
-        let identity = identity::resolve(&columns, describes_source, &self.descriptor, dialect);
+        let identity = identity::resolve(&columns, describes_source, self.descriptor(), dialect);
         Some(Ok(Some(ResultSet {
             statement: statement.clone(),
             elapsed: started.elapsed(),
@@ -2502,7 +2500,7 @@ impl Session {
         let Some(sql) = self.provider.kill_session_sql(session_id) else {
             return Err(crate::errors::cannot_end_sessions());
         };
-        if self.descriptor.is_read_only {
+        if self.descriptor().is_read_only {
             let statement = StatementInfo {
                 index: 0,
                 length: sql.len(),
@@ -2532,7 +2530,7 @@ impl Session {
         let catalog = self.provider.catalog();
         let dialect = self.dialect();
         let mut roots = self.with_reader_cancellable(cancel, |conn| {
-            catalog.roots(conn, dialect.as_ref(), &self.descriptor)
+            catalog.roots(conn, dialect.as_ref(), self.descriptor())
         })?;
         self.place_under_database(&mut roots);
         // The server's jobs sit beside the databases when the explorer lists them
@@ -2939,7 +2937,7 @@ impl Session {
         // EXPLAIN ANALYZE runs the statement for real (on SQL Server and Oracle as well, where the
         // read-only tag is not enforced by the engine): a read-only connection lets through only
         // what is known to read, as running it would.
-        if options.analyze && self.descriptor.is_read_only {
+        if options.analyze && self.descriptor().is_read_only {
             let splitter = dialect.splitter_options();
             let engine =
                 gogosql_sql::mcp_guard::McpEngine::from_provider(dialect.provider_id().as_str());
@@ -3070,6 +3068,7 @@ pub fn read_only_refusal(statement: &StatementInfo) -> ErrorDetail {
 
 mod batch;
 mod databases;
+mod labels;
 pub use databases::DatabaseHold;
 
 #[cfg(test)]

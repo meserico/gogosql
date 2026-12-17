@@ -151,7 +151,7 @@ impl Session {
         let Some(own) = self.default_database().map(str::to_string) else {
             return Ok(self
                 .provider
-                .explorer_roots(self.roots_cancellable(cancel)?, &self.descriptor));
+                .explorer_roots(self.roots_cancellable(cancel)?, self.descriptor()));
         };
         if let Some(cached) = self.metadata_cache.lock().get(EXPLORER_KEY) {
             return Ok(cached.clone());
@@ -371,8 +371,9 @@ impl Session {
             .find(|d| d.eq_ignore_ascii_case(name))
             .cloned();
         let name = listed.as_deref().unwrap_or(name);
-        let mut descriptor = self.provider.database_descriptor(&self.descriptor, name)?;
-        descriptor.display_name = format!("{} ({name})", self.descriptor.display_name);
+        let mut descriptor = self.provider.database_descriptor(self.descriptor(), name)?;
+        descriptor.display_name =
+            super::labels::database_label(&self.descriptor().display_name, name);
         let session = Arc::new(Session::build(
             Arc::clone(&self.provider) as Arc<dyn DatabaseProvider>,
             descriptor,
